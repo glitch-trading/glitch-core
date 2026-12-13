@@ -715,6 +715,22 @@ impl Api {
         if !period.available_at(now) {
             return Ok(error(400, "coverage period extends beyond today (UTC)"));
         }
+        let render_row = |feed: &Feed, enabled, detail| {
+            self.feed(feed, enabled, period, &jobs, detail, now)
+                .map(|row| {
+                    if archive {
+                        dataset_row(
+                            row,
+                            &feed.id,
+                            catalog
+                                .get(&feed.id)
+                                .and_then(|entry| entry.label.as_deref()),
+                        )
+                    } else {
+                        row
+                    }
+                })
+        };
         if let Some(id) = id {
             let Some((feed, enabled)) = entries.into_iter().find(|(feed, _)| feed.id == id) else {
                 return Ok(error(
@@ -726,41 +742,11 @@ impl Api {
                     },
                 ));
             };
-            return self
-                .feed(feed, enabled, period, &jobs, true, now)
-                .map(|row| {
-                    (
-                        200,
-                        if archive {
-                            dataset_row(
-                                row,
-                                &feed.id,
-                                catalog
-                                    .get(&feed.id)
-                                    .and_then(|entry| entry.label.as_deref()),
-                            )
-                        } else {
-                            row
-                        },
-                    )
-                });
+            return render_row(feed, enabled, true).map(|row| (200, row));
         }
         let feeds = entries
             .filter(|(feed, _)| venue.is_none_or(|venue| feed.venue == venue))
-            .map(|(feed, enabled)| {
-                let row = self.feed(feed, enabled, period, &jobs, false, now)?;
-                Ok(if archive {
-                    dataset_row(
-                        row,
-                        &feed.id,
-                        catalog
-                            .get(&feed.id)
-                            .and_then(|entry| entry.label.as_deref()),
-                    )
-                } else {
-                    row
-                })
-            })
+            .map(|(feed, enabled)| render_row(feed, enabled, false))
             .collect::<Result<Vec<_>>>()?;
         let today = now / crate::freshness::MINUTE_MS;
         let range_end = crate::coverage::date_label(today)?;
