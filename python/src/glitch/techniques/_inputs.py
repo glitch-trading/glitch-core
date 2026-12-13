@@ -30,6 +30,8 @@ class FundingEvent(Protocol):
 class Batch:
     candles: Sequence[Bar]
     funding: Sequence[FundingEvent]
+    asset: str | None = None
+    venue: str | None = None
 
     def validate_closes(self) -> None:
         if any(not bar.close.is_finite() or bar.close <= 0 for bar in self.candles):

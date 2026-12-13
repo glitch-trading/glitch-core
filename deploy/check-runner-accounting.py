@@ -4,10 +4,8 @@ from threading import Event
 
 from glitch.sandbox import HOUR_MS, backtest
 
-source = """from array import array
-class Buy:
-    def signal(self, batch, params):
-        return array('b', [1] * len(batch.candles))
+source = """trigger('candle', '1h')
+target = 1
 """
 bars = [(i * HOUR_MS, "100", "101", "99", "100") for i in range(5)]
 result = json.loads(

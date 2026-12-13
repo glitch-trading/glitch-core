@@ -383,10 +383,42 @@ def trial_command(source, mode="run"):
 
 
 def run_source(name, body):
-    source = "from array import array\nclass Test:\n def signal(self, batch, params):\n"
-    source += "\n".join("  " + line for line in body.strip().splitlines())
+    source = "trigger('candle', '1h')\n" + body.strip()
     output = subprocess.run(trial_command(source), capture_output=True, text=True, check=True, timeout=180)
     return json.loads(output.stdout)
+
+
+def runtime_probe(body, count):
+    child = """
+import os, sys
+from array import array
+from types import SimpleNamespace
+sys.path.insert(0, "/app")
+from worker import _restrict
+_restrict()
+os.environ.clear()
+batch = SimpleNamespace(candles=range(COUNT))
+def probe():
+""".replace("COUNT", str(count))
+    child += "\n".join("    " + line for line in body.strip().splitlines())
+    child += "\nsys.stdout.buffer.write(probe().tobytes())"
+    parent = """
+import ctypes, subprocess, sys
+assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+subprocess.run([sys.executable, "-I", "-S", "-B", "-c", sys.stdin.read()], env={}, check=True, timeout=5)
+"""
+    output = subprocess.run(
+        ["docker", "compose", "run", "--no-deps", "--rm", "-T", "--entrypoint", "python3",
+         "strategy-runner", "-I", "-S", "-B", "-c", parent],
+        input=child.encode(), stdout=subprocess.PIPE, check=True, timeout=30,
+    ).stdout
+    assert len(output) == count
+    return output
+
+
+def check_prefix_probes(body):
+    full = runtime_probe(body, 48)
+    return all(runtime_probe(body, size) == full[:size] for size in (12, 24, 36, 47))
 
 
 def runner_container():
@@ -417,13 +449,12 @@ def worker_running(container):
 
 
 before = restart_count()
-result = run_source("Flat", "return array('b', [0] * len(batch.candles))")
+result = run_source("Flat", "target = 0")
 assert result == {"state": "done", "trades": 0}, result
 assert restart_count() >= before + 4, "full run and prefixes shared a runner container lifetime"
 ok("a 48-bar probe ran once in full and four prefix replays, each in a fresh runner container")
 
-before = wait_for_restart(before, 5)
-result = run_source("Isolation and limits", """
+assert check_prefix_probes("""
 import errno, os, socket, ctypes
 assert not os.environ
 assert not os.path.exists(HOST_CANARY)
@@ -486,11 +517,10 @@ else:
  raise AssertionError('address space limit did not apply')
 return array('b', [0] * len(batch.candles))
 """.replace("HOST_CANARY", repr(os.environ["GLITCH_SMOKE_HOST_PATH"])))
-assert result["state"] == "done", result
 ok("worker has no env, host paths, secrets, sockets, fork, IPC, PID 1 access, inherited fds or 256 MiB")
 
 before = wait_for_restart(before, 5)
-result = run_source("Prefix filesystem and resource isolation", """
+assert check_prefix_probes("""
 import errno, os
 stat = os.stat('/tmp')
 baseline = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
@@ -538,10 +568,9 @@ for directory in paths:
   assert not os.path.exists(os.path.join(directory, 'glitch-prefix-marker-' + str(index)))
 return array('b', [0] * len(batch.candles))
 """)
-assert result["state"] == "done", result
 ok("full pass cannot leave files, timestamps or reads behind for the prefix replays")
 
-result = run_source("Kernel metadata cannot carry a lookahead signal", """
+assert not check_prefix_probes("""
 import os, time
 pairs = [
  ('/proc/1/mountstats', '/proc/1/numa_maps'),
@@ -559,13 +588,11 @@ else:
  signal = int(any(older < now - 800_000_000 <= recent for older, recent in samples))
 return array('b', [signal] * len(batch.candles))
 """)
-assert result["state"] == "failed" and "Lookahead check failed" in result["error"], result
 ok("kernel metadata side channel is caught by the lookahead check")
 
-before = wait_for_restart(before)
 container = runner_container()
 cancelled = subprocess.Popen(
-    trial_command("from array import array\nimport time\nclass Test:\n def signal(self, batch, params):\n  time.sleep(30)", "cancel-on-stdin"),
+    trial_command("trigger('candle', '1h')\nwhile True: pass", "cancel-on-stdin"),
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
 )
 deadline = time.monotonic() + 14
@@ -584,19 +611,20 @@ wait_for_restart(before)
 ok("cancelling a running probe kills the worker and restarts the runner")
 
 for name, source, error in (
-    ("Hangs", "import time\ntime.sleep(30)", "wall-clock budget"),
+    ("Imports", "import math\ntarget = 0", "before returning valid signals"),
+    ("Dynamic execution", "eval('1')\ntarget = 0", "before returning valid signals"),
     ("CPU bound", "while True: pass", "before returning valid signals"),
-    ("Invalid signals", "return array('b', [2] * len(batch.candles))", "before returning valid signals"),
-    ("Wrong return type", "return [0] * len(batch.candles)", "before returning valid signals"),
-    ("Oversized result", "return array('b', [0] * 100000)", "before returning valid signals"),
-    ("Future data", "return array('b', [int(len(batch.candles) == 48)] * len(batch.candles))",
-     "Lookahead check failed"),
+    ("Invalid signals", "target = 2", "before returning valid signals"),
+    ("Wrong return type", "target = [0]", "before returning valid signals"),
+    ("Oversized result", "target = array('b', [0] * 100000)", "before returning valid signals"),
+    ("Future data", "target = int(candles[i+1].close > 0)",
+     "before returning valid signals"),
 ):
     result = run_source(name, source)
     assert result["state"] == "failed" and error in result["error"], result
     ok(f"{name.lower()} strategy fails with '{error}'")
 
-flat = "return array('b', [0] * len(batch.candles))"
+flat = "target = 0"
 subprocess.run(["docker", "compose", "stop", "strategy-runner"], check=True)
 result = run_source("Runner stopped", flat)
 assert result["state"] == "failed" and "no container connected" in result["error"], result

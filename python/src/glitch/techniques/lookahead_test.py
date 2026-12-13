@@ -153,7 +153,7 @@ def test_shipped_hourly_rules(name: str, warmup: int) -> None:
         batch = Batch(
             tuple(row for row in data if isinstance(row, Bar)), tuple(row for row in data if isinstance(row, Funding))
         )
-        return list(TECHNIQUES[name].signal(batch, None))
+        return list(TECHNIQUES[name](batch, None))
 
     assert evaluate(rows)[warmup] != 0
     check_warmup(name, decisions, evaluate(rows), warmup)

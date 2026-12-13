@@ -1,17 +1,27 @@
 from __future__ import annotations
 
+import ast
+import builtins
 import ctypes
 import errno
 import fcntl
 import json
+import math
 import os
 import resource
 import sys
 from array import array
+from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from types import ModuleType
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from glitch.sandbox._events import Event
+    from glitch.techniques._inputs import Batch
 
 SCMP_ACT_ERRNO = 0x00050000
 SCMP_ACT_ALLOW = 0x7FFF0000
@@ -162,32 +172,247 @@ def _restrict() -> None:
         seccomp.seccomp_release(context)
 
 
+_SAFE_BUILTINS = {
+    name: vars(builtins)[name]
+    for name in (
+        "__build_class__ abs all any bool dict enumerate filter float int isinstance iter len list map max min next "
+        "object range reversed round set sorted str sum tuple zip ArithmeticError AssertionError IndexError KeyError "
+        "TypeError ValueError ZeroDivisionError"
+    ).split()
+}
+_MATH = "ceil floor sqrt exp log log10 isfinite isclose fabs fsum pi e".split()
+_SYNTAX = (
+    ast.Module,
+    ast.FunctionDef,
+    ast.ClassDef,
+    ast.Return,
+    ast.Assign,
+    ast.AugAssign,
+    ast.AnnAssign,
+    ast.For,
+    ast.While,
+    ast.If,
+    ast.Match,
+    ast.Raise,
+    ast.Try,
+    ast.Assert,
+    ast.Expr,
+    ast.Pass,
+    ast.Break,
+    ast.Continue,
+    ast.BoolOp,
+    ast.NamedExpr,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.Lambda,
+    ast.IfExp,
+    ast.Dict,
+    ast.Set,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+    ast.Compare,
+    ast.Call,
+    ast.FormattedValue,
+    ast.JoinedStr,
+    ast.Constant,
+    ast.Attribute,
+    ast.Subscript,
+    ast.Starred,
+    ast.Name,
+    ast.List,
+    ast.Tuple,
+    ast.Slice,
+    ast.expr_context,
+    ast.boolop,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.comprehension,
+    ast.ExceptHandler,
+    ast.arguments,
+    ast.arg,
+    ast.keyword,
+    ast.match_case,
+    ast.MatchValue,
+    ast.MatchSingleton,
+    ast.MatchSequence,
+    ast.MatchMapping,
+    ast.MatchStar,
+    ast.MatchAs,
+    ast.MatchOr,
+)
+_MEMBERS = set(_MATH) | set(
+    "time_ns kind detail price size bid ask order_id "
+    "asset venue candles funding validate_closes start_ms end_ms time_ms rate open high low close "
+    "append appendleft extend extendleft pop popleft clear copy count index reverse sort add discard remove "
+    "get items keys values update setdefault is_finite is_nan sqrt quantize to_integral_value".split()
+)
+
+
+def _strategy_tree(source: str) -> ast.Module:
+    if not isinstance(source, str) or len(source) > 65536:
+        raise ValueError("Expected strategy source up to 65536 characters")
+    tree = ast.parse(source, "<strategy>")
+    methods = {
+        method.name
+        for cls in ast.walk(tree)
+        if isinstance(cls, ast.ClassDef)
+        for method in cls.body
+        if isinstance(method, ast.FunctionDef) and method.name not in _MEMBERS
+    }
+    allowed = _MEMBERS | methods
+    for node in ast.walk(tree):
+        problem = ""
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            problem = "Imports are disabled. Use the supplied strategy context."
+        elif not isinstance(node, _SYNTAX):
+            problem = f"{type(node).__name__} is outside the strategy context."
+        elif isinstance(node, ast.Name) and (
+            node.id.startswith("__")
+            or (node.id in vars(builtins) and node.id not in _SAFE_BUILTINS and node.id != "type")
+        ):
+            problem = "Use only supplied helpers and local variables."
+        elif isinstance(node, ast.Attribute) and (
+            node.attr.startswith("_") or node.attr not in allowed or not isinstance(node.ctx, ast.Load)
+        ):
+            problem = "Use public strategy methods and supplied data fields."
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef)) and (
+            node.name.startswith("__") or node.decorator_list or node.type_params
+        ):
+            problem = "Use plain classes and functions."
+        elif isinstance(node, ast.ClassDef) and (node.bases or node.keywords):
+            problem = "Class inheritance and metaclasses are disabled."
+        if problem:
+            raise ValueError(f"Strategy line {getattr(node, 'lineno', 1)}. {problem}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for method in node.body:
+                if isinstance(method, ast.FunctionDef) and method.name in methods:
+                    method.name = "_strategy_" + method.name
+        elif isinstance(node, ast.Attribute) and node.attr in methods:
+            node.attr = "_strategy_" + node.attr
+    return tree
+
+
+def _value_type(value: object) -> type[object]:
+    if type(value) not in (bool, int, float, str, list, dict, Decimal, type(None)):
+        raise ValueError("Expected a parameter value or price")
+    return type(value)
+
+
+def _signals(source: str, batch: Batch, params: object, events: list[Event] | None = None) -> array[int]:
+    from glitch.sandbox._events import MS, Event, declarations
+    from glitch.techniques._inputs import Batch, FundingEvent
+
+    tree = _strategy_tree(source)
+    schedule, limits = declarations(tree)
+    code = compile(tree, "<strategy>", "exec")
+    hourly = events is None
+    if events is None:
+        schedule.check_hourly()
+        batch.validate_closes()
+        events = [
+            Event(bar.end_ms * MS, "candle", "1h", bar.close, opening=bar.open, peak=bar.high, trough=bar.low)
+            for bar in batch.candles
+            if isinstance(bar, Candle)
+        ]
+        if len(events) != len(batch.candles):
+            raise ValueError("Expected hourly candles")
+    history: list[Event] = []
+    known: list[FundingEvent] = []
+    visible = Batch(history, known, batch.asset, batch.venue)
+    state: dict[str, object] = {}
+    position = 0
+    result = array("b")
+    scope: dict[str, object] = {
+        "__name__": "authored_strategy",
+        "__builtins__": _SAFE_BUILTINS.copy(),
+        "array": array,
+        "Decimal": Decimal,
+        "deque": deque,
+        "math": SimpleNamespace(**{name: vars(math)[name] for name in _MATH}),
+        "type": _value_type,
+        "Batch": Batch,
+        "Candle": Candle,
+        "Funding": Funding,
+        "FundingEvent": FundingEvent,
+        "Mapping": Mapping,
+        "batch": visible,
+        "params": params,
+    }
+    previous = -1
+    last_tick = -1
+    for event in events:
+        if event.time_ns < previous:
+            raise ValueError("Expected chronological events")
+        if hourly and schedule.kind != "candle":
+            matched = schedule.due(event.time_ns)
+            event = Event(event.time_ns, "clock", "", event.price)
+        else:
+            matched = schedule.matches(event)
+        if matched and schedule.kind in ("cron", "interval"):
+            matched = event.time_ns != last_tick
+            last_tick = event.time_ns
+        previous = event.time_ns
+        if not matched:
+            result.append(position if hourly else 2)
+            continue
+        while len(known) < len(batch.funding) and batch.funding[len(known)].time_ms * MS < event.time_ns:
+            known.append(batch.funding[len(known)])
+        i = len(history)
+        history.append(event)
+        if i < schedule.warmup:
+            result.append(0 if hourly else 2)
+            continue
+        local = scope.copy()
+        local.update(
+            event=event,
+            candle=event,
+            history=history,
+            candles=history,
+            i=i,
+            state=state,
+            position=position,
+            long=False,
+            short=False,
+        )
+        exec(code, local)
+        target = local.get("target")
+        if type(target) is not int or target not in (-1, 0, 1):
+            raise ValueError("Set target to -1, 0 or 1 on every trigger")
+        position = limits.apply(event, position, target)
+        result.append(position)
+    return result
+
+
 def _main() -> None:
     _restrict()
     os.environ.clear()
     sys.path.insert(0, "/app")
+    from glitch.sandbox._events import read_event
     from glitch.techniques._inputs import Batch
 
-    source, bars, funding, params = json.load(sys.stdin)
+    if TYPE_CHECKING:
+        from glitch.sandbox._protocol import market_identity
+    else:
+        from runner._protocol import market_identity
+
+    source, bars, funding, params, *extra = json.load(sys.stdin)
+    asset, venue = market_identity(extra)
+    stream = None
+    if bars and isinstance(bars[0], dict):
+        if funding:
+            raise ValueError("Funding is only available for hourly archives")
+        stream = [read_event(row) for row in bars]
+        bars = []
     candles = tuple(
         Candle(start, start + 3_600_000, Decimal(open_), Decimal(high), Decimal(low), Decimal(close))
         for start, open_, high, low, close in bars
     )
     events = tuple(Funding(time_ms, Decimal(rate)) for time_ms, rate in funding)
-    module = ModuleType("authored_strategy")
-    sys.modules[module.__name__] = module
-    exec(compile(source, "<strategy>", "exec"), module.__dict__)
-    classes = {
-        value
-        for value in module.__dict__.values()
-        if isinstance(value, type) and value.__module__ == module.__name__ and callable(getattr(value, "signal", None))
-    }
-    if len(classes) != 1:
-        raise ValueError("Define exactly one class with a signal method")
-    strategy = classes.pop()()
-    result = strategy.signal(Batch(candles, events), params)
-    if type(result) is not array or result.typecode != "b":
-        raise ValueError("Strategy must return array('b')")
+    result = _signals(source, Batch(candles, events, asset, venue), params, stream)
     sys.stdout.buffer.write(b"S" + result.tobytes())
 
 

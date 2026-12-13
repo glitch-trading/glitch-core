@@ -5,6 +5,7 @@ RUN apt-get update \
 
 FROM python-runtime
 COPY python/src/glitch/sandbox/_container.py python/src/glitch/sandbox/_protocol.py /app/runner/
+COPY python/src/glitch/sandbox/_events.py /app/glitch/sandbox/_events.py
 COPY python/src/glitch/sandbox/_worker.py /app/worker.py
 COPY python/src/glitch/techniques/_inputs.py /app/glitch/techniques/_inputs.py
 RUN install -d -o 10001 -g 10001 -m 0700 /run/glitch-runner \

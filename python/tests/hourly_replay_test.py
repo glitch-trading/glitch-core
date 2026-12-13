@@ -39,7 +39,7 @@ def test_registered_technique_replays_at_next_open(technique: str, close: str, r
         for i in range(28)
     ]
     funding = [Funding(i * HOUR, Decimal(rate)) for i in range(28)]
-    signals = list(TECHNIQUES[technique].signal(Batch(candles, funding), None))
+    signals = list(TECHNIQUES[technique](Batch(candles, funding), None))
     bars = [(c.end_ms - HOUR, "100", str(c.high), str(c.low), str(c.close)) for c in candles]
     events = [(event.time_ms, str(event.rate)) for event in funding]
     replay = partial(

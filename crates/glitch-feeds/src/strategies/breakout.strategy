@@ -1,0 +1,13 @@
+trigger("candle", "1h", 24)
+entry_bars = candles[i - 24:i]
+exit_bars = candles[i - 12:i]
+target = position
+if position > 0 and candle.close < min(bar.low for bar in exit_bars):
+    target = 0
+elif position < 0 and candle.close > max(bar.high for bar in exit_bars):
+    target = 0
+if target == 0:
+    if candle.close > max(bar.high for bar in entry_bars):
+        target = 1
+    elif candle.close < min(bar.low for bar in entry_bars):
+        target = -1

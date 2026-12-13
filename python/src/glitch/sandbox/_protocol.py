@@ -46,3 +46,13 @@ def write_frame(conn: socket.socket, data: bytes, check: Callable[[], None]) -> 
             if not written:
                 raise EOFError("runner connection closed")
             pending = pending[written:]
+
+
+def market_identity(extra: list[object]) -> tuple[str | None, str | None]:
+    if not extra:
+        return None, None
+    if len(extra) == 1 and isinstance(extra[0], list) and len(extra[0]) == 2:
+        asset, venue = extra[0]
+        if all(isinstance(value, str) and 1 <= len(value) <= 80 and value.isprintable() for value in (asset, venue)):
+            return asset, venue
+    raise ValueError("Expected one asset and venue")

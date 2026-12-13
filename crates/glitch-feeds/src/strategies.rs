@@ -36,18 +36,15 @@ pub fn initialize(db: &mut Connection) -> Result<()> {
         (
             "breakout",
             "Breakout",
-            include_str!("../../../python/src/glitch/techniques/breakout.py"),
+            include_str!("strategies/breakout.strategy"),
         ),
         (
             "funding",
             "Funding",
-            include_str!("../../../python/src/glitch/techniques/funding.py"),
+            include_str!("strategies/funding.strategy"),
         ),
     ] {
-        let version = save_source(
-            &tx,
-            &source.replace("from ._inputs", "from glitch.techniques._inputs"),
-        )?;
+        let version = save_source(&tx, source)?;
         tx.execute(
             "INSERT INTO strategies (id, name, version, read_only) VALUES (?1, ?2, ?3, 1)
              ON CONFLICT(id) DO UPDATE SET version=excluded.version WHERE read_only=1",

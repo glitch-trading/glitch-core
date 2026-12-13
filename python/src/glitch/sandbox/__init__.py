@@ -16,6 +16,8 @@ from typing import NotRequired, TypedDict, Unpack
 
 from glitch.engine import replay_hourly
 
+from ._events import clock_ticks as clock_ticks
+from ._events import trigger as trigger
 from ._protocol import (
     HOUR_MS as HOUR_MS,
 )
@@ -92,20 +94,24 @@ def _listener_lease(socket_path: Path, lock_path: Path = _LISTENER_LOCK) -> Iter
         os.close(lock)
 
 
-def _run(
+def _exchange_job(
     source: str,
-    bars: list[Bar],
+    bars: list[Bar] | list[dict[str, object]],
     funding: list[Funding],
     params: Json,
     cancel: Event,
     socket_path: Path,
     *,
     lock_path: Path = _LISTENER_LOCK,
-) -> list[int]:
+    market: tuple[str, str] | None = None,
+) -> bytes:
     if cancel.is_set():
         raise SandboxCancelled("Strategy run cancelled")
     try:
-        payload = json.dumps([source, bars, funding, params], allow_nan=False).encode("ascii")
+        job: list[object] = [source, bars, funding, params]
+        if market is not None:
+            job.append(market)
+        payload = json.dumps(job, allow_nan=False).encode("ascii")
     except (ValueError, TypeError, RecursionError) as error:
         raise SandboxError("Strategy input must be JSON serializable") from error
     if len(payload) > MAX_INPUT:
@@ -143,7 +149,51 @@ def _run(
         raise SandboxError("Strategy exceeded its wall-clock budget")
     if output == b"E":
         raise SandboxError("Strategy failed before returning valid signals")
+    return output
+
+
+def _run(
+    source: str,
+    bars: list[Bar],
+    funding: list[Funding],
+    params: Json,
+    cancel: Event,
+    socket_path: Path,
+    *,
+    lock_path: Path = _LISTENER_LOCK,
+    market: tuple[str, str] | None = None,
+) -> list[int]:
+    output = _exchange_job(source, bars, funding, params, cancel, socket_path, lock_path=lock_path, market=market)
     return _decode(output, len(bars))
+
+
+def evaluate_events(
+    source: str,
+    events: list[dict[str, object]],
+    params: Json,
+    *,
+    market: tuple[str, str],
+    cancel: Event,
+    socket_path: Path = Path(SOCKET_PATH),
+    lock_path: Path = _LISTENER_LOCK,
+) -> list[int | None]:
+    from ._events import read_event
+    from ._protocol import market_identity
+
+    market_identity([list(market)])
+
+    if not 1 <= len(events) <= MAX_BARS or len(source) > 65536:
+        raise SandboxError("Expected a bounded strategy and 1 to 10000 events")
+    previous = -1
+    for row in events:
+        event = read_event(row)
+        if event.time_ns < previous:
+            raise SandboxError("Expected chronological events")
+        previous = event.time_ns
+    output = _exchange_job(source, events, [], params, cancel, socket_path, lock_path=lock_path, market=market)
+    if len(output) != len(events) + 1 or output[:1] != b"S" or any(v not in (0, 1, 2, 255) for v in output[1:]):
+        raise SandboxError("Strategy returned malformed event decisions")
+    return [None if v == 2 else -1 if v == 255 else v for v in output[1:]]
 
 
 def backtest(
@@ -154,15 +204,18 @@ def backtest(
     *,
     cancel: Event,
     socket_path: Path = Path(SOCKET_PATH),
+    market: tuple[str, str] | None = None,
     **config: Unpack[ReplayConfig],
 ) -> str:
     if not 2 <= len(bars) <= MAX_BARS or len(funding) > MAX_BARS or len(source) > 65536:
         raise SandboxError("Strategy input falls outside the supported size limits")
-    signals = _run(source, bars, funding, params, cancel, socket_path)
+    signals = _run(source, bars, funding, params, cancel, socket_path, market=market)
     count = len(bars)
     for prefix in sorted({max(1, count // 4), count // 2, count * 3 // 4, count - 1}):
         end = bars[prefix - 1][0] + HOUR_MS
-        truncated = _run(source, bars[:prefix], [row for row in funding if row[0] < end], params, cancel, socket_path)
+        truncated = _run(
+            source, bars[:prefix], [row for row in funding if row[0] < end], params, cancel, socket_path, market=market
+        )
         for index, (actual, expected) in enumerate(zip(truncated, signals[:prefix], strict=True)):
             if actual != expected:
                 raise LookaheadViolation(prefix, index)
