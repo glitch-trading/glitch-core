@@ -105,9 +105,25 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
         control.record(&action, &grant, Some(&risk), 20),
         Err(Denied::Expired)
     ));
-    control.record(&action, &grant, Some(&risk), 10)?;
+    let mut restarted = Control::open(&path, &config)?;
     assert!(matches!(
-        other.record(&action, &grant, Some(&risk), 10),
+        restarted.authorize(&action, 10, 20),
+        Err(Denied::Disabled)
+    ));
+    restarted.enable()?;
+    let mut separate = Control::open(&dir.path().join("separate.db"), &config)?;
+    separate.enable()?;
+    for unrelated in [&mut restarted, &mut separate, &mut other] {
+        assert!(matches!(
+            unrelated.record(&action, &grant, Some(&risk), 10),
+            Err(Denied::Scope)
+        ));
+        assert!(!unrelated.recorded("alice", "fixture", action.id)?);
+    }
+    control.record(&action, &grant, Some(&risk), 10)?;
+    let other_grant = other.authorize(&action, 10, 20)?;
+    assert!(matches!(
+        other.record(&action, &other_grant, Some(&risk), 10),
         Err(Denied::Duplicate)
     ));
     assert!(control.recorded("alice", "fixture", action.id)?);
@@ -115,12 +131,12 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
     assert!(control.recorded("alice", "other", action.id).is_err());
     control.disable()?;
     assert!(matches!(
-        other.record(&action, &grant, Some(&risk), 10),
+        other.record(&action, &other_grant, Some(&risk), 10),
         Err(Denied::Disabled)
     ));
     other.enable()?;
     assert!(matches!(
-        other.record(&action, &grant, Some(&risk), 10),
+        other.record(&action, &other_grant, Some(&risk), 10),
         Err(Denied::Scope)
     ));
     let restarted = Control::open(&path, &config)?;

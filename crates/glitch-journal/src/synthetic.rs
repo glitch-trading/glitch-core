@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 
@@ -48,6 +49,7 @@ pub struct Action<'a> {
 
 pub struct Grant<'a> {
     action: Action<'a>,
+    issuer: Arc<()>,
     epoch: i64,
     issued_at: u64,
     expires_at: u64,
@@ -83,6 +85,7 @@ impl From<rusqlite::Error> for Denied {
 pub struct Control<'a> {
     db: Connection,
     config: &'a Config<'a>,
+    identity: Arc<()>,
     enabled_epoch: Option<i64>,
 }
 
@@ -179,6 +182,7 @@ impl<'a> Control<'a> {
         Ok(Self {
             db,
             config,
+            identity: Arc::new(()),
             enabled_epoch: None,
         })
     }
@@ -228,6 +232,7 @@ impl<'a> Control<'a> {
         }
         Ok(Grant {
             action: *action,
+            issuer: Arc::clone(&self.identity),
             epoch,
             issued_at: now,
             expires_at,
@@ -242,7 +247,7 @@ impl<'a> Control<'a> {
         now: u64,
     ) -> Result<(), Denied> {
         self.check_scope(action)?;
-        if grant.action != *action {
+        if grant.action != *action || !Arc::ptr_eq(&grant.issuer, &self.identity) {
             return Err(Denied::Scope);
         }
         if now < grant.issued_at || now >= grant.expires_at {
