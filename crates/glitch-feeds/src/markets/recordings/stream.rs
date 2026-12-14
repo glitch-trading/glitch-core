@@ -408,7 +408,7 @@ impl<'a> Capture<'a> {
         reason.into()
     }
 
-    async fn snapshot(&self) -> Result<String, Stop> {
+    async fn snapshot(&self) -> Result<Vec<u8>, Stop> {
         let usd_m = USD_M_SYMBOLS.contains(&self.instrument);
         if self.venue != "binance" {
             return Err(GapReason::Sequence.into());
@@ -423,7 +423,7 @@ impl<'a> Capture<'a> {
             self.instrument,
             &self.sources.endpoints.active(service),
         );
-        let response = self
+        let mut response = self
             .http
             .get(url)
             .send()
@@ -442,9 +442,12 @@ impl<'a> Capture<'a> {
         {
             return Err(GapReason::Overflow.into());
         }
-        let body = response.text().await.map_err(|_| GapReason::Disconnect)?;
-        if body.len() > MAX_SNAPSHOT {
-            return Err(GapReason::Overflow.into());
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| GapReason::Disconnect)? {
+            if chunk.len() > MAX_SNAPSHOT - body.len() {
+                return Err(GapReason::Overflow.into());
+            }
+            body.extend_from_slice(&chunk);
         }
         Ok(body)
     }
