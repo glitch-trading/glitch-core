@@ -164,6 +164,39 @@ fn reconciliation_refuses_unsupported_journaled_orders_before_lookup() {
 }
 
 #[test]
+fn reconciliation_refuses_out_of_precision_intents_before_lookup() {
+    for (price, quantity) in [
+        ("40000.1", "0.02"),
+        ("100.001", "0.02"),
+        ("40000", "0.020001"),
+    ] {
+        let fixture = Fixture::new();
+        let mut journal = fixture.journal();
+        let intent = Intent::new(
+            ID,
+            "BTC",
+            glitch_journal::Side::Sell,
+            dec(price),
+            dec(quantity),
+            true,
+        )
+        .unwrap();
+        let _unsent = journal.record_intent(&intent).unwrap();
+        drop(journal);
+
+        let mut journal = fixture.journal();
+        assert!(matches!(
+            reconcile_reduce_ioc(&mut journal, ID, |_, _| panic!(
+                "out-of-precision intent reached lookup"
+            )),
+            Err(ReduceIocError::Preflight)
+        ));
+        assert_eq!(journal.history(ID).unwrap(), [State::Pending]);
+        assert_eq!(journal.unresolved().unwrap(), [ID]);
+    }
+}
+
+#[test]
 fn timeout_survives_restart_and_can_only_be_reconciled_by_client_id() {
     let fixture = Fixture::new();
     let mut journal = fixture.journal();

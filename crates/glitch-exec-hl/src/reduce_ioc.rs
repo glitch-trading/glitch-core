@@ -68,17 +68,7 @@ pub fn submit_reduce_ioc(
 
     let price = *order.limit.as_dec();
     let quantity = *order.quantity.as_dec();
-    let significant_exponent =
-        i32::try_from(price.digit_bounds().1 - 4).map_err(|_| ReduceIocError::Preflight)?;
-    let exponent = if Ticks::from_dec_exact(&order.limit, 0).is_ok() {
-        0
-    } else {
-        significant_exponent.max(-1)
-    };
-    Ticks::from_dec_exact(&order.limit, exponent.min(0)).map_err(|_| ReduceIocError::Preflight)?;
-    Lots::from_dec_exact(&order.quantity, -5).map_err(|_| ReduceIocError::Preflight)?;
-    let price_text = exact_wire_decimal(price, -1)?;
-    let quantity_text = exact_wire_decimal(quantity, -5)?;
+    let (price_text, quantity_text) = btc_wire_values(order.limit, order.quantity)?;
 
     let side = match order.side {
         Side::Buy => glitch_journal::Side::Buy,
@@ -139,6 +129,10 @@ pub fn reconcile_reduce_ioc(
     if intent.instrument() != "BTC" || !intent.reduce_only() {
         return Err(ReduceIocError::Preflight);
     }
+    let limit = Price::new(intent.price()).map_err(|_| ReduceIocError::Preflight)?;
+    let quantity = Qty::new(intent.quantity()).map_err(|_| ReduceIocError::Preflight)?;
+    btc_wire_values(limit, quantity)?;
+
     let observation = mock_lookup(journal.binding(), client_id).ok_or(ReduceIocError::Unknown)?;
     journal.reconcile(client_id, observation)?;
     Ok(())
@@ -155,6 +149,23 @@ fn valid_client_id(id: &str) -> bool {
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     })
+}
+
+fn btc_wire_values(limit: Price, quantity: Qty) -> Result<(String, String), ReduceIocError> {
+    let price = *limit.as_dec();
+    let significant_exponent =
+        i32::try_from(price.digit_bounds().1 - 4).map_err(|_| ReduceIocError::Preflight)?;
+    let exponent = if Ticks::from_dec_exact(&limit, 0).is_ok() {
+        0
+    } else {
+        significant_exponent.max(-1)
+    };
+    Ticks::from_dec_exact(&limit, exponent.min(0)).map_err(|_| ReduceIocError::Preflight)?;
+    Lots::from_dec_exact(&quantity, -5).map_err(|_| ReduceIocError::Preflight)?;
+    Ok((
+        exact_wire_decimal(price, -1)?,
+        exact_wire_decimal(*quantity.as_dec(), -5)?,
+    ))
 }
 
 fn exact_wire_decimal(value: Dec, exponent: i32) -> Result<String, ReduceIocError> {
