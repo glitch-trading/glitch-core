@@ -313,6 +313,8 @@ fn candles_aggregate_only_buckets_the_stream_fully_covered() {
 
 #[test]
 fn stats_report_recorded_context_and_never_invent_the_rest() {
+    use glitch_feeds::instrument_catalog::{AdmissionError, Catalog, Operation, Product};
+
     let fixture = Fixture::new();
     fixture.put(
         "hyperliquid",
@@ -348,6 +350,31 @@ fn stats_report_recorded_context_and_never_invent_the_rest() {
     let spot = fixture.ok("BTC-USD/venues/coinbase/stats", "", NOW);
     assert_eq!(spot["mark"]["status"], "not_supported");
     assert_eq!(spot["funding"]["status"], "not_supported");
+
+    let catalog = Catalog::discover(&[&fixture.markets]).unwrap();
+    for (base, quote, product, supports_funding) in [
+        ("BTC", "USD", Product::Perpetual {}, true),
+        ("ETH", "USD", Product::Perpetual {}, true),
+        ("BTC", "USD", Product::Spot {}, false),
+        ("BTC", "USDT", Product::Perpetual {}, false),
+    ] {
+        let rows = catalog
+            .instruments()
+            .filter(|row| row.base == base && row.quote == quote && row.id.product == product)
+            .collect::<Vec<_>>();
+        assert!(!rows.is_empty(), "{base}/{quote} {product:?}");
+        for instrument in rows {
+            assert_eq!(
+                catalog.revalidate(catalog.revision(), &instrument.id, &[Operation::Funding]),
+                if supports_funding {
+                    Ok(())
+                } else {
+                    Err(AdmissionError::Unsupported(Operation::Funding))
+                },
+                "{base}/{quote} {product:?}"
+            );
+        }
+    }
 }
 
 #[test]
