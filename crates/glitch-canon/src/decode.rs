@@ -33,7 +33,11 @@ fn parse(raw: &RawValue, depth: usize) -> serde_json::Result<Value> {
             let elements: Vec<&RawValue> = serde_json::from_str(text)?;
             elements
                 .into_iter()
-                .map(|child| parse(child, depth + 1))
+                .enumerate()
+                .map(|(index, child)| {
+                    parse(child, depth + 1)
+                        .map_err(|error| invalid(format_args!("array index {index}: {error}")))
+                })
                 .collect::<Result<_, _>>()
                 .map(Value::Array)
         }
@@ -77,7 +81,8 @@ impl<'de> Visitor<'de> for ObjectVisitor {
                     "duplicate JSON key {key:?}"
                 )));
             }
-            let value = parse(raw, self.0 + 1).map_err(de::Error::custom)?;
+            let value = parse(raw, self.0 + 1)
+                .map_err(|error| de::Error::custom(format_args!("field {key:?}: {error}")))?;
             entries.push((key, value));
         }
         Ok(Value::Object(entries))
