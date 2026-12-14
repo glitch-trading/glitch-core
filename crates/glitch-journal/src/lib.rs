@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::cmp::Ordering;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
+pub mod synthetic;
 
 #[cfg(test)]
 mod tests;
