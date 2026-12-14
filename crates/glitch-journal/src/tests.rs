@@ -191,3 +191,24 @@ fn halt_blocks_each_mutation_and_preserves_audit_history() -> Result<(), Error> 
     );
     Ok(())
 }
+
+#[test]
+fn legacy_synthetic_journal_preserves_unconfirmed_intents() -> Result<(), Error> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("orders.db");
+    let db = Connection::open(&path)?;
+    db.execute_batch(include_str!("schema.sql"))?;
+    db.execute_batch(
+        "INSERT INTO binding VALUES (1, 'polymarket', 'synthetic', 'fixture-account');
+         INSERT INTO intents VALUES ('fixture-order', 'condition-1/token-123', 1, '0.51', '2', 0);
+         INSERT INTO events (client_id, state) VALUES ('fixture-order', 'unknown');",
+    )?;
+    drop(db);
+
+    let binding = Binding::new(Market::Polymarket, "synthetic", "fixture-account")?;
+    let journal = Journal::open(&path, &binding)?;
+    assert_eq!(journal.unresolved()?, ["fixture-order"]);
+    assert_eq!(journal.state("fixture-order")?, State::Unknown);
+    assert!(journal.cumulative_fill("fixture-order")?.is_none());
+    Ok(())
+}
