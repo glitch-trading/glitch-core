@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import os
 import select
@@ -16,12 +17,21 @@ from typing import NotRequired, TypedDict, Unpack
 
 from glitch.engine import replay_hourly
 
-from ._events import clock_ticks as clock_ticks
+from ._events import read_event, reject_legacy_format
 from ._events import trigger as trigger
 from ._protocol import (
     HOUR_MS as HOUR_MS,
 )
-from ._protocol import MAX_BARS, MAX_INPUT, SOCKET_PATH, START_SECONDS, WALL_SECONDS, read_frame, write_frame
+from ._protocol import (
+    MAX_BARS,
+    MAX_INPUT,
+    SOCKET_PATH,
+    START_SECONDS,
+    WALL_SECONDS,
+    market_identity,
+    read_frame,
+    write_frame,
+)
 
 type Bar = tuple[int, str, str, str, str]
 type Funding = tuple[int, str]
@@ -61,6 +71,21 @@ def _check_deadline(cancel: Event, deadline: float) -> None:
         raise SandboxCancelled("Strategy run cancelled")
     if monotonic() >= deadline:
         raise SandboxError("Strategy exceeded its wall-clock budget")
+
+
+def _reject_legacy(source: str) -> None:
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return
+    try:
+        reject_legacy_format(tree)
+    except ValueError as error:
+        raise SandboxError(str(error)) from error
+
+
+def _prefixes(count: int) -> list[int]:
+    return sorted(size for size in {max(1, count // 4), count // 2, count * 3 // 4, count - 1} if 0 < size < count)
 
 
 def _decode(output: bytes, count: int) -> list[int]:
@@ -107,6 +132,7 @@ def _exchange_job(
 ) -> bytes:
     if cancel.is_set():
         raise SandboxCancelled("Strategy run cancelled")
+    _reject_legacy(source)
     try:
         job: list[object] = [source, bars, funding, params]
         if market is not None:
@@ -167,6 +193,12 @@ def _run(
     return _decode(output, len(bars))
 
 
+def _decode_events(output: bytes, count: int) -> list[int | None]:
+    if len(output) != count + 1 or output[:1] != b"S" or any(v not in (0, 1, 2, 255) for v in output[1:]):
+        raise SandboxError("Strategy returned malformed event decisions")
+    return [None if v == 2 else -1 if v == 255 else v for v in output[1:]]
+
+
 def evaluate_events(
     source: str,
     events: list[dict[str, object]],
@@ -177,23 +209,32 @@ def evaluate_events(
     socket_path: Path = Path(SOCKET_PATH),
     lock_path: Path = _LISTENER_LOCK,
 ) -> list[int | None]:
-    from ._events import read_event
-    from ._protocol import market_identity
-
-    market_identity([list(market)])
-
     if not 1 <= len(events) <= MAX_BARS or len(source) > 65536:
         raise SandboxError("Expected a bounded strategy and 1 to 10000 events")
-    previous = -1
-    for row in events:
-        event = read_event(row)
-        if event.time_ns < previous:
-            raise SandboxError("Expected chronological events")
-        previous = event.time_ns
-    output = _exchange_job(source, events, [], params, cancel, socket_path, lock_path=lock_path, market=market)
-    if len(output) != len(events) + 1 or output[:1] != b"S" or any(v not in (0, 1, 2, 255) for v in output[1:]):
-        raise SandboxError("Strategy returned malformed event decisions")
-    return [None if v == 2 else -1 if v == 255 else v for v in output[1:]]
+    try:
+        market_identity([list(market)])
+        previous = -1
+        for row in events:
+            event = read_event(row)
+            if event.time_ns < previous:
+                raise SandboxError("Expected chronological events")
+            previous = event.time_ns
+    except ValueError as error:
+        raise SandboxError(f"Invalid strategy input: {error}") from error
+
+    def run(rows: list[dict[str, object]]) -> list[int | None]:
+        output = _exchange_job(source, rows, [], params, cancel, socket_path, lock_path=lock_path, market=market)
+        return _decode_events(output, len(rows))
+
+    decisions = run(events)
+    for prefix in _prefixes(len(events)):
+        truncated = run(events[:prefix])
+        for index, (actual, expected) in enumerate(zip(truncated, decisions[:prefix], strict=True)):
+            if actual != expected:
+                raise LookaheadViolation(prefix, index)
+    if cancel.is_set():
+        raise SandboxCancelled("Strategy run cancelled")
+    return decisions
 
 
 def backtest(
@@ -211,7 +252,7 @@ def backtest(
         raise SandboxError("Strategy input falls outside the supported size limits")
     signals = _run(source, bars, funding, params, cancel, socket_path, market=market)
     count = len(bars)
-    for prefix in sorted({max(1, count // 4), count // 2, count * 3 // 4, count - 1}):
+    for prefix in _prefixes(count):
         end = bars[prefix - 1][0] + HOUR_MS
         truncated = _run(
             source, bars[:prefix], [row for row in funding if row[0] < end], params, cancel, socket_path, market=market

@@ -217,10 +217,30 @@ def _call(node: ast.AST, name: str) -> bool:
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
 
 
+LEGACY_FORMAT = (
+    "Class-based strategies with a signal method are no longer supported. "
+    "Rewrite the strategy to start with trigger(...) and assign target to -1, 0 or 1 on every trigger."
+)
+
+
+def _trigger_call(tree: ast.Module) -> ast.expr | None:
+    first = tree.body[0] if tree.body else None
+    return first.value if isinstance(first, ast.Expr) and _call(first.value, "trigger") else None
+
+
+def reject_legacy_format(tree: ast.Module) -> None:
+    if _trigger_call(tree) is None and any(
+        isinstance(node, ast.ClassDef)
+        and any(isinstance(method, ast.FunctionDef) and method.name == "signal" for method in node.body)
+        for node in tree.body
+    ):
+        raise ValueError(LEGACY_FORMAT)
+
+
 def declarations(tree: ast.Module) -> tuple[Trigger, Limits]:
-    if not tree.body or not isinstance(tree.body[0], ast.Expr) or not _call(tree.body[0].value, "trigger"):
+    call = _trigger_call(tree)
+    if call is None:
         raise ValueError("Start the strategy with one trigger")
-    call = tree.body[0].value
     assert isinstance(call, ast.Call)
     if call.keywords or len(call.args) not in (2, 3) or not all(isinstance(arg, ast.Constant) for arg in call.args):
         raise ValueError("Expected literal trigger settings")

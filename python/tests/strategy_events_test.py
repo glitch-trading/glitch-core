@@ -2,8 +2,8 @@ from decimal import Decimal
 from threading import Event as Cancel
 
 import pytest
-from glitch.sandbox import SandboxError, clock_ticks, evaluate_events, trigger
-from glitch.sandbox._events import HOUR, MINUTE, MS, Event, read_event
+from glitch.sandbox import LookaheadViolation, SandboxError, evaluate_events, trigger
+from glitch.sandbox._events import HOUR, MINUTE, MS, Event, clock_ticks, read_event
 from glitch.sandbox._worker import Candle, _signals
 from glitch.techniques._inputs import Batch
 
@@ -125,9 +125,37 @@ def test_reject_invalid_event(row: dict[str, object]) -> None:
 
 
 def test_invalid_jobs_never_reach_worker() -> None:
-    for events in ([], [dict(time_ns=2, kind="clock", price="1"), dict(time_ns=1, kind="clock", price="1")]):
+    clock: dict[str, object] = dict(time_ns=1, kind="clock", price="1")
+    cases: list[list[dict[str, object]]] = [
+        [],
+        [dict(time_ns=2, kind="clock", price="1"), dict(time_ns=1, kind="clock", price="1")],
+        [{**clock, "price": "NaN"}],
+        [{**clock, "extra": 1}],
+        [{"kind": "clock", "price": "1"}],
+        [{**clock, "time_ns": -1}],
+    ]
+    for events in cases:
         with pytest.raises(SandboxError):
             evaluate_events("target = 1", events, None, market=("BTC", "venue"), cancel=Cancel())
+    with pytest.raises(SandboxError):
+        evaluate_events("target = 1", [clock], None, market=("", "venue"), cancel=Cancel())
+
+
+def test_history_is_append_only_and_hides_future_events() -> None:
+    source = """trigger("trade", "any")
+assert len(history) == i + 1 and len(candles) == i + 1 and len(batch.candles) == i + 1
+assert history[-1] is event
+try:
+    history[i + 1]
+except IndexError:
+    target = 1
+else:
+    raise AssertionError("future event visible")
+"""
+    events = [Event(t, "trade", "buy", Decimal(p)) for t, p in enumerate([1, 2, 3, 4])]
+    assert execute(source, events) == [1, 1, 1, 1]
+    with pytest.raises(AttributeError):
+        execute('trigger("trade", "any")\nhistory.append(event)\ntarget = 0', events)
 
 
 def test_filtered_candle_stream_uses_matching_frames_and_skips_warmup() -> None:
@@ -139,18 +167,53 @@ def test_filtered_candle_stream_uses_matching_frames_and_skips_warmup() -> None:
     assert execute(source, rows) == [2, 2, 1]
 
 
+def clock_rows(count: int) -> list[dict[str, object]]:
+    return [{"time_ns": n, "kind": "clock", "price": "1"} for n in range(count)]
+
+
 def test_sdk_distinguishes_skips_from_flat_and_rejects_bad_output(monkeypatch: pytest.MonkeyPatch) -> None:
     from glitch import sandbox
 
-    rows: list[dict[str, object]] = [{"time_ns": n, "kind": "clock", "price": "1"} for n in range(4)]
     source = 'trigger("interval", "1")\ntarget = 0'
     response = b"S\x02\x00\x01\xff"
 
-    def exchange(*args: object, **kwargs: object) -> bytes:
-        return response
+    def exchange(source: str, rows: list[dict[str, object]], *args: object, **kwargs: object) -> bytes:
+        return response[: len(rows) + 1]
 
     monkeypatch.setattr(sandbox, "_exchange_job", exchange)
-    assert evaluate_events(source, rows, None, market=("BTC", "venue"), cancel=Cancel()) == [None, 0, 1, -1]
+    assert evaluate_events(source, clock_rows(4), None, market=("BTC", "venue"), cancel=Cancel()) == [None, 0, 1, -1]
     response = b"S\x02\x00\x01\x03"
     with pytest.raises(SandboxError, match="malformed"):
-        evaluate_events(source, rows, None, market=("BTC", "venue"), cancel=Cancel())
+        evaluate_events(source, clock_rows(4), None, market=("BTC", "venue"), cancel=Cancel())
+
+
+def test_event_replay_rejects_decisions_that_change_with_later_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    from glitch import sandbox
+
+    def exchange(source: str, rows: list[dict[str, object]], *args: object, **kwargs: object) -> bytes:
+        return b"S" + bytes([1 if len(rows) == 8 else 0] * len(rows))
+
+    monkeypatch.setattr(sandbox, "_exchange_job", exchange)
+    with pytest.raises(LookaheadViolation) as caught:
+        evaluate_events("target = 1", clock_rows(8), None, market=("BTC", "venue"), cancel=Cancel())
+    assert (caught.value.prefix_bars, caught.value.mismatch_bar) == (2, 0)
+
+
+def test_single_event_needs_no_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    from glitch import sandbox
+
+    calls: list[int] = []
+
+    def exchange(source: str, rows: list[dict[str, object]], *args: object, **kwargs: object) -> bytes:
+        calls.append(len(rows))
+        return b"S\x01"
+
+    monkeypatch.setattr(sandbox, "_exchange_job", exchange)
+    assert evaluate_events("target = 1", clock_rows(1), None, market=("BTC", "venue"), cancel=Cancel()) == [1]
+    assert calls == [1]
+
+
+def test_legacy_class_strategy_is_rejected_before_reaching_the_runner() -> None:
+    legacy = "class Test:\n    def signal(self, batch, params):\n        return []\n"
+    with pytest.raises(SandboxError, match="trigger.*assign target"):
+        evaluate_events(legacy, clock_rows(2), None, market=("BTC", "venue"), cancel=Cancel())

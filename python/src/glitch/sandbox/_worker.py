@@ -12,12 +12,12 @@ import resource
 import sys
 from array import array
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from glitch.sandbox._events import Event
@@ -176,8 +176,8 @@ _SAFE_BUILTINS = {
     name: vars(builtins)[name]
     for name in (
         "__build_class__ abs all any bool dict enumerate filter float int isinstance iter len list map max min next "
-        "object range reversed round set sorted str sum tuple zip ArithmeticError AssertionError IndexError KeyError "
-        "TypeError ValueError ZeroDivisionError"
+        "object range reversed round set sorted str sum tuple zip ArithmeticError AssertionError Exception IndexError "
+        "KeyError TypeError ValueError ZeroDivisionError"
     ).split()
 }
 _MATH = "ceil floor sqrt exp log log10 isfinite isclose fabs fsum pi e".split()
@@ -251,10 +251,39 @@ _MEMBERS = set(_MATH) | set(
 )
 
 
+class _View(Sequence[Any]):
+    __slots__ = ("_items",)
+
+    def __init__(self, items: list[Any]) -> None:
+        self._items = items
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._items[index]
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._items)
+
+
+def _binder(node: ast.AST) -> str | None:
+    if isinstance(node, (ast.MatchAs, ast.MatchStar, ast.ExceptHandler, ast.FunctionDef, ast.ClassDef)):
+        return node.name
+    if isinstance(node, ast.MatchMapping):
+        return node.rest
+    if isinstance(node, (ast.arg, ast.keyword)):
+        return node.arg
+    return None
+
+
 def _strategy_tree(source: str) -> ast.Module:
     if not isinstance(source, str) or len(source) > 65536:
         raise ValueError("Expected strategy source up to 65536 characters")
+    from glitch.sandbox._events import reject_legacy_format
+
     tree = ast.parse(source, "<strategy>")
+    reject_legacy_format(tree)
     methods = {
         method.name
         for cls in ast.walk(tree)
@@ -269,6 +298,8 @@ def _strategy_tree(source: str) -> ast.Module:
             problem = "Imports are disabled. Use the supplied strategy context."
         elif not isinstance(node, _SYNTAX):
             problem = f"{type(node).__name__} is outside the strategy context."
+        elif (binder := _binder(node)) is not None and binder.startswith("__"):
+            problem = "Names starting with two underscores are reserved."
         elif isinstance(node, ast.Name) and (
             node.id.startswith("__")
             or (node.id in vars(builtins) and node.id not in _SAFE_BUILTINS and node.id != "type")
@@ -322,7 +353,7 @@ def _signals(source: str, batch: Batch, params: object, events: list[Event] | No
             raise ValueError("Expected hourly candles")
     history: list[Event] = []
     known: list[FundingEvent] = []
-    visible = Batch(history, known, batch.asset, batch.venue)
+    visible = Batch(_View(history), _View(known), batch.asset, batch.venue)
     state: dict[str, object] = {}
     position = 0
     result = array("b")
@@ -370,8 +401,8 @@ def _signals(source: str, batch: Batch, params: object, events: list[Event] | No
         local.update(
             event=event,
             candle=event,
-            history=history,
-            candles=history,
+            history=visible.candles,
+            candles=visible.candles,
             i=i,
             state=state,
             position=position,
