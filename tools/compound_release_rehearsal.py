@@ -103,6 +103,15 @@ FIXTURES = (
         "journal maintainer",
     ),
     Fixture(
+        "glitch-journal",
+        "synthetic_execution",
+        "admits_one_effect_and_denies_reuse_outside_the_reviewed_scope",
+        "synthetic authorization / offline / one perpetual binding",
+        "record exposure intent and inspect prior receipt",
+        "shared journal disable, stale grant, restart and policy revision",
+        "execution maintainer",
+    ),
+    Fixture(
         "glitch-risk",
         "paper_reservations",
         "releases_only_unused_funds_after_complete_terminal_accounting",

@@ -129,19 +129,30 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
     assert!(control.recorded("alice", "fixture", action.id)?);
     assert!(control.recorded("bob", "fixture", action.id).is_err());
     assert!(control.recorded("alice", "other", action.id).is_err());
+    let fresh = Action {
+        id: [6; 32],
+        ..action
+    };
+    let fresh_grant = other.authorize(&fresh, 10, 20)?;
+    let fresh_risk = RiskApproval {
+        action: &fresh,
+        expires_at: 20,
+    };
     control.disable()?;
     assert!(matches!(
-        other.record(&action, &other_grant, Some(&risk), 10),
+        other.record(&fresh, &fresh_grant, Some(&fresh_risk), 10),
         Err(Denied::Disabled)
     ));
+    assert!(other.recorded("alice", "fixture", action.id)?);
+    assert!(!other.recorded("alice", "fixture", fresh.id)?);
     other.enable()?;
     assert!(matches!(
-        other.record(&action, &other_grant, Some(&risk), 10),
+        other.record(&fresh, &fresh_grant, Some(&fresh_risk), 10),
         Err(Denied::Scope)
     ));
     let restarted = Control::open(&path, &config)?;
     assert!(matches!(
-        restarted.authorize(&action, 10, 20),
+        restarted.authorize(&fresh, 10, 20),
         Err(Denied::Disabled)
     ));
     assert!(restarted.recorded("alice", "fixture", action.id)?);
@@ -165,7 +176,7 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
     let reloaded = Control::open(&path, &updated)?;
     let updated_action = Action {
         review: updated.review,
-        ..action
+        ..fresh
     };
     assert!(matches!(
         reloaded.authorize(&updated_action, 10, 20),
@@ -174,6 +185,7 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
     assert!(matches!(other.enable(), Err(Denied::Scope)));
     assert!(other.recorded("alice", "fixture", action.id).is_err());
     assert!(reloaded.recorded("alice", "fixture", action.id)?);
+    assert!(!reloaded.recorded("alice", "fixture", fresh.id)?);
     assert!(Control::open(&path, &config).is_err());
     Ok(())
 }
