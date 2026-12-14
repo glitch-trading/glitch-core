@@ -9,6 +9,10 @@ use crate::{
     http::{Api, Response, error},
 };
 
+mod migration;
+#[cfg(test)]
+mod migration_test;
+
 pub(crate) const SOURCE_HASH_MISMATCH: &str = "source: SHA-256 does not match version";
 
 const MAX_SOURCE_BYTES: usize = 8 * 1024;
@@ -64,6 +68,7 @@ pub fn initialize(db: &mut Connection) -> Result<()> {
         )?;
         link_version(&tx, id, &version)?;
     }
+    migration::initialize(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -166,8 +171,13 @@ fn stored_plan(db: &Connection, id: &str, version: &str) -> Result<Option<Stored
         .optional()?)
 }
 
-fn plan_metadata(verified: Option<&(PositionPlanV2, &str)>) -> Value {
+fn plan_metadata(source: &str, verified: Option<&(PositionPlanV2, &str)>) -> Value {
     let Some((plan, digest)) = verified else {
+        if migration::declared(source) {
+            let legacy = migration::derive(source);
+            return json!({"format_version":1,"readiness":"requires_binding","legs":legacy.get("legs"),
+                "targets":legacy.get("targets"),"warnings":[legacy.get("warning").and_then(Value::as_str).unwrap_or("orders.binding")]});
+        }
         return json!({
             "format_version": 1, "readiness": "requires_binding", "legs": [],
             "warnings": ["An explicit market binding is required for a position plan."]
@@ -191,6 +201,8 @@ fn plan_metadata(verified: Option<&(PositionPlanV2, &str)>) -> Value {
         "warnings": ["This revision requires a compound position runner."]
     })
 }
+
+pub(crate) use migration::declared as has_legacy_directive;
 
 pub(crate) fn has_position_plan(db: &Connection, id: &str, version: &str) -> Result<bool> {
     Ok(db.query_row(
@@ -283,14 +295,14 @@ pub fn route(api: &Api, method: &str, path: &str, query: &str, body: &[u8]) -> R
     match method {
         "GET" => detail(&db, tail, None, 200, Some(api)),
         "PUT" => edit(&mut db, tail, body),
-        "DELETE" => remove(&db, tail),
+        "DELETE" => remove(&mut db, tail),
         _ => Ok(error(405, "method not allowed")),
     }
 }
 
 fn list(db: &Connection) -> Result<Response> {
     let mut stmt = db.prepare(
-        "SELECT id, name, version, read_only FROM strategies WHERE deleted=0 ORDER BY read_only DESC, name, id",
+        "SELECT id, name, version, read_only, source FROM strategies LEFT JOIN strategy_sources ON sha256=version WHERE deleted=0 ORDER BY read_only DESC, name, id",
     )?;
     let mut rows = stmt.query([])?;
     let mut entries = Vec::new();
@@ -298,9 +310,18 @@ fn list(db: &Connection) -> Result<Response> {
         let id: String = row.get(0)?;
         let version: String = row.get(2)?;
         let stored = stored_plan(db, &id, &version)?;
-        let metadata = match stored.as_ref().map(StoredPlan::verified).transpose() {
-            Ok(verified) => plan_metadata(verified.as_ref()),
-            Err(message) => json!({
+        let source: Option<String> = row.get(4)?;
+        let metadata = match (
+            source,
+            stored.as_ref().map(StoredPlan::verified).transpose(),
+        ) {
+            (Some(source), Ok(verified)) if sha256(source.as_bytes()) == version => {
+                plan_metadata(&source, verified.as_ref())
+            }
+            (_, Ok(_)) => {
+                json!({"readiness":"invalid","warnings":[SOURCE_HASH_MISMATCH],"legs":[]})
+            }
+            (_, Err(message)) => json!({
                 "readiness": "invalid", "warnings": [message], "legs": [],
             }),
         };
@@ -309,7 +330,10 @@ fn list(db: &Connection) -> Result<Response> {
             "read_only": row.get::<_, bool>(3)?, "plan_metadata": metadata,
         }));
     }
-    Ok((200, json!({"strategies": entries})))
+    Ok((
+        200,
+        json!({"strategies": entries,"runner_review":migration::runner_review(db)?}),
+    ))
 }
 
 fn detail(
@@ -346,7 +370,7 @@ fn detail(
         Ok(verified) => verified,
         Err(message) => return Ok(error(409, message)),
     };
-    let metadata = plan_metadata(verified.as_ref());
+    let metadata = plan_metadata(&source, verified.as_ref());
     let catalog_preview = match (preview_api, verified.as_ref()) {
         (Some(api), Some((plan, _))) => Some(crate::markets::instruments::plan_preview(
             api.markets.as_ref(),
@@ -415,7 +439,7 @@ fn create(api: &Api, body: &[u8]) -> Result<Response> {
         params![id, name, version],
     )?;
     link_version(&tx, &id, &version)?;
-    if let Some(plan) = plan {
+    if let Some(plan) = plan.or(migration::fixed(&input.source)?) {
         plan.save(&tx, &id, &version)?;
     }
     let result = detail(&tx, &id, None, 201, None)?;
@@ -482,7 +506,15 @@ fn edit(db: &mut Connection, id: &str, body: &[u8]) -> Result<Response> {
             "expected_version: strategy changed, reload before saving",
         ));
     }
-    if plan.is_none() && has_position_plan(&tx, id, &current)? {
+    let original: String = tx.query_row(
+        "SELECT source FROM strategy_sources WHERE sha256=?1",
+        [&current],
+        |row| row.get(0),
+    )?;
+    if sha256(original.as_bytes()) != current {
+        return Ok(error(409, SOURCE_HASH_MISMATCH));
+    }
+    if plan.is_none() && (has_position_plan(&tx, id, &current)? || migration::paired(&original)) {
         return Ok(error(
             409,
             "position_plan: required when editing a planned revision",
@@ -495,6 +527,7 @@ fn edit(db: &mut Connection, id: &str, body: &[u8]) -> Result<Response> {
         ));
     }
     let version = sha256(input.source.as_bytes());
+    let plan = plan.or(migration::fixed(&input.source)?);
     let (full, already_linked): (bool, bool) = tx.query_row(
         "SELECT count(*)>=?3, count(CASE WHEN sha256=?2 THEN 1 END)>0
          FROM strategy_versions WHERE strategy_id=?1",
@@ -526,10 +559,30 @@ fn edit(db: &mut Connection, id: &str, body: &[u8]) -> Result<Response> {
     Ok(result)
 }
 
-fn remove(db: &Connection, id: &str) -> Result<Response> {
-    if let Some(response) = editable(db, id)? {
+fn remove(db: &mut Connection, id: &str) -> Result<Response> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(response) = editable(&tx, id)? {
         return Ok(response);
     }
-    db.execute("UPDATE strategies SET deleted=1 WHERE id=?1", [id])?;
+    let (version, source): (String, String) = tx.query_row(
+        "SELECT version,source FROM strategies JOIN strategy_sources ON version=sha256 WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if sha256(source.as_bytes()) != version {
+        return Ok(error(409, SOURCE_HASH_MISMATCH));
+    }
+    let stored = stored_plan(&tx, id, &version)?;
+    let plan = match stored.as_ref().map(StoredPlan::verified).transpose() {
+        Ok(plan) => plan,
+        Err(reason) => return Ok(error(409, reason)),
+    };
+    if migration::paired(&source)
+        || plan.is_some_and(|(plan, _)| plan.groups().iter().flat_map(|g| &g.legs).count() > 1)
+    {
+        return Ok(error(409, "Archive requires a single-leg strategy."));
+    }
+    tx.execute("UPDATE strategies SET deleted=1 WHERE id=?1", [id])?;
+    tx.commit()?;
     Ok((200, json!({"deleted": true})))
 }

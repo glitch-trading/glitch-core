@@ -205,7 +205,9 @@ pub fn enqueue(
     if source_sha256(source.as_bytes()) != request.version {
         return Ok(error(409, SOURCE_HASH_MISMATCH));
     }
-    if has_position_plan(&db, strategy_id, &request.version)? {
+    if has_position_plan(&db, strategy_id, &request.version)?
+        || crate::strategies::has_legacy_directive(&source)
+    {
         return Ok(error(
             409,
             "position_plan: requires a compound position runner",
@@ -808,6 +810,77 @@ mod tests {
                 }),
             }
         }
+    }
+
+    #[test]
+    fn fixed_directives_attach_plans_on_create_and_edit() -> Result<()> {
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let fixed = "trigger()\n# orders: hyperliquid mainnet BTC short";
+        for source in [fixed, "target = 0"] {
+            let (status, entry) = send(
+                &api,
+                "POST",
+                "/api/strategies",
+                Some(json!({"name":source.lines().next(),"source":source})),
+                true,
+            );
+            assert_eq!(status, 201, "{entry}");
+            let id = entry["id"].as_str().ok_or("id")?;
+            let path = format!("/api/strategies/{id}");
+            if source != fixed {
+                let (status, result) = send(
+                    &api,
+                    "PUT",
+                    &path,
+                    Some(json!({"source":fixed,"expected_version":entry["version"]})),
+                    true,
+                );
+                assert_eq!(status, 200, "{result}");
+            }
+            let (status, saved) = send(&api, "GET", &path, None, true);
+            assert_eq!(status, 200);
+            assert_eq!(
+                saved["position_plan"]["groups"][0]["legs"][0]["entry"],
+                "open_short"
+            );
+            assert_eq!(
+                send(
+                    &api,
+                    "PUT",
+                    &path,
+                    Some(json!({"source":"target = 1","expected_version":saved["version"]})),
+                    true
+                )
+                .0,
+                409
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_direction_blocks_scalar_backtests() -> Result<()> {
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let (status, entry) = send(
+            &api,
+            "POST",
+            "/api/strategies",
+            Some(
+                json!({"name":"Follow", "source":"trigger()\n# orders: hyperliquid mainnet BTC follow"}),
+            ),
+            true,
+        );
+        assert_eq!(status, 201, "{entry}");
+        let id = entry["id"].as_str().ok_or("missing id")?;
+        let (status, _) = send(
+            &api,
+            "POST",
+            &format!("/api/strategies/{id}/backtests"),
+            Some(request(&entry["version"], "hl-btc-1h")),
+            true,
+        );
+        assert_eq!(status, 409);
+        Ok(())
     }
 
     #[test]
