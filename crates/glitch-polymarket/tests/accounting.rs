@@ -656,6 +656,38 @@ fn settlement_reserves_cash_across_conditions_until_final_full_redemption() {
             SettlementEvent::ProtocolFinal { up_payout: d("1") },
         )
         .unwrap();
+    assert_eq!(
+        ledger.apply_settlement(
+            &first,
+            302_000,
+            SettlementEvent::ProtocolFinal {
+                up_payout: d("1.00")
+            },
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.apply_settlement(
+            &first,
+            302_000,
+            SettlementEvent::ProtocolFinal { up_payout: d("0") },
+        ),
+        Err(Error::Settlement)
+    );
+    assert_eq!(
+        ledger.liabilities_at(302_000).unwrap()[0].status,
+        LiabilityStatus::ProtocolFinal
+    );
+    assert!(decide(&second, &ledger, 302_000).unwrap().1.is_none());
+    let replaced = Market::new(MarketSpec {
+        up_token: "7".into(),
+        ..first.spec().clone()
+    })
+    .unwrap();
+    assert_eq!(
+        ledger.apply_settlement(&replaced, 303_000, SettlementEvent::Redeemed(d("5"))),
+        Err(Error::Identity)
+    );
     ledger
         .apply_settlement(&first, 303_000, SettlementEvent::Redeemed(d("2")))
         .unwrap();
@@ -683,6 +715,33 @@ fn settlement_reserves_cash_across_conditions_until_final_full_redemption() {
         d("2.5875")
     );
     assert!(ledger.liabilities_at(330_000).unwrap().is_empty());
+    ledger
+        .apply_settlement(
+            &first,
+            330_000,
+            SettlementEvent::ProtocolFinal { up_payout: d("1") },
+        )
+        .unwrap();
+    ledger
+        .apply_settlement(&first, 330_000, SettlementEvent::Redeemed(d("5.00")))
+        .unwrap();
+    assert!(ledger.liabilities_at(330_000).unwrap().is_empty());
+    for (condition, up, down, affordable) in [
+        ('c', "3", "4", true),
+        ('d', "7", "8", true),
+        ('e', "9", "10", false),
+    ] {
+        let market = Market::new(MarketSpec {
+            condition_id: format!("0x{}", condition.to_string().repeat(64)),
+            up_token: up.into(),
+            down_token: down.into(),
+            ..second.spec().clone()
+        })
+        .unwrap();
+        let (updated, entry) = decide(&market, &ledger, 330_000).unwrap();
+        assert_eq!(entry.is_some(), affordable);
+        ledger = updated;
+    }
 }
 
 #[test]

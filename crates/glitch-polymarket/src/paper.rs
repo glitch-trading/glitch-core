@@ -444,7 +444,7 @@ fn decide_entry(
                 spec: spec.clone(),
                 earliest_release_ms: score.earliest_release_ms,
                 status: LiabilityStatus::Unresolved,
-                entitlement: None,
+                resolution: None,
                 redeemed: None,
             });
         arithmetic.add(&mut position.cost, &estimate.total_cost);

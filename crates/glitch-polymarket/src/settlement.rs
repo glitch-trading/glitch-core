@@ -140,6 +140,12 @@ pub struct OpenLiability {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct FinalResolution {
+    up_payout: Decimal,
+    entitlement: Decimal,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct Position {
     pub(super) cost: Decimal,
     pub(super) shares: Decimal,
@@ -147,27 +153,36 @@ pub(super) struct Position {
     pub(super) spec: MarketSpec,
     pub(super) earliest_release_ms: u64,
     pub(super) status: LiabilityStatus,
-    pub(super) entitlement: Option<Decimal>,
+    pub(super) resolution: Option<FinalResolution>,
     pub(super) redeemed: Option<Decimal>,
 }
 
 impl Position {
     fn released(&self, as_of_ms: u64) -> bool {
         as_of_ms >= self.earliest_release_ms
-            && self.redeemed.is_some()
-            && self.redeemed == self.entitlement
+            && self
+                .resolution
+                .as_ref()
+                .is_some_and(|finality| self.redeemed == Some(finality.entitlement))
     }
 
     fn observe(&mut self, event: SettlementEvent) -> Result<()> {
-        match (event, self.entitlement) {
+        match (event, &self.resolution) {
             (SettlementEvent::Proposed, None) if self.status != LiabilityStatus::Disputed => {
                 self.status = LiabilityStatus::Proposed;
             }
             (SettlementEvent::Disputed, None) => self.status = LiabilityStatus::Disputed,
-            (SettlementEvent::ProtocolFinal { up_payout }, None) => {
+            (SettlementEvent::ProtocolFinal { up_payout }, prior) => {
                 validate_decimal(up_payout, false)?;
                 if up_payout > one() {
                     return Err(Error::Settlement);
+                }
+                if let Some(finality) = prior {
+                    return if up_payout == finality.up_payout {
+                        Ok(())
+                    } else {
+                        Err(Error::Settlement)
+                    };
                 }
                 let mut arithmetic = context(60);
                 let mut payout = up_payout;
@@ -176,12 +191,17 @@ impl Position {
                     arithmetic.sub(&mut payout, &up_payout);
                 }
                 arithmetic.mul(&mut payout, &self.shares);
-                self.entitlement = Some(payout);
+                self.resolution = Some(FinalResolution {
+                    up_payout,
+                    entitlement: payout,
+                });
                 self.status = LiabilityStatus::ProtocolFinal;
             }
-            (SettlementEvent::Redeemed(amount), Some(entitlement)) => {
+            (SettlementEvent::Redeemed(amount), Some(finality)) => {
                 validate_decimal(amount, false)?;
-                if amount > entitlement || self.redeemed.is_some_and(|prior| amount < prior) {
+                if amount > finality.entitlement
+                    || self.redeemed.is_some_and(|prior| amount < prior)
+                {
                     return Err(Error::Settlement);
                 }
                 self.redeemed = Some(amount);
