@@ -481,21 +481,25 @@ impl Journal {
         lookup_ids(&self.db)
     }
 
-    pub fn reconcile(&mut self, id: &str, observation: Observation) -> Result<(), Error> {
-        require_running(&self.db)?;
+    pub fn intent(&self, id: &str) -> Result<Intent, Error> {
         let (instrument, buy, price, quantity, reduce_only): (String, bool, String, String, bool) =
             self.db.query_row(
                 "SELECT instrument, buy, price, quantity, reduce_only FROM intents WHERE client_id = ?1",
                 [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             ).optional()?.ok_or(Error::Missing)?;
-        let saved = Intent::new(
+        Intent::new(
             id,
             &instrument,
             if buy { Side::Buy } else { Side::Sell },
             Dec::parse(&price)?,
             Dec::parse(&quantity)?,
             reduce_only,
-        )?;
+        )
+    }
+
+    pub fn reconcile(&mut self, id: &str, observation: Observation) -> Result<(), Error> {
+        require_running(&self.db)?;
+        let saved = self.intent(id)?;
         if observation.binding != self.binding || !saved.matches(&observation.intent) {
             return self.mismatch("venue order differs from journal intent");
         }

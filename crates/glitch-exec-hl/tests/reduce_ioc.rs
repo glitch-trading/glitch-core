@@ -137,6 +137,33 @@ fn rejects_bad_inputs_before_recording_or_dispatching() {
 }
 
 #[test]
+fn reconciliation_refuses_unsupported_journaled_orders_before_lookup() {
+    for (instrument, reduce_only) in [("ETH", true), ("BTC", false)] {
+        let fixture = Fixture::new();
+        let mut journal = fixture.journal();
+        let intent = Intent::new(
+            ID,
+            instrument,
+            glitch_journal::Side::Sell,
+            dec("40000"),
+            dec("0.02"),
+            reduce_only,
+        )
+        .unwrap();
+        let _unsent = journal.record_intent(&intent).unwrap();
+
+        assert!(matches!(
+            reconcile_reduce_ioc(&mut journal, ID, |_, _| panic!(
+                "unsupported intent reached lookup"
+            )),
+            Err(ReduceIocError::Preflight)
+        ));
+        assert_eq!(journal.history(ID).unwrap(), [State::Pending]);
+        assert_eq!(journal.unresolved().unwrap(), [ID]);
+    }
+}
+
+#[test]
 fn timeout_survives_restart_and_can_only_be_reconciled_by_client_id() {
     let fixture = Fixture::new();
     let mut journal = fixture.journal();
