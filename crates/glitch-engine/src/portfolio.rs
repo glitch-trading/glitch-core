@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::sync::Mutex;
 
@@ -14,6 +14,10 @@ pub enum Scope {
         network: String,
     },
     Instrument(InstrumentId),
+    Asset {
+        asset: String,
+        instruments: BTreeSet<InstrumentId>,
+    },
     Strategy(String),
     Group {
         strategy: String,
@@ -69,7 +73,9 @@ pub struct LimitBreach {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Rejection {
-    #[error("expected a valid observation window and nonnegative limits including account gross")]
+    #[error(
+        "expected a valid observation window, nonempty asset scopes, and nonnegative limits including account gross"
+    )]
     InvalidPolicy,
     #[error("expected attributed exposure with nonnegative margin and committed cash")]
     InvalidExposure,
@@ -108,9 +114,11 @@ impl AccountBook {
     ) -> Result<Self, Rejection> {
         let zero = Dec::parse("0")?;
         if window.is_empty()
-            || limits
-                .iter()
-                .any(|limit| limit.maximum.compare(&zero).is_lt())
+            || limits.iter().any(|limit| {
+                limit.maximum.compare(&zero).is_lt()
+                    || matches!(&limit.scope, Scope::Asset { asset, instruments }
+                            if asset.trim().is_empty() || instruments.is_empty())
+            })
             || !limits
                 .iter()
                 .any(|limit| limit.scope == Scope::Account && limit.metric == Metric::Gross)
@@ -282,6 +290,7 @@ fn matches_scope(scope: &Scope, row: &Exposure) -> bool {
             row.instrument.venue == *venue && row.instrument.network == *network
         }
         Scope::Instrument(id) => row.instrument == *id,
+        Scope::Asset { instruments, .. } => instruments.contains(&row.instrument),
         Scope::Strategy(strategy) => row.strategy == *strategy,
         Scope::Group { strategy, group } => row.strategy == *strategy && row.group == *group,
         Scope::Leg {

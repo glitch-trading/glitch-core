@@ -202,3 +202,70 @@ fn narrow_leg_cash_limit_rejects_the_whole_group() {
     assert!(breach.delta.compare(&dec("3")).is_eq());
     book.reserve(15, vec![exposure("second", "10")]).unwrap();
 }
+
+#[test]
+fn asset_gross_cap_counts_opposing_products_and_pending_fills() {
+    let spot_id = instrument(Product::Spot {});
+    let perpetual_id = instrument(Product::Perpetual {});
+    let asset = Scope::Asset {
+        asset: "asset".into(),
+        instruments: [spot_id.clone(), perpetual_id].into(),
+    };
+    let mut spot = exposure("first", "4");
+    spot.instrument = spot_id;
+    let mut unrelated = exposure("third", "20");
+    unrelated.instrument.network = "other".into();
+    let mut quotes = BTreeMap::from([
+        valuation(Product::Spot {}),
+        valuation(Product::Perpetual {}),
+    ]);
+    quotes.insert(
+        unrelated.instrument.clone(),
+        valuation(Product::Perpetual {}).1,
+    );
+    let book = AccountBook::new(
+        10..=20,
+        quotes,
+        vec![spot, unrelated],
+        vec![exposure("second", "-2")],
+        vec![
+            limit(Scope::Account, Metric::Gross, "100"),
+            limit(asset.clone(), Metric::Gross, "8"),
+        ],
+    )
+    .unwrap();
+
+    let rejection = book
+        .reserve(15, vec![exposure("second", "-3")])
+        .unwrap_err();
+    let Rejection::LimitExceeded(breach) = rejection else {
+        unreachable!("expected asset gross cap rejection");
+    };
+    assert_eq!(breach.limit.scope, asset);
+    assert_eq!(breach.limit.metric, Metric::Gross);
+    assert!(breach.current.compare(&dec("6")).is_eq());
+    assert!(breach.delta.compare(&dec("3")).is_eq());
+    book.reserve(15, vec![exposure("second", "-2")]).unwrap();
+}
+
+#[test]
+fn rejects_empty_asset_scope() {
+    let result = AccountBook::new(
+        10..=20,
+        BTreeMap::new(),
+        vec![],
+        vec![],
+        vec![
+            limit(Scope::Account, Metric::Gross, "100"),
+            limit(
+                Scope::Asset {
+                    asset: "asset".into(),
+                    instruments: Default::default(),
+                },
+                Metric::Gross,
+                "8",
+            ),
+        ],
+    );
+    assert!(matches!(result, Err(Rejection::InvalidPolicy)));
+}
