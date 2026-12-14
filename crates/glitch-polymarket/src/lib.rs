@@ -5,6 +5,8 @@ pub mod binary_book;
 mod costs;
 mod execution_risk;
 mod horizon_books;
+mod lifecycle;
+pub use lifecycle::{MarketLifecycle, MarketObservation, ResolutionStatus};
 pub mod maker_quotes;
 pub mod shared_binary;
 pub use execution_risk::{
@@ -35,6 +37,7 @@ pub enum Error {
     Identity,
     Rules,
     Timing,
+    EntryClosed(MarketLifecycle),
     Tick,
     Book,
     OrderSize,
@@ -53,6 +56,9 @@ impl std::fmt::Display for Error {
             Self::Identity => "invalid or mismatched condition, rule hash, or outcome token",
             Self::Rules => "unsupported or incompatible market rules",
             Self::Timing => "market closed or timestamp outside the allowed window",
+            Self::EntryClosed(state) => {
+                return write!(formatter, "market cannot accept entries: {state:?}");
+            }
             Self::Tick => "book price does not align with the market tick",
             Self::Book => "book levels are crossed, duplicated, misordered, or exceed the limit",
             Self::OrderSize => "shares must meet the market minimum and two-decimal precision",
@@ -395,6 +401,7 @@ pub fn validate_book(market: &Market, book: &Book, time: QuoteTime) -> Result<()
         return Err(Error::Identity);
     }
     market.check_token(&book.token)?;
+    market.check_open(book.source_ms)?;
     time.check(book.source_ms)?;
     time.check(book.received_ms)?;
     market.check_book_ticks(&book.bids, &book.asks)
