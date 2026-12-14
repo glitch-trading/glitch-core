@@ -135,6 +135,10 @@ pub fn reconcile_reduce_ioc(
     {
         return Err(ReduceIocError::Preflight);
     }
+    let intent = journal.intent(client_id)?;
+    if intent.instrument() != "BTC" || !intent.reduce_only() {
+        return Err(ReduceIocError::Preflight);
+    }
     let observation = mock_lookup(journal.binding(), client_id).ok_or(ReduceIocError::Unknown)?;
     journal.reconcile(client_id, observation)?;
     Ok(())
