@@ -3,7 +3,7 @@
 use super::*;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
 };
 use tokio_websockets::ServerBuilder;
@@ -303,6 +303,64 @@ async fn binance_snapshot_refusal_blocks_the_stream() {
     .await
     .unwrap();
     assert!(matches!(stop, Stop::Blocked("http_451")));
+}
+
+#[tokio::test]
+async fn spot_snapshot_enforces_body_limit_before_end_of_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = Sources::load(None).unwrap();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    sources.endpoints.force(
+        services::REST_BINANCE_SPOT,
+        &format!("http://{}/", listener.local_addr().unwrap()),
+    );
+    let mut capture = Capture::new(dir.path(), &sources, "binance", "BTCUSDC").unwrap();
+    capture.http = reqwest::Client::new();
+
+    for oversized in [false, true] {
+        let reply = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut request).await.unwrap() > 0);
+            }
+            assert!(request.starts_with("GET /api/v3/depth?symbol=BTCUSDC&limit=5000 HTTP/1.1"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let snapshot = r#"{"lastUpdateId":10,"bids":[["10","1"]],"asks":[["11","1"]]}"#;
+            stream
+                .write_all(format!("{:x}\r\n{snapshot}\r\n", snapshot.len()).as_bytes())
+                .await
+                .unwrap();
+            if oversized {
+                stream
+                    .write_all(format!("{MAX_SNAPSHOT:x}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(&vec![b' '; MAX_SNAPSHOT]).await.unwrap();
+            } else {
+                stream.write_all(b"0\r\n\r\n").await.unwrap();
+            }
+            snapshot
+        };
+        let (body, snapshot) = timeout(Duration::from_secs(5), async {
+            tokio::join!(capture.snapshot(), reply)
+        })
+        .await
+        .unwrap();
+        if oversized {
+            assert!(matches!(body, Err(Stop::Gap(GapReason::Overflow))));
+        } else {
+            assert!(matches!(body, Ok(body) if body == snapshot.as_bytes()));
+        }
+    }
 }
 
 #[test]

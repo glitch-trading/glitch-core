@@ -64,7 +64,7 @@ pub(super) type Update = std::result::Result<Option<(i64, Event)>, GapReason>;
 
 #[derive(Default)]
 pub(super) struct Segment {
-    pub(super) snapshot: Option<String>,
+    pub(super) snapshot: Option<Vec<u8>>,
     last_trade: Option<(i64, i64)>,
 }
 
@@ -114,7 +114,7 @@ impl Segment {
 
     pub(super) fn depth(&mut self, depth: &mut Depth, received_ms: u64, payload: &str) -> Update {
         if let Some(snapshot) = self.snapshot.take() {
-            depth.snapshot(snapshot.as_bytes(), payload.as_bytes())?;
+            depth.snapshot(&snapshot, payload.as_bytes())?;
         }
         let Some(book) = depth.apply(payload.as_bytes(), received_ms)? else {
             return Ok(None);
@@ -183,7 +183,7 @@ pub(crate) fn import(
         let result = match observation {
             Observation::Start { snapshot } if snapshot.len() <= MAX_PAYLOAD_BYTES => {
                 segment = Some(Segment {
-                    snapshot: Some(snapshot),
+                    snapshot: Some(snapshot.into_bytes()),
                     last_trade: None,
                 });
                 append_record(
