@@ -350,6 +350,7 @@ python3 -I - <<'PY'
 import json
 import os
 import subprocess
+import threading
 import time
 
 TRIAL = """
@@ -388,20 +389,17 @@ def run_source(name, body):
     return json.loads(output.stdout)
 
 
+def probe_program(body, count=None):
+    program = "import json, os, sys\nfrom array import array\nfrom types import SimpleNamespace\n"
+    program += 'sys.path.insert(0, "/app")\nfrom worker import _restrict\n_restrict()\nos.environ.clear()\n'
+    program += "count = len(json.load(sys.stdin)[1])\n" if count is None else f"count = {count}\n"
+    program += "batch = SimpleNamespace(candles=range(count))\ndef probe():\n"
+    program += "\n".join("    " + line for line in body.strip().splitlines())
+    framing = 'b"S" + ' if count is None else ""
+    return program + f"\nsys.stdout.buffer.write({framing}probe().tobytes())"
+
+
 def runtime_probe(body, count):
-    child = """
-import os, sys
-from array import array
-from types import SimpleNamespace
-sys.path.insert(0, "/app")
-from worker import _restrict
-_restrict()
-os.environ.clear()
-batch = SimpleNamespace(candles=range(COUNT))
-def probe():
-""".replace("COUNT", str(count))
-    child += "\n".join("    " + line for line in body.strip().splitlines())
-    child += "\nsys.stdout.buffer.write(probe().tobytes())"
     parent = """
 import ctypes, subprocess, sys
 assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
@@ -410,15 +408,59 @@ subprocess.run([sys.executable, "-I", "-S", "-B", "-c", sys.stdin.read()], env={
     output = subprocess.run(
         ["docker", "compose", "run", "--no-deps", "--rm", "-T", "--entrypoint", "python3",
          "strategy-runner", "-I", "-S", "-B", "-c", parent],
-        input=child.encode(), stdout=subprocess.PIPE, check=True, timeout=30,
+        input=probe_program(body, count).encode(), stdout=subprocess.PIPE, check=True, timeout=30,
     ).stdout
     assert len(output) == count
     return output
 
 
+def prefix_probes(body):
+    return runtime_probe(body, 48), {size: runtime_probe(body, size) for size in (12, 24, 36, 47)}
+
+
 def check_prefix_probes(body):
-    full = runtime_probe(body, 48)
-    return all(runtime_probe(body, size) == full[:size] for size in (12, 24, 36, 47))
+    full, prefixes = prefix_probes(body)
+    for size, output in prefixes.items():
+        assert output == full[:size], (size, output, full)
+
+
+LEAKY_RUNNER = """
+import subprocess, sys
+sys.path.insert(0, "/app")
+launch = subprocess.Popen
+program = sys.stdin.read()
+subprocess.Popen = lambda args, **options: launch([sys.executable, "-I", "-S", "-B", "-c", program], **options)
+from runner._container import main
+main()
+"""
+LEAKY_NAME = "glitch-leaky-runner"
+
+
+def leaky_backtest(body):
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            subprocess.run(
+                ["docker", "compose", "run", "--no-deps", "--rm", "-T", "--name", LEAKY_NAME, "--entrypoint",
+                 "python3", "strategy-runner", "-I", "-S", "-B", "-c", LEAKY_RUNNER],
+                input=probe_program(body).encode(), stdout=subprocess.DEVNULL, check=False, timeout=60,
+            )
+
+    def remove():
+        subprocess.run(["docker", "rm", "-f", LEAKY_NAME], capture_output=True, check=False)
+
+    subprocess.run(["docker", "compose", "stop", "strategy-runner"], check=True)
+    thread = threading.Thread(target=serve)
+    thread.start()
+    try:
+        return run_source("Kernel metadata side channel", "target = 0")
+    finally:
+        stop.set()
+        remove()
+        thread.join(90)
+        remove()
+        subprocess.run(["docker", "compose", "start", "strategy-runner"], check=True)
 
 
 def runner_container():
@@ -454,7 +496,7 @@ assert result == {"state": "done", "trades": 0}, result
 assert restart_count() >= before + 4, "full run and prefixes shared a runner container lifetime"
 ok("a 48-bar probe ran once in full and four prefix replays, each in a fresh runner container")
 
-assert check_prefix_probes("""
+check_prefix_probes("""
 import errno, os, socket, ctypes
 assert not os.environ
 assert not os.path.exists(HOST_CANARY)
@@ -520,7 +562,7 @@ return array('b', [0] * len(batch.candles))
 ok("worker has no env, host paths, secrets, sockets, fork, IPC, PID 1 access, inherited fds or 256 MiB")
 
 before = wait_for_restart(before, 5)
-assert check_prefix_probes("""
+check_prefix_probes("""
 import errno, os
 stat = os.stat('/tmp')
 baseline = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
@@ -570,7 +612,7 @@ return array('b', [0] * len(batch.candles))
 """)
 ok("full pass cannot leave files, timestamps or reads behind for the prefix replays")
 
-assert not check_prefix_probes("""
+KERNEL_METADATA = """
 import os, time
 pairs = [
  ('/proc/1/mountstats', '/proc/1/numa_maps'),
@@ -587,8 +629,14 @@ else:
  now = time.time_ns()
  signal = int(any(older < now - 800_000_000 <= recent for older, recent in samples))
 return array('b', [signal] * len(batch.candles))
-""")
-ok("kernel metadata side channel is caught by the lookahead check")
+"""
+full, prefixes = prefix_probes(KERNEL_METADATA)
+assert full == b"\x01" * 48, full
+assert all(output == b"\x00" * size for size, output in prefixes.items()), prefixes
+result = leaky_backtest(KERNEL_METADATA)
+assert result["state"] == "failed", result
+assert result["error"] == "LookaheadViolation: Lookahead check failed at bar 0 on replay of 12 bars", result
+ok("a kernel metadata side channel through backtest() is caught by the lookahead check")
 
 container = runner_container()
 cancelled = subprocess.Popen(
