@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -7,6 +7,8 @@ use crate::{
     coverage::valid_id,
     http::{Api, Response, error},
 };
+
+pub(crate) const SOURCE_HASH_MISMATCH: &str = "source: SHA-256 does not match version";
 
 const MAX_SOURCE_BYTES: usize = 8 * 1024;
 const MAX_STRATEGIES: i64 = 128;
@@ -95,6 +97,7 @@ struct Create {
 #[serde(deny_unknown_fields)]
 struct Edit {
     source: String,
+    expected_version: Option<String>,
 }
 
 fn valid_source(source: &str) -> bool {
@@ -197,24 +200,33 @@ fn detail(db: &Connection, id: &str, code: u16) -> Result<Response> {
          JOIN strategy_sources ON sha256=version WHERE id=?1 AND deleted=0",
             [id],
             |row| {
-                Ok(json!({
-                    "id": id, "name": row.get::<_, String>(0)?, "version": row.get::<_, String>(1)?,
-                    "read_only": row.get::<_, bool>(2)?, "source": row.get::<_, String>(3)?,
-                }))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
             },
         )
         .optional()?;
-    let Some(mut entry) = entry else {
+    let Some((name, version, read_only, source)) = entry else {
         return Ok(error(404, "unknown strategy"));
     };
+    if sha256(source.as_bytes()) != version {
+        return Ok(error(409, SOURCE_HASH_MISMATCH));
+    }
     let mut stmt = db
         .prepare("SELECT sha256 FROM strategy_versions WHERE strategy_id=?1 ORDER BY rowid DESC")?;
     let versions = stmt
         .query_map([id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let fields = entry.as_object_mut().ok_or("invalid strategy metadata")?;
-    drop(fields.insert("versions".into(), json!(versions)));
-    Ok((code, entry))
+    Ok((
+        code,
+        json!({
+            "id": id, "name": name, "version": version, "read_only": read_only,
+            "source": source, "versions": versions,
+        }),
+    ))
 }
 
 fn create(api: &Api, body: &[u8]) -> Result<Response> {
@@ -251,7 +263,9 @@ fn create(api: &Api, body: &[u8]) -> Result<Response> {
     )?;
     link_version(&tx, &id, &version)?;
     let result = detail(&tx, &id, 201)?;
-    tx.commit()?;
+    if result.0 == 201 {
+        tx.commit()?;
+    }
     Ok(result)
 }
 
@@ -272,14 +286,37 @@ fn editable(db: &Connection, id: &str) -> Result<Option<Response>> {
 
 fn edit(db: &mut Connection, id: &str, body: &[u8]) -> Result<Response> {
     let Ok(input) = serde_json::from_slice::<Edit>(body) else {
-        return Ok(error(400, "expected source"));
+        return Ok(error(400, "expected source and optional expected_version"));
     };
     if !valid_source(&input.source) {
         return Ok(error(400, "invalid strategy source"));
     }
-    let tx = db.transaction()?;
+    if input
+        .expected_version
+        .as_deref()
+        .is_some_and(|version| !valid_sha256(version))
+    {
+        return Ok(error(
+            400,
+            "expected_version: expected a lowercase SHA-256 digest",
+        ));
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(response) = editable(&tx, id)? {
         return Ok(response);
+    }
+    if let Some(expected) = &input.expected_version {
+        let matches: bool = tx.query_row(
+            "SELECT version=?2 FROM strategies WHERE id=?1",
+            params![id, expected],
+            |row| row.get(0),
+        )?;
+        if !matches {
+            return Ok(error(
+                409,
+                "expected_version: strategy changed, reload before saving",
+            ));
+        }
     }
     let version = sha256(input.source.as_bytes());
     let full: bool = tx.query_row(
@@ -298,7 +335,9 @@ fn edit(db: &mut Connection, id: &str, body: &[u8]) -> Result<Response> {
         params![id, version],
     )?;
     let result = detail(&tx, id, 200)?;
-    tx.commit()?;
+    if result.0 == 200 {
+        tx.commit()?;
+    }
     Ok(result)
 }
 
