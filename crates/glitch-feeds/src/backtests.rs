@@ -1244,6 +1244,16 @@ mod tests {
         assert_eq!(unchanged, updated);
 
         let enqueue_path = format!("{strategy_path}/backtests");
+        let mut crafted = request(&first["version"], "hl-btc-1h");
+        crafted["mode"] = json!("real");
+        crafted["credential"] = json!("synthetic-canary-do-not-echo");
+        let (status, rejection) = send(&api, "POST", &enqueue_path, Some(crafted), true);
+        assert_eq!(status, 400);
+        assert!(
+            !rejection
+                .to_string()
+                .contains("synthetic-canary-do-not-echo")
+        );
         let mut bad = request(&first["version"], "hl-btc-1h");
         bad["end"] = json!(2 * HOUR_MS + 1);
         assert_eq!(send(&api, "POST", &enqueue_path, Some(bad), true).0, 400);
