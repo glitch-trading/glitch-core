@@ -91,6 +91,7 @@ impl<'a> Control<'a> {
         if config.binding.network() != "synthetic" || crate::validate_text(config.alias).is_err() {
             return Err(Denied::Scope);
         }
+        let permissions = permission_policy(config.permissions)?;
         let mut db = Connection::open(path)?;
         db.pragma_update(None, "synchronous", "FULL")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -104,9 +105,14 @@ impl<'a> Control<'a> {
                     return Err(Denied::Storage);
                 }
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-                tx.pragma_update(None, "user_version", 1)?;
             }
-            (APPLICATION_ID, 1) => {}
+            (APPLICATION_ID, 1) => {
+                tx.execute(
+                    "ALTER TABLE synthetic_control ADD COLUMN permissions TEXT",
+                    [],
+                )?;
+            }
+            (APPLICATION_ID, 2) => {}
             _ => return Err(Denied::Storage),
         }
         tx.execute_batch(
@@ -119,14 +125,15 @@ impl<'a> Control<'a> {
                 revision INTEGER NOT NULL CHECK(revision >= 0),
                 source BLOB NOT NULL CHECK(length(source) = 32),
                 plan BLOB NOT NULL CHECK(length(plan) = 32),
-                limits BLOB NOT NULL CHECK(length(limits) = 32)
+                limits BLOB NOT NULL CHECK(length(limits) = 32),
+                permissions TEXT
             ) STRICT;
             CREATE TABLE IF NOT EXISTS synthetic_actions (
                 id BLOB PRIMARY KEY CHECK(length(id) = 32)
             ) STRICT;",
         )?;
         tx.execute(
-            "INSERT INTO synthetic_control VALUES (1, ?1, ?2, ?3, 0, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
+            "INSERT INTO synthetic_control VALUES (1, ?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8) ON CONFLICT DO NOTHING",
             params![
                 config.alias,
                 config.binding.market_key(),
@@ -135,6 +142,7 @@ impl<'a> Control<'a> {
                 config.review.source.as_slice(),
                 config.review.plan.as_slice(),
                 config.review.limits.as_slice(),
+                permissions,
             ],
         )?;
         let matches: bool = tx.query_row(
@@ -147,16 +155,26 @@ impl<'a> Control<'a> {
         }
         tx.execute(
             "UPDATE synthetic_control
-             SET epoch = epoch + 1, revision = ?1, source = ?2, plan = ?3, limits = ?4
+             SET epoch = epoch + 1, revision = ?1, source = ?2, plan = ?3, limits = ?4, permissions = ?5
              WHERE id = 1 AND revision < ?1",
             params![
                 config.review.revision,
                 config.review.source.as_slice(),
                 config.review.plan.as_slice(),
                 config.review.limits.as_slice(),
+                permissions,
             ],
         )?;
+        let policy_matches: bool = tx.query_row(
+            "SELECT permissions IS ?1 FROM synthetic_control WHERE id = 1",
+            [&permissions],
+            |row| row.get(0),
+        )?;
+        if !policy_matches {
+            return Err(Denied::Scope);
+        }
         let _ = epoch(&tx, config.review)?;
+        tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -264,6 +282,32 @@ impl<'a> Control<'a> {
             )?
             .ok_or(Denied::Scope)
     }
+}
+
+fn permission_policy(permissions: &[Permission<'_>]) -> Result<String, Denied> {
+    let mut entries = Vec::with_capacity(permissions.len());
+    for permission in permissions {
+        crate::validate_text(permission.operator).map_err(|_| Denied::Scope)?;
+        let capability = match permission.capability {
+            Capability::View => "view",
+            Capability::Edit => "edit",
+            Capability::Increase => "increase",
+            Capability::Reduce => "reduce",
+            Capability::ReleaseHalt => "release_halt",
+        };
+        entries.push((permission.operator, capability));
+    }
+    entries.sort_unstable();
+    entries.dedup();
+
+    let mut policy = String::new();
+    for (operator, capability) in entries {
+        policy.push_str(operator);
+        policy.push('\t');
+        policy.push_str(capability);
+        policy.push('\n');
+    }
+    Ok(policy)
 }
 
 fn epoch(db: &Connection, review: Review) -> Result<i64, Denied> {
