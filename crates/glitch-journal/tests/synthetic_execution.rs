@@ -1,5 +1,5 @@
 use glitch_journal::synthetic::{
-    Action, Capability, Config, Control, Denied, Grant, Permission, Review, RiskApproval,
+    Action, Capability, Config, Control, Denied, Grant, Permission, Preview, Review, RiskApproval,
 };
 use glitch_journal::{Binding, Market};
 
@@ -45,17 +45,46 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
         capability: Capability::Increase,
         payload: [5; 32],
     };
+    let preview = Preview {
+        action: &action,
+        observed_at: 10,
+        expires_at: 18,
+    };
     let risk = RiskApproval {
         action: &action,
         expires_at: 20,
     };
     assert!(matches!(
-        control.authorize(&action, 10, 20),
+        control.authorize(&action, Some(&preview), 10, 20),
         Err(Denied::Disabled)
     ));
     control.enable()?;
     other.enable()?;
-    let grant: Grant = control.authorize(&action, 10, 20)?;
+    let mismatched = Action {
+        payload: [9; 32],
+        ..action
+    };
+    let wrong_preview = Preview {
+        action: &mismatched,
+        ..preview
+    };
+    for (evidence, now) in [
+        (None, 10),
+        (Some(&preview), 9),
+        (Some(&preview), 18),
+        (Some(&wrong_preview), 10),
+    ] {
+        assert!(matches!(
+            control.authorize(&action, evidence, now, 20),
+            Err(Denied::Preview)
+        ));
+    }
+    let short_grant = control.authorize(&action, Some(&preview), 10, 12)?;
+    assert_eq!(
+        control.record(&action, &short_grant, Some(&risk), 12),
+        Err(Denied::Expired)
+    );
+    let grant: Grant = control.authorize(&action, Some(&preview), 10, 20)?;
     assert!(matches!(
         control.record(&action, &grant, None, 10),
         Err(Denied::Risk)
@@ -102,12 +131,12 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
             .is_err()
     );
     assert!(matches!(
-        control.record(&action, &grant, Some(&risk), 20),
+        control.record(&action, &grant, Some(&risk), 18),
         Err(Denied::Expired)
     ));
     let mut restarted = Control::open(&path, &config)?;
     assert!(matches!(
-        restarted.authorize(&action, 10, 20),
+        restarted.authorize(&action, Some(&preview), 10, 20),
         Err(Denied::Disabled)
     ));
     restarted.enable()?;
@@ -121,7 +150,7 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
         assert!(!unrelated.recorded("alice", "fixture", action.id)?);
     }
     control.record(&action, &grant, Some(&risk), 10)?;
-    let other_grant = other.authorize(&action, 10, 20)?;
+    let other_grant = other.authorize(&action, Some(&preview), 10, 20)?;
     assert!(matches!(
         other.record(&action, &other_grant, Some(&risk), 10),
         Err(Denied::Duplicate)
@@ -141,7 +170,7 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
     ));
     let restarted = Control::open(&path, &config)?;
     assert!(matches!(
-        restarted.authorize(&action, 10, 20),
+        restarted.authorize(&action, Some(&preview), 10, 20),
         Err(Denied::Disabled)
     ));
     assert!(restarted.recorded("alice", "fixture", action.id)?);
@@ -168,7 +197,7 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
         ..action
     };
     assert!(matches!(
-        reloaded.authorize(&updated_action, 10, 20),
+        reloaded.authorize(&updated_action, Some(&preview), 10, 20),
         Err(Denied::Disabled)
     ));
     assert!(matches!(other.enable(), Err(Denied::Scope)));
@@ -240,11 +269,16 @@ fn rejects_permission_changes_without_a_revision_and_revokes_stale_handles()
         capability: Capability::Increase,
         payload: [5; 32],
     };
-    let grant = stale.authorize(&action, 10, 20)?;
+    let preview = Preview {
+        action: &action,
+        observed_at: 10,
+        expires_at: 18,
+    };
     let risk = RiskApproval {
         action: &action,
         expires_at: 20,
     };
+    let grant = stale.authorize(&action, Some(&preview), 10, 20)?;
     stale.record(&action, &grant, Some(&risk), 10)?;
 
     let mut revoked = Config {
@@ -273,12 +307,12 @@ fn rejects_permission_changes_without_a_revision_and_revokes_stale_handles()
         ..action
     };
     assert!(matches!(
-        reloaded.authorize(&revised_action, 10, 20),
+        reloaded.authorize(&revised_action, Some(&preview), 10, 20),
         Err(Denied::Disabled)
     ));
     reloaded.enable()?;
     assert!(matches!(
-        reloaded.authorize(&revised_action, 10, 20),
+        reloaded.authorize(&revised_action, Some(&preview), 10, 20),
         Err(Denied::Scope)
     ));
     Ok(())

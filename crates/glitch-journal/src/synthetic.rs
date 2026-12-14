@@ -55,6 +55,12 @@ pub struct Grant<'a> {
     expires_at: u64,
 }
 
+pub struct Preview<'a> {
+    pub action: &'a Action<'a>,
+    pub observed_at: u64,
+    pub expires_at: u64,
+}
+
 pub struct RiskApproval<'a> {
     pub action: &'a Action<'a>,
     pub expires_at: u64,
@@ -68,6 +74,8 @@ pub enum Denied {
     Scope,
     #[error("synthetic authorization or preview is outside its validity window")]
     Expired,
+    #[error("current action preview required")]
+    Preview,
     #[error("independent risk approval required")]
     Risk,
     #[error("synthetic action already recorded")]
@@ -222,20 +230,26 @@ impl<'a> Control<'a> {
     pub fn authorize(
         &self,
         action: &Action<'a>,
+        preview: Option<&Preview<'_>>,
         now: u64,
-        expires_at: u64,
+        session_expires_at: u64,
     ) -> Result<Grant<'a>, Denied> {
         let epoch = require_enabled(&self.db, self.enabled_epoch, self.config.review)?;
         self.check_scope(action)?;
-        if now >= expires_at {
+        if now >= session_expires_at {
             return Err(Denied::Expired);
         }
+        let preview = preview
+            .filter(|preview| {
+                preview.action == action && preview.observed_at <= now && now < preview.expires_at
+            })
+            .ok_or(Denied::Preview)?;
         Ok(Grant {
             action: *action,
             issuer: Arc::clone(&self.identity),
             epoch,
             issued_at: now,
-            expires_at,
+            expires_at: session_expires_at.min(preview.expires_at),
         })
     }
 
