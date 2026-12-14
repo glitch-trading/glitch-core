@@ -8,7 +8,10 @@ use super::{
     Dec, MINUTE, Quote, RETENTION, Result, Value, amm, candle_interval, error, freshness, json,
     quote_query, ranking_row, text, unsupported,
 };
-use crate::http::Response;
+use crate::{
+    evm_quotes::pools::{CHAIN_ID, USDC_TOKEN, WETH},
+    http::Response,
+};
 
 pub(crate) mod assembly;
 mod candles;
@@ -126,7 +129,7 @@ impl Replay {
 
     pub(crate) fn parse(bytes: &[u8], now: i64) -> Result<Self> {
         let capture: Capture = serde_json::from_slice(bytes)?;
-        if capture.chain_id != 1 || !capture.contract.eq_ignore_ascii_case(CONTRACT) {
+        if capture.chain_id != CHAIN_ID || !capture.contract.eq_ignore_ascii_case(CONTRACT) {
             return Err("invalid mainnet constant-product replay capture".into());
         }
         let mut primary = PoolReplay::parse(VENUE, CONTRACT, capture.snapshots, now)?;
@@ -370,13 +373,16 @@ impl PoolReplay {
         let observation = self.latest()?;
         let pool = &observation.pool;
         let quotes = amm::SIZES.into_iter().map(|size| {
-            let (bid, ask) = pool.quote(Dec::parse(size)?)?;
-            Ok(json!({"size": size, "source_time_ms": observation.time, "bid": bid.view(), "ask": ask.view()}))
+            let (bid, ask) = pool.quote_views(Dec::parse(size)?)?;
+            Ok(json!({"size": size, "source_time_ms": observation.time, "bid": bid, "ask": ask}))
         }).collect::<Result<Vec<_>>>()?;
         Ok(json!({
             "status": freshness(observation.time, now), "source_time_ms": observation.time,
             "time_basis": BASIS, "block": format!("0x{:x}", observation.number),
-            "block_hash": observation.hash, "chain_id": 1, "pool": self.contract,
+            "block_hash": observation.hash, "chain_id": CHAIN_ID, "pool": self.contract,
+            "pool_identity_pinned": true, "execution_supported": false,
+            "base_token": WETH.identity_view(), "quote_token": USDC_TOKEN.identity_view(),
+            "price_impact_basis": "post_trade_marginal_vs_pre_trade",
             "fee": fee(), "quotes": quotes,
             "base_reserve": text(amm::decimal_units(&pool.base, 18)?), "quote_reserve": text(amm::decimal_units(&pool.counter, 6)?),
             "curve": "constant_product",
@@ -491,6 +497,81 @@ mod tests {
         assert_eq!(error.to_string(), "invalid market replay capture");
         std::fs::write(capture_path, bytes)?;
         assert!(Replay::load(root.path(), OsStr::new("market-replay.json"), START).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn captured_quotes_bind_to_a_read_only_catalog_instrument() -> Result<()> {
+        use glitch_feeds::instrument_catalog::{AdmissionError, Catalog, Operation};
+
+        let root = tempfile::tempdir()?;
+        let name = "market-replay.json";
+        let mut row = snapshot(20, START, 2_500_000);
+        set_field(
+            &mut row,
+            "get_reserves_result",
+            json!(format!(
+                "0x{:064x}{:064x}{:064x}",
+                2_500_000,
+                10_u128.pow(18),
+                0
+            )),
+        )?;
+        std::fs::write(
+            root.path().join(name),
+            serde_json::to_vec(&capture(vec![row]))?,
+        )?;
+        let source = source::ReplaySource::start(root.path(), OsStr::new(name), START, false)?;
+        let catalog = Catalog::discover(&[&source])?;
+        let instrument = catalog
+            .instruments()
+            .next()
+            .ok_or("missing replay instrument")?;
+        assert_eq!(
+            catalog.revalidate(catalog.revision(), &instrument.id, &[Operation::Quotes]),
+            Ok(())
+        );
+        assert_eq!(
+            catalog.revalidate(catalog.revision(), &instrument.id, &[Operation::LimitOrder]),
+            Err(AdmissionError::Unsupported(Operation::LimitOrder))
+        );
+
+        let replay = source.snapshot()?;
+        let path = "/api/markets/ETH-USDC/venues/captured-pool/book";
+        let (status, book) = replay.route(path, "", START)?;
+        assert_eq!(status, 200);
+        for (field, expected) in [
+            ("/status", json!("ok")),
+            ("/pool", json!(instrument.id.native_id)),
+            ("/chain_id", json!(1)),
+            ("/block", json!("0x14")),
+            ("/block_hash", json!(format!("0x{:064x}", 20))),
+            ("/base_token", json!({"id": WETH.address, "decimals": 18})),
+            (
+                "/quote_token",
+                json!({"id": USDC_TOKEN.address, "decimals": 6}),
+            ),
+            ("/execution_supported", json!(false)),
+            ("/pool_identity_pinned", json!(true)),
+            (
+                "/price_impact_basis",
+                json!("post_trade_marginal_vs_pre_trade"),
+            ),
+            ("/quotes/2/size", json!("1")),
+            ("/quotes/2/bid/direction", json!("sell_base")),
+            ("/quotes/2/bid/price", json!("1.24812200")),
+            ("/quotes/2/bid/price_impact_bps", json!("-7500.000000")),
+            ("/quotes/2/ask/direction", json!("buy_base")),
+            ("/quotes/2/ask/status", json!("insufficient_depth")),
+            ("/quotes/1/ask/price_impact_bps", json!("2345.679012")),
+        ] {
+            assert_eq!(book.pointer(field), Some(&expected), "{field}");
+        }
+        assert!(book.pointer("/quotes/2/ask/price_impact_bps").is_none());
+        assert_eq!(
+            replay.route(path, "", START + 3 * MINUTE)?.1.get("status"),
+            Some(&json!("stale"))
+        );
         Ok(())
     }
 

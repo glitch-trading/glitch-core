@@ -34,13 +34,19 @@ pub(crate) struct Token {
     pub(crate) decimals: u32,
 }
 
-const WETH: Token = Token {
+impl Token {
+    pub(crate) fn identity_view(self) -> Value {
+        json!({"id": self.address, "decimals": self.decimals})
+    }
+}
+
+pub(crate) const WETH: Token = Token {
     symbol: "WETH",
     asset: "ETH",
     address: ETH,
     decimals: 18,
 };
-const USDC_TOKEN: Token = Token {
+pub(crate) const USDC_TOKEN: Token = Token {
     symbol: "USDC",
     asset: "USDC",
     address: USDC,

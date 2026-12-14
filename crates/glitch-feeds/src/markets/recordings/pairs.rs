@@ -871,12 +871,11 @@ impl Stream<'_> {
                     "bid": side(&rung.bid, "sell_base")?, "ask": side(&rung.ask, "buy_base")?}))
             })
             .collect::<Result<Vec<_>>>()?;
-        let token = |token: pools::Token| json!({"id": token.address, "decimals": token.decimals});
         let mut view = json!({
             "status": status, "source_time_ms": time, "time_basis": basis,
             "block": format!("0x{block:x}"), "block_hash": block_hash,
             "chain_id": pools::CHAIN_ID, "pool": pool.address, "price": price,
-            "pool_identity_pinned": pool_address.is_some(), "base_token": token(pool.base), "quote_token": token(pool.quote),
+            "pool_identity_pinned": pool_address.is_some(), "base_token": pool.base.identity_view(), "quote_token": pool.quote.identity_view(),
             "execution_supported": false, "price_impact_basis": "post_trade_marginal_vs_pre_trade",
             "fee": pool_fee(venue, pool),
             "gas": {"label": "Swap gas is not included in pool quotes"},
