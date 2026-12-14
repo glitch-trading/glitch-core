@@ -5,6 +5,7 @@ import builtins
 import ctypes
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -277,21 +278,22 @@ def _binder(node: ast.AST) -> str | None:
     return None
 
 
-def _strategy_tree(source: str) -> ast.Module:
+def _strategy_tree(source: str, *, compound: bool = False) -> ast.Module:
     if not isinstance(source, str) or len(source) > 65536:
         raise ValueError("Expected strategy source up to 65536 characters")
     from glitch.sandbox._events import reject_legacy_format
 
     tree = ast.parse(source, "<strategy>")
     reject_legacy_format(tree)
+    members = _MEMBERS | {"reduce", "close_leg", "rebalance"} if compound else _MEMBERS
     methods = {
         method.name
         for cls in ast.walk(tree)
         if isinstance(cls, ast.ClassDef)
         for method in cls.body
-        if isinstance(method, ast.FunctionDef) and method.name not in _MEMBERS
+        if isinstance(method, ast.FunctionDef) and method.name not in members
     }
-    allowed = _MEMBERS | methods
+    allowed = members | methods
     for node in ast.walk(tree):
         problem = ""
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -418,6 +420,91 @@ def _signals(source: str, batch: Batch, params: object, events: list[Event] | No
     return result
 
 
+def _compound(job: object) -> bytes:
+    if __name__ == "__main__" and not TYPE_CHECKING:
+        from runner._protocol import (
+            COMPOUND_HEADER,
+            COMPOUND_TAG,
+            COMPOUND_VERSION,
+            MAX_ACTIONS,
+            MAX_DECISION_BYTES,
+            compound_job,
+        )
+    else:
+        from glitch.sandbox._protocol import (
+            COMPOUND_HEADER,
+            COMPOUND_TAG,
+            COMPOUND_VERSION,
+            MAX_ACTIONS,
+            MAX_DECISION_BYTES,
+            compound_job,
+        )
+
+    source, snapshot, decision, params = compound_job(job)
+    actions: list[dict[str, object]] = []
+
+    def key(value: str) -> str:
+        if (
+            type(value) is not str
+            or not 1 <= len(value) <= 128
+            or not all(char.isascii() and (char.isalnum() or char in "_-.:/") for char in value)
+        ):
+            raise ValueError("Expected an ASCII group or leg key")
+        return value
+
+    def bps(value: int, minimum: int) -> int:
+        if type(value) is not int or not minimum <= value <= 10_000:
+            raise ValueError("Expected integer basis points in range")
+        return value
+
+    def position(name: str) -> object:
+        group_key = key(name)
+
+        def emit(kind: str, **fields: object) -> None:
+            if len(actions) >= MAX_ACTIONS:
+                raise ValueError("Too many compound actions")
+            actions.append({"group_key": group_key, "action": {"kind": kind, **fields}})
+
+        def rebalance(targets: dict[str, int]) -> None:
+            if type(targets) is not dict or not 1 <= len(targets) <= 8:
+                raise ValueError("Expected 1 to 8 leg targets")
+            rows = [{"leg_key": key(leg), "allocation_bps": bps(size, 0)} for leg, size in targets.items()]
+            rows.sort(key=lambda row: str(row["leg_key"]))
+            emit("rebalance", targets=rows)
+
+        return SimpleNamespace(
+            open=lambda: emit("open"),
+            close=lambda: emit("close_group"),
+            close_leg=lambda leg: emit("close_leg", leg_key=key(leg)),
+            reduce=lambda leg, fraction_bps: emit("reduce", leg_key=key(leg), fraction_bps=bps(fraction_bps, 1)),
+            rebalance=rebalance,
+        )
+
+    scope: dict[str, object] = {
+        "__name__": "authored_strategy",
+        "__builtins__": _SAFE_BUILTINS.copy(),
+        "params": params,
+        "position": position,
+    }
+    exec(compile(_strategy_tree(source, compound=True), "<strategy>", "exec"), scope)
+    if "target" in scope:
+        raise ValueError("Scalar targets are disabled in compound decisions")
+    output = json.dumps(
+        {
+            "version": COMPOUND_VERSION,
+            "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+            "snapshot_id": snapshot,
+            "decision_id": decision,
+            "actions": actions,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode()
+    if len(output) > MAX_DECISION_BYTES:
+        raise ValueError("Compound decision exceeds its byte limit")
+    return COMPOUND_HEADER.pack(COMPOUND_TAG, len(output)) + output
+
+
 def _main() -> None:
     _restrict()
     os.environ.clear()
@@ -426,11 +513,17 @@ def _main() -> None:
     from glitch.techniques._inputs import Batch
 
     if TYPE_CHECKING:
-        from glitch.sandbox._protocol import market_identity
+        from glitch.sandbox._protocol import market_identity, read_job
     else:
-        from runner._protocol import market_identity
+        from runner._protocol import market_identity, read_job
 
-    source, bars, funding, params, *extra = json.load(sys.stdin)
+    job = read_job(sys.stdin.buffer.read())
+    if isinstance(job, dict):
+        sys.stdout.buffer.write(_compound(job))
+        return
+    if not isinstance(job, list):
+        raise ValueError("Expected a legacy job array")
+    source, bars, funding, params, *extra = job
     asset, venue = market_identity(extra)
     stream = None
     if bars and isinstance(bars[0], dict):
