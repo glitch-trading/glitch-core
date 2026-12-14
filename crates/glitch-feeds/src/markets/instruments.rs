@@ -1,4 +1,4 @@
-use glitch_engine::position_plan::{EventStream, ExecutionPolicy, PositionPlanV2};
+use glitch_engine::position_plan::{ExecutionPolicy, PositionPlanV2};
 use glitch_feeds::instrument_catalog::{Catalog, CatalogAdapter, Instrument, Operation, Product};
 use serde_json::{Value, json};
 
@@ -77,11 +77,7 @@ fn preview(catalog: &Catalog, plan: &PositionPlanV2) -> Value {
         .subscriptions()
         .iter()
         .map(|subscription| {
-            let operation = match subscription.stream {
-                EventStream::CandleClose => Operation::Candles,
-                EventStream::BookUpdate => Operation::Depth,
-                EventStream::Trade => Operation::Trades,
-            };
+            let operation = Operation::from(subscription.stream);
             let reason = catalog
                 .revalidate_binding(revision, &subscription.instrument, operation)
                 .err()

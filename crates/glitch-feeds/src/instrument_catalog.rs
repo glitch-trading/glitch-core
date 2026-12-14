@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use glitch_engine::position_plan::Instrument as PlanInstrument;
+use glitch_engine::position_plan::{EventStream, Instrument as PlanInstrument};
 pub use glitch_engine::position_plan::{InstrumentId, Product};
 use serde::Serialize;
 
@@ -19,6 +19,16 @@ pub enum Operation {
     AccountReads,
     Cancellation,
     Reconciliation,
+}
+
+impl From<EventStream> for Operation {
+    fn from(stream: EventStream) -> Self {
+        match stream {
+            EventStream::CandleClose => Self::Candles,
+            EventStream::BookUpdate => Self::Depth,
+            EventStream::Trade => Self::Trades,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
