@@ -294,7 +294,7 @@ pub(crate) struct RecordedMarkets {
 impl glitch_feeds::instrument_catalog::CatalogAdapter for RecordedMarkets {
     fn instruments(&self) -> Result<Vec<glitch_feeds::instrument_catalog::Instrument>> {
         use glitch_feeds::instrument_catalog::{
-            Instrument as CatalogInstrument, InstrumentId, Product, TradingState,
+            Instrument as CatalogInstrument, InstrumentId, Operation, Product, TradingState,
         };
 
         Ok(self
@@ -320,6 +320,9 @@ impl glitch_feeds::instrument_catalog::CatalogAdapter for RecordedMarkets {
                     listing.quote.into(),
                     crate::markets::instruments::PUBLIC_MARKET_OPERATIONS.to_vec(),
                 );
+                if listing.context {
+                    instrument.operations.push(Operation::Funding);
+                }
                 if listing.pool.is_some() {
                     instrument.trading_state = TradingState::Disabled;
                 }
