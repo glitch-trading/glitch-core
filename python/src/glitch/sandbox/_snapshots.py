@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import deque
+from dataclasses import asdict, dataclass, field, replace
+from typing import Literal
+
+from glitch.sandbox._events import HOUR, Event
+
+Kind = Literal["candle", "quote"]
+Missing = Literal["missing", "gap", "warmup", "stale", "skew", "retention"]
+MAX_GROUPS = 16
+MAX_STREAMS = 32
+MAX_INPUTS = 8
+STREAM_CAPACITY = 1024
+MAX_TIMESTAMP = 2**63 - 1
+
+
+@dataclass(frozen=True, slots=True)
+class Stream:
+    instrument: str
+    kind: Kind
+
+    def __post_init__(self) -> None:
+        if not _valid_id(self.instrument) or self.kind not in ("candle", "quote"):
+            raise ValueError("Expected an instrument reference and candle or quote")
+
+
+@dataclass(frozen=True, slots=True)
+class Input:
+    name: str
+    stream: Stream
+    window_ns: int
+    warmup: int
+    freshness_ns: int
+    required: bool = True
+
+    def __post_init__(self) -> None:
+        if (
+            not _valid_id(self.name)
+            or not _bounded_int(self.window_ns, MAX_TIMESTAMP, minimum=1)
+            or not _bounded_int(self.warmup, STREAM_CAPACITY, minimum=1)
+            or not _bounded_int(self.freshness_ns, self.window_ns)
+            or type(self.required) is not bool
+        ):
+            raise ValueError("Expected a named input with a bounded window, warmup and freshness")
+
+
+@dataclass(frozen=True, slots=True)
+class Group:
+    name: str
+    trigger: str
+    inputs: tuple[Input, ...]
+    max_skew_ns: int
+
+    def __post_init__(self) -> None:
+        if (
+            not _valid_id(self.name)
+            or type(self.inputs) is not tuple
+            or not 1 <= len(self.inputs) <= MAX_INPUTS
+            or not _bounded_int(self.max_skew_ns, MAX_TIMESTAMP)
+        ):
+            raise ValueError("Expected a named group with bounded inputs and skew")
+        by_name = {item.name: item for item in self.inputs}
+        trigger = by_name.get(self.trigger)
+        if (
+            len(by_name) != len(self.inputs)
+            or trigger is None
+            or not trigger.required
+            or trigger.stream.kind != "candle"
+        ):
+            raise ValueError("Expected distinct input names and a required hourly candle trigger")
+
+
+@dataclass(frozen=True, slots=True)
+class Observation:
+    event: Event
+    received_ns: int
+    sequence: int
+
+    def __post_init__(self) -> None:
+        if (
+            not _bounded_int(self.received_ns, MAX_TIMESTAMP)
+            or not _bounded_int(self.event.time_ns, self.received_ns)
+            or not _bounded_int(self.sequence, MAX_TIMESTAMP)
+        ):
+            raise ValueError("Expected valid source and receipt times and a nonnegative sequence")
+
+
+@dataclass(frozen=True, slots=True)
+class InputWindow:
+    name: str
+    stream: Stream
+    observations: tuple[Observation, ...] = ()
+    missing: Missing | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    snapshot_id: str
+    cutoff_ns: int
+    hour_ns: int
+    inputs: tuple[InputWindow, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Evaluation:
+    snapshot: Snapshot
+    decision_id: str | None = None
+    reason: Literal["duplicate_trigger", "trigger_missing", "required_input"] | None = None
+
+
+@dataclass(slots=True)
+class _Buffer:
+    observations: deque[Observation] = field(default_factory=deque)
+    gap_ns: int | None = None
+    evicted_ns: int | None = None
+
+    def window(self, spec: Input, cutoff: int) -> InputWindow:
+        start = cutoff - spec.window_ns
+        if not self.observations:
+            missing: Missing = "gap" if self.gap_ns is not None else "missing"
+        elif self.evicted_ns is not None and self.evicted_ns >= start:
+            missing = "retention"
+        elif cutoff - self.observations[-1].event.time_ns > spec.freshness_ns:
+            missing = "stale"
+        else:
+            rows = tuple(row for row in self.observations if row.event.time_ns >= start)
+            if len(rows) >= spec.warmup:
+                return InputWindow(spec.name, spec.stream, rows)
+            missing = "warmup"
+        return InputWindow(spec.name, spec.stream, missing=missing)
+
+
+def _valid_id(value: str) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 128 and value.isascii() and value.isprintable()
+
+
+def _bounded_int(value: int, maximum: int, *, minimum: int = 0) -> bool:
+    return type(value) is int and minimum <= value <= maximum
+
+
+def _digest(domain: str, *parts: object) -> str:
+    payload = json.dumps((domain, *parts), sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+class Synchronizer:
+    def __init__(self, groups: tuple[Group, ...]) -> None:
+        if not 1 <= len(groups) <= MAX_GROUPS:
+            raise ValueError("Expected 1 to 16 strategy groups")
+        self._groups = {group.name: group for group in groups}
+        streams = {item.stream for group in groups for item in group.inputs}
+        if len(self._groups) != len(groups) or len(streams) > MAX_STREAMS:
+            raise ValueError("Expected distinct groups and at most 32 streams")
+        self._buffers = {stream: _Buffer() for stream in streams}
+        self._last: dict[str, Snapshot] = {}
+        self._receipt_ns = 0
+
+    def _advance(self, received_ns: int) -> None:
+        if not _bounded_int(received_ns, MAX_TIMESTAMP, minimum=self._receipt_ns):
+            raise ValueError("Expected receipt times and cutoffs in nondecreasing order")
+        self._receipt_ns = received_ns
+
+    def _buffer(self, stream: Stream) -> _Buffer:
+        if stream not in self._buffers:
+            raise ValueError("Expected a declared stream")
+        return self._buffers[stream]
+
+    def observe(self, stream: Stream, observation: Observation, *, snapshot: bool = False) -> bool:
+        buffer = self._buffer(stream)
+        event = observation.event
+        if event.kind != stream.kind or (
+            stream.kind == "candle" and (event.detail != "1h" or event.time_ns < HOUR or event.time_ns % HOUR)
+        ):
+            raise ValueError("Expected a completed hourly candle or a quote matching its declared stream")
+        self._advance(observation.received_ns)
+        if buffer.gap_ns is not None:
+            if event.time_ns < buffer.gap_ns or (not buffer.observations and not snapshot):
+                return False
+        if buffer.observations:
+            watermark = buffer.observations[-1]
+            if observation.sequence <= watermark.sequence or event.time_ns < watermark.event.time_ns:
+                return False
+            if stream.kind == "candle" and event.time_ns == watermark.event.time_ns:
+                return False
+        if len(buffer.observations) == STREAM_CAPACITY:
+            buffer.evicted_ns = buffer.observations.popleft().event.time_ns
+        buffer.observations.append(observation)
+        return True
+
+    def gap(self, stream: Stream, received_ns: int) -> None:
+        self._buffer(stream)
+        self._advance(received_ns)
+        self._buffers[stream] = _Buffer(gap_ns=received_ns)
+
+    def evaluate(self, group_name: str, hour_ns: int, cutoff_ns: int) -> Evaluation:
+        if group_name not in self._groups:
+            raise ValueError("Expected a declared strategy group")
+        if not _bounded_int(hour_ns, cutoff_ns, minimum=HOUR) or hour_ns % HOUR:
+            raise ValueError("Expected an hourly boundary at or before the decision cutoff")
+        previous = self._last.get(group_name)
+        if previous is not None and hour_ns < previous.hour_ns:
+            raise ValueError("Expected hourly triggers in chronological order")
+        self._advance(cutoff_ns)
+        if previous is not None and hour_ns == previous.hour_ns:
+            return Evaluation(previous, reason="duplicate_trigger")
+
+        group = self._groups[group_name]
+        windows = tuple(self._buffers[spec.stream].window(spec, cutoff_ns) for spec in group.inputs)
+        latest = max(
+            (
+                window.observations[-1].event.time_ns
+                for spec, window in zip(group.inputs, windows, strict=True)
+                if spec.required and window.observations
+            ),
+            default=None,
+        )
+        if latest is not None:
+            windows = tuple(
+                replace(window, observations=(), missing="skew")
+                if window.observations and abs(latest - window.observations[-1].event.time_ns) > group.max_skew_ns
+                else window
+                for window in windows
+            )
+        snapshot_id = _digest("snapshot-v1", asdict(group), hour_ns, cutoff_ns, [asdict(window) for window in windows])
+        snapshot = Snapshot(snapshot_id, cutoff_ns, hour_ns, windows)
+        self._last[group_name] = snapshot
+
+        for spec, window in zip(group.inputs, windows, strict=True):
+            if spec.required and window.missing is not None:
+                return Evaluation(snapshot, reason="required_input")
+            if spec.name == group.trigger and window.observations[-1].event.time_ns != hour_ns:
+                return Evaluation(snapshot, reason="trigger_missing")
+        return Evaluation(snapshot, decision_id=_digest("decision-v1", group.name, snapshot_id))
