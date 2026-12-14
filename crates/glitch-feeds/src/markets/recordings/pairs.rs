@@ -67,6 +67,8 @@ struct PoolListing {
     name: String,
     pair: &'static str,
     address: String,
+    base: pools::Token,
+    quote: pools::Token,
     fee_pips: u32,
 }
 
@@ -97,6 +99,8 @@ fn describe_pool(pool: &pools::Pool) -> Result<Listing> {
             name: format!("{} {}%", pool.protocol.name(), fee_percent(pool.fee_pips)),
             pair: pool.pair,
             address: pool.address.clone(),
+            base: pool.base,
+            quote: pool.quote,
             fee_pips: pool.fee_pips,
         }),
     })
@@ -290,7 +294,7 @@ pub(crate) struct RecordedMarkets {
 impl glitch_feeds::instrument_catalog::CatalogAdapter for RecordedMarkets {
     fn instruments(&self) -> Result<Vec<glitch_feeds::instrument_catalog::Instrument>> {
         use glitch_feeds::instrument_catalog::{
-            Instrument as CatalogInstrument, InstrumentId, Product,
+            Instrument as CatalogInstrument, InstrumentId, Product, TradingState,
         };
 
         Ok(self
@@ -299,11 +303,14 @@ impl glitch_feeds::instrument_catalog::CatalogAdapter for RecordedMarkets {
             .flat_map(|pair| &pair.venues)
             .map(|venue| {
                 let listing = &venue.listing;
-                CatalogInstrument::data_listing(
+                let mut instrument = CatalogInstrument::data_listing(
                     InstrumentId {
                         venue: listing.source.clone(),
                         network: "mainnet".into(),
-                        native_id: listing.symbol.clone(),
+                        native_id: listing
+                            .pool
+                            .as_ref()
+                            .map_or_else(|| listing.symbol.clone(), |pool| pool.address.clone()),
                         product: match listing.instrument {
                             Instrument::Spot => Product::Spot {},
                             Instrument::Perpetual => Product::Perpetual {},
@@ -312,7 +319,11 @@ impl glitch_feeds::instrument_catalog::CatalogAdapter for RecordedMarkets {
                     listing.base.clone(),
                     listing.quote.into(),
                     crate::markets::instruments::PUBLIC_MARKET_OPERATIONS.to_vec(),
-                )
+                );
+                if listing.pool.is_some() {
+                    instrument.trading_state = TradingState::Disabled;
+                }
+                instrument
             })
             .collect())
     }
@@ -813,10 +824,11 @@ impl Stream<'_> {
 
     fn ladder(&self, venue: &Venue, pool: &PoolListing) -> Result<Value> {
         let Some((record, status)) = self.latest_pool(self.now)? else {
-            return Ok(json!({"status": "missing"}));
+            return Ok(json!({"status": "missing", "execution_supported": false}));
         };
         record.view(1)?;
         let Event::Pool {
+            pool_address,
             block,
             block_hash,
             price,
@@ -827,25 +839,42 @@ impl Stream<'_> {
         else {
             return Err("expected a recorded pool".into());
         };
+        if pool_address.as_deref().is_some_and(|id| id != pool.address) {
+            return Ok(
+                json!({"status": "missing", "reason": "pool_identity_mismatch", "execution_supported": false}),
+            );
+        }
         let (time, basis) = record.source();
-        let side = |quote: &RungQuote| match quote {
-            RungQuote::Ok { price, .. } => json!({"status": "ok", "price": price}),
-            RungQuote::Failed {
-                reason: RungFailure::InsufficientLiquidity,
-            } => json!({"status": "insufficient_depth"}),
-            RungQuote::Failed { reason } => json!({"status": "missing", "reason": reason}),
+        let reference = recording_price(price)?;
+        let side = |quote: &RungQuote, direction: &str| -> Result<Value> {
+            Ok(match quote {
+                RungQuote::Ok { price, marginal } => {
+                    let change = recording_price(marginal)?.checked_sub(&reference)?;
+                    json!({"status": "ok", "price": price, "direction": direction,
+                        "price_impact_bps": text(offset_bps(change, reference)?)})
+                }
+                RungQuote::Failed {
+                    reason: RungFailure::InsufficientLiquidity,
+                } => json!({"status": "insufficient_depth", "direction": direction}),
+                RungQuote::Failed { reason } => {
+                    json!({"status": "missing", "reason": reason, "direction": direction})
+                }
+            })
         };
         let quotes = ladder
             .iter()
             .map(|rung| {
-                json!({"size": rung.size, "source_time_ms": time,
-                    "bid": side(&rung.bid), "ask": side(&rung.ask)})
+                Ok(json!({"size": rung.size, "source_time_ms": time,
+                    "bid": side(&rung.bid, "sell_base")?, "ask": side(&rung.ask, "buy_base")?}))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
+        let token = |token: pools::Token| json!({"id": token.address, "decimals": token.decimals});
         let mut view = json!({
             "status": status, "source_time_ms": time, "time_basis": basis,
             "block": format!("0x{block:x}"), "block_hash": block_hash,
             "chain_id": pools::CHAIN_ID, "pool": pool.address, "price": price,
+            "pool_identity_pinned": pool_address.is_some(), "base_token": token(pool.base), "quote_token": token(pool.quote),
+            "execution_supported": false, "price_impact_basis": "post_trade_marginal_vs_pre_trade",
             "fee": pool_fee(venue, pool),
             "gas": {"label": "Swap gas is not included in pool quotes"},
             "unpriced_swaps": unpriced_swaps, "quotes": quotes,

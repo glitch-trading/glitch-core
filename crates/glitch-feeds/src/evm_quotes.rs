@@ -103,7 +103,7 @@ fn quantity(value: Option<&Value>) -> RpcResult<u64> {
     u64::from_str_radix(digits, 16).map_err(|_| Failure::InvalidResponse)
 }
 
-fn address(raw: &str) -> Option<&str> {
+pub(crate) fn address(raw: &str) -> Option<&str> {
     raw.strip_prefix("0x").filter(|hex| {
         hex.len() == 40
             && hex.bytes().all(|c| c.is_ascii_hexdigit())
