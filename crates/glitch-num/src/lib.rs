@@ -113,6 +113,10 @@ impl Dec {
         self.exact_binary(rhs, Context::<Backend>::add)
     }
 
+    pub fn checked_mul(&self, rhs: &Self) -> Result<Self, NumError> {
+        self.exact_binary(rhs, Context::<Backend>::mul)
+    }
+
     pub fn checked_sub(&self, rhs: &Self) -> Result<Self, NumError> {
         self.exact_binary(rhs, Context::<Backend>::sub)
     }
