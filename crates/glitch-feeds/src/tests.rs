@@ -1095,6 +1095,17 @@ fn user_feed_lifecycle_preserves_sync_evidence() -> Result<()> {
         request("GET", detail, "", b"").1.get("follow_state"),
         Some(&json!("stalled"))
     );
+    assert_eq!(
+        request("GET", item, "", b"").1.get("follow_state"),
+        Some(&json!("stalled"))
+    );
+    assert_eq!(request("PATCH", item, origin, disable).0, 200);
+    for path in [item, detail] {
+        let (status, response) = request("GET", path, "", b"");
+        assert_eq!(status, 200);
+        assert_eq!(response.get("enabled"), Some(&json!(false)));
+        assert_ne!(response.get("follow_state"), Some(&json!("stalled")));
+    }
     assert_eq!(request("DELETE", item, origin, b"").0, 200);
     assert_eq!(request("GET", detail, "", b"").0, 404);
     assert_eq!(request("GET", item, "", b"").0, 404);

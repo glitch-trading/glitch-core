@@ -617,10 +617,11 @@ impl Api {
         for (feed, enabled) in entries.filter(|(feed, _)| id.is_none_or(|id| id == feed.id)) {
             let windows = self.queue.windows(&feed.id)?;
             let mut freshness = self.freshness(feed, now, None, &windows)?;
-            if enabled == Some(true) && rate_limited(jobs.iter().filter(|job| job.feed == feed.id))
-            {
-                freshness.follow_state = "stalled";
-            }
+            apply_rate_limit(
+                &mut freshness,
+                enabled,
+                jobs.iter().filter(|job| job.feed == feed.id),
+            );
             let mut value = serde_json::Map::from_iter([
                 ("feed".into(), json!(feed)),
                 ("builtin".into(), json!(enabled.is_none())),
@@ -856,7 +857,8 @@ impl Api {
             self.registry
                 .coverage(id, period, now, |archive| archive.read(&self.root))
         };
-        let freshness = self.freshness(feed, now, coverage.as_ref().ok(), &windows)?;
+        let mut freshness = self.freshness(feed, now, coverage.as_ref().ok(), &windows)?;
+        apply_rate_limit(&mut freshness, enabled, jobs.iter().copied());
         let (start, end) = period.bounds();
         let stale = feed.uses_daily_sync()
             && (start..end).contains(&(now / crate::freshness::MINUTE_MS))
@@ -898,9 +900,6 @@ impl Api {
             }
             FetcherName::UniswapV3 => crate::uniswap::capabilities(feed),
         });
-        if enabled == Some(true) && rate_limited(jobs.iter().copied()) {
-            drop(value.insert("follow_state".into(), json!("stalled")));
-        }
         drop(value.insert("fetcher_capabilities".into(), json!(capabilities)));
         match coverage {
             Ok(ArchiveCoverage { buckets, .. }) => {
@@ -964,10 +963,19 @@ impl Api {
     }
 }
 
-fn rate_limited<'a>(mut jobs: impl Iterator<Item = &'a Job>) -> bool {
-    jobs.find(|job| matches!(job.state.as_str(), "done" | "failed"))
-        .and_then(|job| job.error.as_deref())
-        .is_some_and(|error| error == glitch_collect::Error::RateLimited.to_string())
+fn apply_rate_limit<'a>(
+    freshness: &mut Freshness,
+    enabled: Option<bool>,
+    mut jobs: impl Iterator<Item = &'a Job>,
+) {
+    if enabled == Some(true)
+        && jobs
+            .find(|job| matches!(job.state.as_str(), "done" | "failed"))
+            .and_then(|job| job.error.as_deref())
+            .is_some_and(|error| error == glitch_collect::Error::RateLimited.to_string())
+    {
+        freshness.follow_state = "stalled";
+    }
 }
 
 fn dataset_row(mut row: Value, id: &str, label: Option<&str>) -> Value {
