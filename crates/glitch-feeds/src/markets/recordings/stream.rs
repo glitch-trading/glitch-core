@@ -497,9 +497,6 @@ impl<'a> Capture<'a> {
             };
             let mut normalized = Vec::new();
             for record in &records {
-                if record.kind() == "book" {
-                    last_book = Instant::now();
-                }
                 if let Some(time) = record.venue_ms {
                     let prior = venue_times.entry(record.kind()).or_insert(time);
                     if time < *prior {
@@ -534,16 +531,20 @@ impl<'a> Capture<'a> {
             if let Some(record) = records.last() {
                 self.health.last_message_ms = Some(received_ms);
                 self.health.latency_ms = record.venue_ms.map(|venue| received_ms - venue);
+            }
+            self.batch.extend(normalized);
+            self.health.records += records.len();
+            let books = records
+                .iter()
+                .filter(|record| record.kind() == "book")
+                .count();
+            self.health.books += books;
+            if books > 0 {
+                last_book = Instant::now();
                 if self.health.state != "live" {
                     self.set_state("live");
                 }
             }
-            self.batch.extend(normalized);
-            self.health.records += records.len();
-            self.health.books += records
-                .iter()
-                .filter(|record| record.kind() == "book")
-                .count();
         }
     }
 
@@ -572,7 +573,7 @@ impl<'a> Capture<'a> {
             connected = true;
             match connection {
                 Ok(Ok((mut socket, _))) => {
-                    let before = self.health.records;
+                    let books_before = self.health.books;
                     let outcome = tokio::select! {
                         biased;
                         () = &mut stop => None,
@@ -591,7 +592,7 @@ impl<'a> Capture<'a> {
                             return Ok(self.blocked(reason));
                         }
                     }
-                    if self.health.records > before {
+                    if self.health.books > books_before {
                         failures = 0;
                     }
                 }
