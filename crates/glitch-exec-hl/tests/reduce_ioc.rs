@@ -10,7 +10,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use glitch_exec_hl::{ReduceIoc, ReduceIocError, Side, reconcile_reduce_ioc, submit_reduce_ioc};
+use glitch_exec_hl::{
+    OrderOutcome, ReduceIoc, ReduceIocError, Side, reconcile_reduce_ioc, submit_reduce_ioc,
+};
 use glitch_journal::{Binding, Intent, Journal, Market, Observation, State, VenueStatus};
 use glitch_num::{Dec, Price, Qty};
 use glitch_risk::account::{
@@ -86,8 +88,16 @@ fn rejects_bad_inputs_before_recording_or_dispatching() {
     stale.clock.received.unix_micros = -6_000_000;
     let mut other = fixture.account.clone();
     other.binding = AccountBinding::new(Network::Mainnet, ACCOUNT).unwrap();
+    let mut other_account = fixture.account.clone();
+    other_account.binding = AccountBinding::new(
+        Network::Testnet,
+        "0x0000000000000000000000000000000000000002",
+    )
+    .unwrap();
     let mut flat = fixture.account.clone();
     flat.positions.clear();
+    let mut no_btc = fixture.account.clone();
+    no_btc.positions = [("ETH".into(), dec("0.04"))].into();
     let mut xyz = fixture.account.clone();
     xyz.venue = Venue::Xyz;
     let account = &fixture.account;
@@ -100,7 +110,9 @@ fn rejects_bad_inputs_before_recording_or_dispatching() {
         (account, "invalid", Side::Sell, "0.02", "40000"),
         (&stale, ID, Side::Sell, "0.02", "40000"),
         (&other, ID, Side::Sell, "0.02", "40000"),
+        (&other_account, ID, Side::Sell, "0.02", "40000"),
         (&flat, ID, Side::Sell, "0.02", "40000"),
+        (&no_btc, ID, Side::Sell, "0.02", "40000"),
         (&xyz, ID, Side::Sell, "0.02", "40000"),
     ] {
         let mut journal = fixture.journal();
@@ -206,6 +218,89 @@ fn timeout_survives_restart_and_can_only_be_reconciled_by_client_id() {
         journal.history(NEXT).unwrap(),
         [State::Pending, State::Accepted]
     );
+}
+
+#[test]
+fn timeout_and_late_fill_produce_one_terminal_transition() {
+    let fixture = Fixture::new();
+    let account = &fixture.account;
+    let mut journal = fixture.journal();
+    let result = submit_reduce_ioc(
+        &mut journal,
+        account,
+        account.clock.received,
+        ReduceIoc {
+            client_id: ID,
+            side: Side::Sell,
+            quantity: Qty::new(dec("0.02")).unwrap(),
+            limit: Price::new(dec("40000")).unwrap(),
+        },
+        |_| None,
+    );
+    assert!(matches!(result, Err(ReduceIocError::Unknown)));
+    drop(journal);
+
+    let mut journal = fixture.journal();
+    reconcile_reduce_ioc(&mut journal, ID, |binding, id| {
+        let intent = Intent::new(
+            id,
+            "BTC",
+            glitch_journal::Side::Sell,
+            dec("40000"),
+            dec("0.02"),
+            true,
+        )
+        .unwrap();
+        Some(Observation::new(
+            binding.clone(),
+            intent,
+            VenueStatus::Filled,
+        ))
+    })
+    .unwrap();
+    assert!(matches!(
+        reconcile_reduce_ioc(&mut journal, ID, |_, _| panic!(
+            "terminal order reached lookup"
+        )),
+        Err(ReduceIocError::Preflight)
+    ));
+    assert_eq!(
+        journal.history(ID).unwrap(),
+        [
+            State::Pending,
+            State::Unknown,
+            State::Reconciled(VenueStatus::Filled)
+        ]
+    );
+}
+
+#[test]
+fn ioc_partial_reply_reports_only_the_executed_quantity() {
+    let fixture = Fixture::new();
+    let account = &fixture.account;
+    let mut journal = fixture.journal();
+    let filled = submit_reduce_ioc(
+        &mut journal,
+        account,
+        account.clock.received,
+        ReduceIoc {
+            client_id: ID,
+            side: Side::Sell,
+            quantity: Qty::new(dec("0.04")).unwrap(),
+            limit: Price::new(dec("40000")).unwrap(),
+        },
+        |_| Some(FILL.to_vec()),
+    )
+    .unwrap();
+    assert!(matches!(
+        filled,
+        OrderOutcome::Filled { quantity, .. } if quantity.as_dec().compare(&dec("0.02")).is_eq()
+    ));
+    assert_eq!(
+        journal.history(ID).unwrap(),
+        [State::Pending, State::Accepted]
+    );
+    assert_eq!(journal.unresolved().unwrap(), [ID]);
 }
 
 #[test]
