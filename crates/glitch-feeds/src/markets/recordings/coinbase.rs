@@ -6,7 +6,10 @@ use serde::Deserialize;
 use super::{
     Event, GapReason, MAX_BATCH, Record, Result, Side, Sources, WireLevel, append, recording_price,
 };
-use crate::markets::{bounded_decimal, live::source_time};
+use crate::markets::{
+    bounded_decimal,
+    live::{SourceTime, source_time},
+};
 
 const MAX_CAPTURE_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -85,9 +88,9 @@ pub(super) type Gap = std::result::Result<Option<(Option<i64>, Event)>, GapReaso
 #[derive(Default)]
 pub(super) struct State {
     book: Option<(Levels, Levels)>,
-    book_time: Option<i64>,
+    book_time: Option<SourceTime>,
     last_trade: Option<i64>,
-    trade_time: Option<i64>,
+    trade_time: Option<SourceTime>,
 }
 
 fn snapshot(rows: Vec<(String, String)>) -> std::result::Result<Levels, GapReason> {
@@ -120,11 +123,11 @@ fn book_event(bids: &Levels, asks: &Levels, depth: usize) -> std::result::Result
 
 fn venue_time(
     raw: &str,
-    previous: Option<i64>,
+    previous: Option<SourceTime>,
     receipt: i64,
-) -> std::result::Result<i64, GapReason> {
+) -> std::result::Result<SourceTime, GapReason> {
     let time = source_time(raw).map_err(|_| GapReason::Malformed)?;
-    if time < 0 || time > receipt || previous.is_some_and(|last| time < last) {
+    if time.millis < 0 || time.millis > receipt || previous.is_some_and(|last| time < last) {
         return Err(GapReason::Malformed);
     }
     Ok(time)
@@ -188,7 +191,7 @@ impl State {
                 }
                 let event = book_event(bids, asks, depth)?;
                 self.book_time = Some(time);
-                Ok(Some((Some(time), event)))
+                Ok(Some((Some(time.millis), event)))
             }
             Message::LastMatch { trade_id, .. } => {
                 if trade_id <= 0 || self.last_trade.is_some() {
@@ -224,7 +227,7 @@ impl State {
                     Side::Sell => Side::Buy,
                 };
                 Ok(Some((
-                    Some(time),
+                    Some(time.millis),
                     Event::Trade {
                         id: trade_id,
                         side: Some(side),
@@ -407,6 +410,40 @@ mod tests {
             ]
         );
         assert_eq!(rows.last().unwrap()["kind"], "book");
+    }
+
+    #[test]
+    fn rejects_submillisecond_book_regression_until_a_new_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = Sources::load(None).unwrap();
+        let later = UPDATE.replace(".250Z", ".250000001Z");
+        import_frames(
+            root.path(),
+            &sources,
+            &[SNAPSHOT, &later, UPDATE, UPDATE, SNAPSHOT, UPDATE],
+        )
+        .unwrap();
+        let rows = events(root.path(), &sources);
+        assert_eq!(rows[2]["venue_ms"], NOW - 750);
+        assert_eq!(rows[3]["reason"], "malformed");
+        assert_eq!(rows[4]["reason"], "sequence");
+        assert_eq!(rows[5]["kind"], "book");
+        assert_eq!(rows[6]["venue_ms"], NOW - 750);
+    }
+
+    #[test]
+    fn rejects_submillisecond_trade_regression_at_the_next_sequence() {
+        let mut state = State::default();
+        let later = MATCH.replace(".500Z", ".500000001Z");
+        let regressed = MATCH.replace(":13", ":14");
+        assert!(matches!(
+            state.frame("BTC-USD", 1, NOW, &later),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            state.frame("BTC-USD", 1, NOW, &regressed),
+            Err(GapReason::Malformed)
+        ));
     }
 
     #[test]

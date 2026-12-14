@@ -39,6 +39,7 @@ struct ProductBook {
 struct Observation {
     received_ms: i64,
     sequence: u64,
+    source: SourceTime,
     book: Book,
 }
 
@@ -46,11 +47,11 @@ impl Observation {
     fn parse(bytes: &[u8], received_ms: i64) -> Result<Self> {
         let wire: ProductBook = serde_json::from_slice(bytes)?;
         let source = source_time(&wire.time)?;
-        if wire.auction_mode || source > received_ms {
+        if wire.auction_mode || source.millis > received_ms {
             return Err("indicative or future Coinbase book".into());
         }
         let book = Book::new(
-            source,
+            source.millis,
             "venue",
             levels(wire.bids, Ordering::Greater)?,
             levels(wire.asks, Ordering::Less)?,
@@ -58,12 +59,19 @@ impl Observation {
         Ok(Self {
             received_ms,
             sequence: wire.sequence,
+            source,
             book,
         })
     }
 }
 
-pub(super) fn source_time(raw: &str) -> Result<i64> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SourceTime {
+    pub(super) millis: i64,
+    nanos_within_milli: i64,
+}
+
+pub(super) fn source_time(raw: &str) -> Result<SourceTime> {
     let (day, clock) = raw
         .strip_suffix('Z')
         .or_else(|| raw.strip_suffix("+00:00"))
@@ -89,12 +97,16 @@ pub(super) fn source_time(raw: &str) -> Result<i64> {
     {
         return Err("invalid Coinbase fractional timestamp".into());
     }
-    let millis = fraction
+    let nanos = fraction
         .bytes()
         .chain(std::iter::repeat(b'0'))
-        .take(3)
+        .take(9)
         .fold(0_i64, |value, byte| value * 10 + i64::from(byte - b'0'));
-    Ok((crate::coverage::date(day)? + hour * 60 + minute) * MINUTE + second * 1000 + millis)
+    let minute = crate::coverage::date(day)? + hour * 60 + minute;
+    Ok(SourceTime {
+        millis: minute * MINUTE + second * 1000 + nanos / 1_000_000,
+        nanos_within_milli: nanos % 1_000_000,
+    })
 }
 
 fn levels(rows: Vec<(String, String, u64)>, order: Ordering) -> Result<Vec<Level>> {
@@ -141,7 +153,7 @@ impl History {
         if self.0.last_key_value().is_some_and(|(_, last)| {
             observation.received_ms < last.received_ms
                 || observation.sequence < last.sequence
-                || observation.book.source_time_ms < last.book.source_time_ms
+                || observation.source < last.source
         }) {
             return Err("Coinbase book snapshot regressed".into());
         }
@@ -226,6 +238,30 @@ impl LiveMarkets {
             Some(market) => market.route(resource, query, now),
             None => Ok(error(404, "unknown market route")),
         }
+    }
+}
+
+impl glitch_feeds::instrument_catalog::CatalogAdapter for LiveMarkets {
+    fn instruments(&self) -> Result<Vec<glitch_feeds::instrument_catalog::Instrument>> {
+        use glitch_feeds::instrument_catalog::{Instrument, InstrumentId, Product};
+
+        Ok(self
+            .0
+            .values()
+            .map(|market| {
+                Instrument::data_listing(
+                    InstrumentId {
+                        venue: ID.into(),
+                        network: "mainnet".into(),
+                        native_id: market.product.id().into(),
+                        product: Product::Spot {},
+                    },
+                    market.product.base().into(),
+                    "USD".into(),
+                    instruments::PUBLIC_MARKET_OPERATIONS.to_vec(),
+                )
+            })
+            .collect())
     }
 }
 

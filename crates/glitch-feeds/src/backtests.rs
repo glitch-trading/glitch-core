@@ -12,7 +12,7 @@ use crate::{
     Queue, Result,
     coverage::valid_id,
     http::{Response, error, now_ms},
-    strategies::{SOURCE_HASH_MISMATCH, sha256 as source_sha256, valid_sha256},
+    strategies::{SOURCE_HASH_MISMATCH, has_position_plan, sha256 as source_sha256, valid_sha256},
 };
 
 const HOUR_MS: i64 = 3_600_000;
@@ -207,6 +207,14 @@ pub fn enqueue(
     };
     if source_sha256(source.as_bytes()) != request.version {
         return Ok(error(409, SOURCE_HASH_MISMATCH));
+    }
+    if has_position_plan(&db, strategy_id, &request.version)?
+        || crate::strategies::has_legacy_directive(&source)
+    {
+        return Ok(error(
+            409,
+            "position_plan: requires a compound position runner",
+        ));
     }
     let full: bool = db.query_row(
         "SELECT (SELECT count(*) FROM backtests WHERE state IN ('queued','running')) >= ?1
@@ -796,6 +804,284 @@ mod tests {
                 }),
             }
         }
+    }
+
+    #[test]
+    fn unresolved_direction_blocks_scalar_backtests() -> Result<()> {
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let (status, entry) = send(
+            &api,
+            "POST",
+            "/api/strategies",
+            Some(
+                json!({"name":"Follow", "source":"trigger()\n# orders: hyperliquid mainnet BTC follow"}),
+            ),
+            true,
+        );
+        assert_eq!(status, 201, "{entry}");
+        let id = entry["id"].as_str().ok_or("missing id")?;
+        let (status, _) = send(
+            &api,
+            "POST",
+            &format!("/api/strategies/{id}/backtests"),
+            Some(request(&entry["version"], "hl-btc-1h")),
+            true,
+        );
+        assert_eq!(status, 409);
+        Ok(())
+    }
+
+    #[test]
+    fn planned_strategy_preserves_source_and_rejects_scalar_clients() -> Result<()> {
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let corpus: Value = serde_json::from_str(include_str!(
+            "../../glitch-engine/fixtures/position-plan-v2/corpus.json"
+        ))?;
+        let plan = &corpus["valid"]["basket"]["plan"];
+        let source = "# original\r\n";
+        let (status, entry) = send(
+            &api,
+            "POST",
+            "/api/strategies",
+            Some(json!({"name": "Example", "source": source, "position_plan": plan})),
+            true,
+        );
+        assert_eq!(status, 201, "{entry}");
+        assert_eq!(entry["version"], sha256(source.as_bytes()));
+        assert_eq!(entry["source"], source);
+        assert_eq!(entry["position_plan"]["schema_version"], 2);
+        assert_eq!(
+            entry["plan_metadata"]["legs"].as_array().map(Vec::len),
+            Some(4)
+        );
+        let id = entry["id"].as_str().ok_or("missing id")?;
+        let path = format!("/api/strategies/{id}");
+        assert_eq!(send(&api, "GET", &path, None, false).0, 403);
+        let (status, detail) = send(&api, "GET", &path, None, true);
+        assert_eq!(status, 200);
+        assert_eq!(detail["version"], entry["version"]);
+        assert_eq!(
+            detail["plan_metadata"]["readiness"],
+            "requires_compound_runner"
+        );
+        assert_eq!(
+            detail["catalog_preview"]["subscriptions"][0]["reason"],
+            "instrument is unavailable"
+        );
+        assert_eq!(
+            detail["catalog_preview"]["legs"][0]["reason"],
+            "instrument is unavailable"
+        );
+        let (_, list) = send(&api, "GET", "/api/strategies", None, true);
+        assert!(
+            list["strategies"]
+                .as_array()
+                .ok_or("missing list")?
+                .iter()
+                .any(|row| { row["id"] == id && row["plan_metadata"] == entry["plan_metadata"] })
+        );
+        let (status, rejection) = send(
+            &api,
+            "PUT",
+            &path,
+            Some(json!({"source": "# scalar edit"})),
+            true,
+        );
+        assert_eq!(status, 409);
+        assert!(rejection.to_string().contains("position_plan"));
+        let (status, rejection) = send(
+            &api,
+            "POST",
+            &format!("{path}/backtests"),
+            Some(request(&entry["version"], "hl-btc-1h")),
+            true,
+        );
+        assert_eq!(status, 409);
+        assert!(rejection.to_string().contains("position_plan"));
+        assert_eq!(send(&api, "GET", &path, None, true), (200, detail));
+        Ok(())
+    }
+
+    #[test]
+    fn historical_strategy_detail_reads_only_linked_verified_revisions() -> Result<()> {
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let corpus: Value = serde_json::from_str(include_str!(
+            "../../glitch-engine/fixtures/position-plan-v2/corpus.json"
+        ))?;
+        let plan = &corpus["valid"]["basket"]["plan"];
+        let source = "# original\r\n";
+        let (status, original) = send(
+            &api,
+            "POST",
+            "/api/strategies",
+            Some(json!({"name": "Example", "source": source, "position_plan": plan})),
+            true,
+        );
+        assert_eq!(status, 201);
+        let id = original["id"].as_str().ok_or("missing id")?;
+        let version = original["version"].as_str().ok_or("missing version")?;
+        let path = format!("/api/strategies/{id}");
+        let historical = format!("{path}/versions/{version}");
+        let (status, current) = send(
+            &api,
+            "PUT",
+            &path,
+            Some(json!({
+                "source": "# updated", "expected_version": version,
+                "position_plan": corpus["valid"]["one_leg"]["plan"],
+            })),
+            true,
+        );
+        assert_eq!(status, 200);
+        let (status, recovered) = send(&api, "GET", &historical, None, true);
+        assert_eq!(status, 200, "{recovered}");
+        assert_eq!(recovered["source"], source);
+        assert_eq!(recovered["version"], sha256(source.as_bytes()));
+        assert_eq!(recovered["position_plan"], original["position_plan"]);
+        assert_eq!(recovered["plan_metadata"], original["plan_metadata"]);
+        let (status, mut fetched) = send(&api, "GET", &path, None, true);
+        assert_eq!(status, 200);
+        let preview = fetched
+            .as_object_mut()
+            .and_then(|o| o.remove("catalog_preview"));
+        assert!(preview.is_some());
+        assert_eq!(fetched, current);
+
+        let foreign = format!("/api/strategies/breakout/versions/{version}");
+        assert_eq!(send(&api, "GET", &foreign, None, true).0, 404);
+        assert_eq!(send(&api, "GET", &historical, None, false).0, 403);
+        let malformed = format!("{path}/versions/unknown");
+        let (status, error) = send(&api, "GET", &malformed, None, true);
+        assert_eq!(status, 400);
+        assert!(error.to_string().contains("version"));
+        assert_eq!(send(&api, "DELETE", &historical, None, true).0, 405);
+
+        api.queue.db()?.execute(
+            "UPDATE strategy_position_plans SET canonical_json='{}'
+             WHERE strategy_id=?1 AND source_sha256=?2",
+            params![id, version],
+        )?;
+        let (status, error) = send(&api, "GET", &historical, None, true);
+        assert_eq!(status, 409);
+        assert!(error.to_string().contains("position_plan"));
+
+        api.queue.db()?.execute(
+            "UPDATE strategy_sources SET source='# altered' WHERE sha256=?1",
+            [version],
+        )?;
+        let (status, error) = send(&api, "GET", &historical, None, true);
+        assert_eq!(status, 409);
+        assert!(error.to_string().contains("source"));
+
+        assert_eq!(send(&api, "DELETE", &path, None, true).0, 200);
+        assert_eq!(send(&api, "GET", &historical, None, true).0, 404);
+        Ok(())
+    }
+
+    #[test]
+    fn planned_edit_validates_and_commits_atomically() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let jobs = directory.path().join("jobs.sqlite3");
+        let open = || api(Queue::new(Connection::open(&jobs)?)?);
+        let corpus: Value = serde_json::from_str(include_str!(
+            "../../glitch-engine/fixtures/position-plan-v2/corpus.json"
+        ))?;
+        let plan = &corpus["valid"]["basket"]["plan"];
+        let first = open()?;
+        let (_, legacy) = send(
+            &first,
+            "POST",
+            "/api/strategies",
+            Some(json!({"name": "Example", "source": "# original"})),
+            true,
+        );
+        let id = legacy["id"].as_str().ok_or("missing id")?;
+        let path = format!("/api/strategies/{id}");
+        assert_eq!(legacy["plan_metadata"]["readiness"], "requires_binding");
+        let run = queue_trial(&first, id, &legacy["version"])?;
+        first
+            .queue
+            .db()?
+            .execute_batch("DROP TABLE strategy_position_plans")?;
+        drop(first);
+        let first = open()?;
+        assert_eq!(
+            send(&first, "GET", &path, None, true),
+            (200, legacy.clone())
+        );
+        let edit = |source: &str, version: &Value, plan: &Value| {
+            send(
+                &first,
+                "PUT",
+                &path,
+                Some(json!({
+                    "source": source, "expected_version": version, "position_plan": plan,
+                })),
+                true,
+            )
+        };
+        let mut unknown = plan.clone();
+        unknown["schema_version"] = json!(99);
+        let (status, error) = edit("# planned", &legacy["version"], &unknown);
+        assert_eq!(status, 400);
+        assert!(error.to_string().contains("schema_version"));
+        assert_eq!(edit("# original", &legacy["version"], plan).0, 409);
+
+        first.queue.db()?.execute_batch(
+            "CREATE TRIGGER reject_plan BEFORE INSERT ON strategy_position_plans
+             BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END;",
+        )?;
+        assert_eq!(edit("# interrupted", &legacy["version"], plan).0, 500);
+        assert_eq!(
+            send(&first, "GET", &path, None, true),
+            (200, legacy.clone())
+        );
+        first
+            .queue
+            .db()?
+            .execute_batch("DROP TRIGGER reject_plan")?;
+        let (status, planned) = edit("# planned", &legacy["version"], plan);
+        assert_eq!(status, 200, "{planned}");
+        let (status, before) = send(&first, "GET", &path, None, true);
+        assert_eq!(status, 200);
+        assert_eq!(before["position_plan"], planned["position_plan"]);
+        assert_eq!(before["version"], planned["version"]);
+        assert_eq!(edit("# stale", &legacy["version"], plan).0, 409);
+        drop(first);
+
+        for _ in 0..2 {
+            let reopened = open()?;
+            assert_eq!(
+                send(&reopened, "GET", &path, None, true),
+                (200, before.clone())
+            );
+            let db = reopened.queue.db()?;
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM strategy_sources WHERE sha256 IN (?1, ?2)",
+                params![sha256(b"# interrupted"), sha256(b"# stale")],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 0);
+            let reference: (String, String) = db.query_row(
+                "SELECT strategy_sha256, state FROM backtests WHERE id=?1",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(json!(reference.0), legacy["version"]);
+            assert_eq!(reference.1, "queued");
+            let runs: i64 = db.query_row("SELECT count(*) FROM backtests", [], |row| row.get(0))?;
+            assert_eq!(runs, 1);
+        }
+
+        let reopened = open()?;
+        reopened.queue.db()?.execute(
+            "UPDATE strategy_position_plans SET canonical_json='{}' WHERE strategy_id=?1",
+            [id],
+        )?;
+        let (status, error) = send(&reopened, "GET", &path, None, true);
+        assert_eq!(status, 409);
+        assert!(error.to_string().contains("digest"));
+        Ok(())
     }
 
     #[test]

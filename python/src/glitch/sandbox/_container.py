@@ -96,7 +96,12 @@ def _job(conn: socket.socket) -> None:
 
     try:
         payload = read_frame(conn, MAX_INPUT, check_time)
-        source, bars, funding, _, *extra = json.loads(payload)
+        job = json.loads(payload)
+        if not isinstance(job, list) or not 4 <= len(job) <= 5:
+            raise ValueError("Expected source, bars, funding, parameters and optional market")
+        source, bars, funding, _, *extra = job
+        if not isinstance(source, str) or not isinstance(bars, list) or not isinstance(funding, list):
+            raise ValueError("Expected source text and arrays of bars and funding")
         market_identity(extra)
         count = len(bars)
         if not 1 <= count <= MAX_BARS or len(funding) > MAX_BARS or len(source) > 65536:

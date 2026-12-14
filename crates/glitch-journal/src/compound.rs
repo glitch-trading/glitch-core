@@ -100,6 +100,14 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._:-/".contains(&b))
 }
 
+pub(super) fn exists(db: &Connection, client: &str) -> Result<bool, Error> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM position_attempts WHERE client=?1)",
+        [client],
+        |r| r.get(0),
+    )?)
+}
+
 impl Journal {
     pub fn attempt(
         &mut self,
@@ -142,6 +150,13 @@ impl Journal {
         }
         let tx = self.db.transaction()?;
         require_running(&tx)?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM intents WHERE client_id=?1)",
+            [order.client_id()],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Duplicate);
+        }
         let instance = params![a.run, a.version, a.group, a.instance, a.plan_hash];
         tx.execute(
             "INSERT INTO position_instances VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
@@ -196,6 +211,9 @@ impl Journal {
             Some(true) => return Ok(false),
             Some(false) => return Err(Error::Mismatch),
             None => {}
+        }
+        if !super::lookup_ids(&tx)?.is_empty() {
+            return Err(Error::Unresolved);
         }
         if let Some(parent) = cause {
             let linked: bool = tx.query_row(
@@ -300,7 +318,7 @@ impl Journal {
             }
         }
         let (state, seq) = status(&tx, client)?;
-        if event.sequence <= seq || !state.allows(event.state, fill.is_some_and(|f| f.revision > 1))
+        if event.sequence > seq && !state.allows(event.state, fill.is_some_and(|f| f.revision > 1))
         {
             return Err(Error::Transition);
         }
@@ -308,11 +326,15 @@ impl Journal {
             "INSERT INTO position_events VALUES(NULL,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             fields,
         )?;
+        if event.sequence <= seq {
+            check_replay(&tx, client, Dec::parse(&limit)?)?;
+        }
         if fill.is_some() {
             let totals = confirmed(&tx, client)?;
             let cmp = totals.quantity.compare(&Dec::parse(&limit)?);
             if cmp.is_gt()
-                || (totals.state != Status::Unknown
+                || (event.sequence > seq
+                    && totals.state != Status::Unknown
                     && cmp.is_eq() != (event.state == Status::Filled))
             {
                 return Err(Error::Mismatch);
@@ -343,7 +365,11 @@ fn status(db: &Connection, client: &str) -> Result<(Status, i64), Error> {
         params![client, last],
         |r| r.get(0),
     )?;
-    let state = [
+    Ok((parse_status(&raw)?, last))
+}
+
+fn parse_status(raw: &str) -> Result<Status, Error> {
+    [
         Status::Accepted,
         Status::Partial,
         Status::Filled,
@@ -353,8 +379,44 @@ fn status(db: &Connection, client: &str) -> Result<(Status, i64), Error> {
     ]
     .into_iter()
     .find(|s| s.key() == raw)
-    .ok_or(Error::Format)?;
-    Ok((state, last))
+    .ok_or(Error::Format)
+}
+
+fn check_replay(db: &Connection, client: &str, limit: Dec) -> Result<(), Error> {
+    let mut stmt=db.prepare("SELECT sequence,state,execution,revision,quantity FROM position_events WHERE client=?1 ORDER BY sequence")?;
+    let mut rows = stmt.query([client])?;
+    let mut previous = Status::Pending;
+    let mut expected = 1;
+    let mut total = Dec::parse("0")?;
+    let mut fills = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        if row.get::<_, i64>(0)? != expected {
+            break;
+        }
+        expected += 1;
+        let state = parse_status(&row.get::<_, String>(1)?)?;
+        let revision = row.get::<_, Option<i64>>(3)?;
+        if !previous.allows(state, revision.is_some_and(|n| n > 1)) {
+            return Err(Error::Transition);
+        }
+        if let Some(n) = revision {
+            let qty = Dec::parse(&row.get::<_, String>(4)?)?;
+            let prior = fills.insert(row.get::<_, String>(2)?, (n, qty));
+            if prior.map_or(0, |(rev, _)| rev) != n - 1 {
+                return Err(Error::Mismatch);
+            }
+            if let Some((_, old)) = prior {
+                total = total.checked_sub(&old)?;
+            }
+            total = total.checked_add(&qty)?;
+            let cmp = total.compare(&limit);
+            if cmp.is_gt() || cmp.is_eq() != (state == Status::Filled) {
+                return Err(Error::Mismatch);
+            }
+        }
+        previous = state;
+    }
+    Ok(())
 }
 
 fn confirmed(db: &Connection, client: &str) -> Result<Confirmed, Error> {

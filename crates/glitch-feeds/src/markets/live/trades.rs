@@ -36,7 +36,7 @@ impl TradePage {
         let mut ids = BTreeSet::new();
         let mut trades = Vec::with_capacity(rows.len());
         for row in rows {
-            let time = source_time(&row.time)?;
+            let time = source_time(&row.time)?.millis;
             if row.trade_id <= 0 || !ids.insert(row.trade_id) || time > received_ms {
                 return Err("invalid Coinbase trade ID or timestamp".into());
             }

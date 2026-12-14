@@ -13,7 +13,12 @@ use super::{Replay, Result};
 const RELOAD_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(crate) struct ReplaySource {
-    current: Arc<RwLock<Arc<Replay>>>,
+    current: Arc<RwLock<ReplayState>>,
+}
+
+struct ReplayState {
+    snapshot: Arc<Replay>,
+    available_for_discovery: bool,
 }
 
 impl ReplaySource {
@@ -24,7 +29,10 @@ impl ReplaySource {
         reload: bool,
     ) -> Result<Self> {
         let file = Replay::open_capture(root, name)?;
-        let current = Arc::new(RwLock::new(Arc::new(Replay::read_capture(&file, now)?)));
+        let current = Arc::new(RwLock::new(ReplayState {
+            snapshot: Arc::new(Replay::read_capture(&file, now)?),
+            available_for_discovery: true,
+        }));
         if reload {
             let mut accepted = file;
             let root = root.to_path_buf();
@@ -52,18 +60,65 @@ impl ReplaySource {
     pub(in crate::markets) fn snapshot(&self) -> Result<Arc<Replay>> {
         self.current
             .read()
-            .map(|replay| Arc::clone(&replay))
+            .map(|state| Arc::clone(&state.snapshot))
             .map_err(|_| "market replay lock poisoned".into())
     }
 }
 
+impl glitch_feeds::instrument_catalog::CatalogAdapter for ReplaySource {
+    fn instruments(&self) -> Result<Vec<glitch_feeds::instrument_catalog::Instrument>> {
+        use glitch_feeds::instrument_catalog::{Instrument, InstrumentId, Product};
+
+        let state = self
+            .current
+            .read()
+            .map_err(|_| "market replay lock poisoned")?;
+        if !state.available_for_discovery {
+            return Err("market replay discovery failed".into());
+        }
+        Ok(state
+            .snapshot
+            .pools()
+            .map(|pool| {
+                Instrument::data_listing(
+                    InstrumentId {
+                        venue: pool.venue.into(),
+                        network: "mainnet".into(),
+                        native_id: pool.contract.into(),
+                        product: Product::Spot {},
+                    },
+                    "WETH".into(),
+                    "USDC".into(),
+                    crate::markets::instruments::PUBLIC_MARKET_OPERATIONS.to_vec(),
+                )
+            })
+            .collect())
+    }
+}
+
 fn refresh(
-    current: &RwLock<Arc<Replay>>,
+    current: &RwLock<ReplayState>,
     accepted: &mut File,
     root: &Path,
     name: &OsStr,
     now: i64,
 ) -> Result<()> {
+    let replacement = read_replacement(accepted, root, name, now);
+    let mut state = current.write().map_err(|_| "market replay lock poisoned")?;
+    state.available_for_discovery = replacement.is_ok();
+    if let Some((candidate, replay)) = replacement? {
+        state.snapshot = Arc::new(replay);
+        *accepted = candidate;
+    }
+    Ok(())
+}
+
+fn read_replacement(
+    accepted: &File,
+    root: &Path,
+    name: &OsStr,
+    now: i64,
+) -> Result<Option<(File, Replay)>> {
     let candidate = Replay::open_capture(root, name)?;
     let installed = candidate
         .metadata()
@@ -72,18 +127,17 @@ fn refresh(
         .metadata()
         .map_err(|_| "cannot inspect accepted replay")?;
     if (installed.dev(), installed.ino()) == (previous.dev(), previous.ino()) {
-        return Ok(());
+        return Ok(None);
     }
-    let parsed = Arc::new(Replay::read_capture(&candidate, now)?);
-    *current.write().map_err(|_| "market replay lock poisoned")? = parsed;
-    *accepted = candidate;
-    Ok(())
+    let replay = Replay::read_capture(&candidate, now)?;
+    Ok(Some((candidate, replay)))
 }
 
 #[cfg(test)]
 mod tests {
     use std::{fs, os::unix::fs::symlink};
 
+    use glitch_feeds::instrument_catalog::{AdmissionError, Catalog, Operation};
     use serde_json::json;
 
     use super::*;
@@ -107,16 +161,35 @@ mod tests {
         let mut accepted = Replay::open_capture(root.path(), name)?;
         let first = Arc::new(Replay::read_capture(&accepted, now)?);
         let source = ReplaySource {
-            current: Arc::new(RwLock::new(Arc::clone(&first))),
+            current: Arc::new(RwLock::new(ReplayState {
+                snapshot: Arc::clone(&first),
+                available_for_discovery: true,
+            })),
         };
         let route = "/api/markets/ETH-USDC/venues/captured-pool/book";
 
         refresh(&source.current, &mut accepted, root.path(), name, now)?;
         assert!(Arc::ptr_eq(&source.snapshot()?, &first));
+        let initial = Catalog::discover(&[&source])?;
+        let listing = initial
+            .instruments()
+            .next()
+            .ok_or("missing replay listing")?;
+        assert_eq!(
+            initial.revalidate(initial.revision(), &listing.id, &[Operation::Quotes]),
+            Ok(())
+        );
 
         install(b"invalid")?;
         assert!(refresh(&source.current, &mut accepted, root.path(), name, now).is_err());
         assert!(Arc::ptr_eq(&source.snapshot()?, &first));
+        let degraded = Catalog::discover(&[&source])?;
+        assert_eq!(degraded.unavailable_adapters(), 1);
+        assert_eq!(degraded.instruments().count(), 0);
+        assert_eq!(
+            degraded.revalidate(initial.revision(), &listing.id, &[Operation::Quotes]),
+            Err(AdmissionError::RevisionChanged)
+        );
 
         fs::remove_file(&path)?;
         assert!(refresh(&source.current, &mut accepted, root.path(), name, now).is_err());
@@ -127,6 +200,12 @@ mod tests {
 
         fs::rename(&staged, &path)?;
         refresh(&source.current, &mut accepted, root.path(), name, now)?;
+        let recovered = Catalog::discover(&[&source])?;
+        assert_eq!(recovered.unavailable_adapters(), 0);
+        assert_eq!(
+            recovered.revalidate(recovered.revision(), &listing.id, &[Operation::Quotes]),
+            Ok(())
+        );
         assert_eq!(
             source
                 .snapshot()?

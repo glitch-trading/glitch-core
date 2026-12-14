@@ -189,6 +189,31 @@ fn rejects_duplicate_json_members_before_binding_fields() {
 }
 
 #[test]
+fn names_numeric_fields_that_overflow_before_schema_validation() {
+    let mut plan = plan_fixture("one_leg");
+    plan["groups"][0]["legs"][0]["allocation_bps"] = Value::String("overflow".into());
+    let plan = serde_json::to_string(&plan).unwrap();
+    let plan = plan.replace("\"overflow\"", "18446744073709551616");
+    let error = PositionPlanV2::from_json(plan.as_bytes()).unwrap_err();
+    assert!(
+        error.to_string().contains(
+            "field \"groups\": array index 0: field \"legs\": array index 0: field \"allocation_bps\""
+        ),
+        "{error}"
+    );
+
+    let plan = decode(&plan_fixture("one_leg"));
+    let wire = br#"{"group_key":"basket","action":{"kind":"reduce","leg_key":"btc_perp","fraction_bps":1e999}}"#;
+    let error = plan.decode_action(wire).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("field \"action\": field \"fraction_bps\""),
+        "{error}"
+    );
+}
+
+#[test]
 fn action_targets_reference_declared_legs_and_never_omit_a_rebalance_leg() {
     use serde_json::json;
 
@@ -224,15 +249,22 @@ fn action_targets_reference_declared_legs_and_never_omit_a_rebalance_leg() {
     missing["targets"].as_array_mut().unwrap().pop();
     let mut duplicate = rebalance.clone();
     duplicate["targets"][1]["leg_key"] = json!("btc_perp");
-    let mut excess = rebalance;
+    let mut excess = rebalance.clone();
     excess["targets"][3]["allocation_bps"] = json!(2501);
+    let mut oversized = rebalance;
+    oversized["targets"][3]["allocation_bps"] = json!(65536);
     for (action, field) in [
         (missing, "action.targets"),
         (duplicate, "action.targets[1].leg_key"),
         (excess, "action.targets[3].allocation_bps"),
+        (oversized, "allocation_bps"),
         (
             json!({"kind": "reduce", "leg_key": "btc_perp", "fraction_bps": 0}),
             "action.fraction_bps",
+        ),
+        (
+            json!({"kind": "reduce", "leg_key": "btc_perp", "fraction_bps": 65536}),
+            "fraction_bps",
         ),
         (
             json!({"kind": "close_leg", "leg_key": "missing"}),

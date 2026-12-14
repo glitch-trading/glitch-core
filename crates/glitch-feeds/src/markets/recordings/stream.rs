@@ -41,6 +41,7 @@ const MAX_SNAPSHOT: usize = 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(30);
 const STALE: Duration = Duration::from_secs(45);
 const BOOK_SAMPLE_MS: i64 = 1000;
+const DEPTH_CHANNEL: &str = "depth@100ms";
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(super) static APPEND: Mutex<()> = Mutex::new(());
@@ -167,6 +168,26 @@ struct Combined<'a> {
     stream: &'a str,
     #[serde(borrow)]
     data: &'a RawValue,
+}
+
+#[derive(PartialEq, Eq)]
+enum Channel {
+    Depth,
+    Trade,
+}
+
+impl Combined<'_> {
+    fn channel(&self, instrument: &str) -> Result<Channel, GapReason> {
+        let (symbol, channel) = self.stream.split_once('@').ok_or(GapReason::Malformed)?;
+        if !symbol.eq_ignore_ascii_case(instrument) {
+            return Err(GapReason::Malformed);
+        }
+        match channel {
+            DEPTH_CHANNEL => Ok(Channel::Depth),
+            name if name == trade_channel(instrument) => Ok(Channel::Trade),
+            _ => Err(GapReason::Malformed),
+        }
+    }
 }
 
 struct Capture<'a> {
@@ -363,16 +384,16 @@ impl<'a> Capture<'a> {
                 let message: Combined<'_> =
                     serde_json::from_str(raw).map_err(|_| GapReason::Malformed)?;
                 let payload = message.data.get();
-                let update = if message.stream.ends_with("@trade")
-                    || message.stream.ends_with("@aggTrade")
-                {
-                    segment.trade(*market, self.instrument, payload)?
-                } else {
-                    if !depth.ready() {
-                        segment.snapshot = Some(self.snapshot().await?);
+                let update = match message.channel(self.instrument)? {
+                    Channel::Trade => segment.trade(*market, self.instrument, payload)?,
+                    Channel::Depth => {
+                        if !depth.ready() {
+                            segment.snapshot = Some(self.snapshot().await?);
+                        }
+                        let receipt =
+                            u64::try_from(received_ms).map_err(|_| GapReason::Malformed)?;
+                        segment.depth(depth, receipt, payload)?
                     }
-                    let receipt = u64::try_from(received_ms).map_err(|_| GapReason::Malformed)?;
-                    segment.depth(depth, receipt, payload)?
                 };
                 Ok(update
                     .map(|(venue_ms, event)| record((Some(venue_ms), event)))
@@ -387,7 +408,7 @@ impl<'a> Capture<'a> {
         reason.into()
     }
 
-    async fn snapshot(&self) -> Result<String, Stop> {
+    async fn snapshot(&self) -> Result<Vec<u8>, Stop> {
         let usd_m = USD_M_SYMBOLS.contains(&self.instrument);
         if self.venue != "binance" {
             return Err(GapReason::Sequence.into());
@@ -402,7 +423,7 @@ impl<'a> Capture<'a> {
             self.instrument,
             &self.sources.endpoints.active(service),
         );
-        let response = self
+        let mut response = self
             .http
             .get(url)
             .send()
@@ -421,9 +442,12 @@ impl<'a> Capture<'a> {
         {
             return Err(GapReason::Overflow.into());
         }
-        let body = response.text().await.map_err(|_| GapReason::Disconnect)?;
-        if body.len() > MAX_SNAPSHOT {
-            return Err(GapReason::Overflow.into());
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| GapReason::Disconnect)? {
+            if chunk.len() > MAX_SNAPSHOT - body.len() {
+                return Err(GapReason::Overflow.into());
+            }
+            body.extend_from_slice(&chunk);
         }
         Ok(body)
     }
@@ -497,9 +521,6 @@ impl<'a> Capture<'a> {
             };
             let mut normalized = Vec::new();
             for record in &records {
-                if record.kind() == "book" {
-                    last_book = Instant::now();
-                }
                 if let Some(time) = record.venue_ms {
                     let prior = venue_times.entry(record.kind()).or_insert(time);
                     if time < *prior {
@@ -534,16 +555,20 @@ impl<'a> Capture<'a> {
             if let Some(record) = records.last() {
                 self.health.last_message_ms = Some(received_ms);
                 self.health.latency_ms = record.venue_ms.map(|venue| received_ms - venue);
+            }
+            self.batch.extend(normalized);
+            self.health.records += records.len();
+            let books = records
+                .iter()
+                .filter(|record| record.kind() == "book")
+                .count();
+            self.health.books += books;
+            if books > 0 {
+                last_book = Instant::now();
                 if self.health.state != "live" {
                     self.set_state("live");
                 }
             }
-            self.batch.extend(normalized);
-            self.health.records += records.len();
-            self.health.books += records
-                .iter()
-                .filter(|record| record.kind() == "book")
-                .count();
         }
     }
 
@@ -572,7 +597,7 @@ impl<'a> Capture<'a> {
             connected = true;
             match connection {
                 Ok(Ok((mut socket, _))) => {
-                    let before = self.health.records;
+                    let books_before = self.health.books;
                     let outcome = tokio::select! {
                         biased;
                         () = &mut stop => None,
@@ -591,7 +616,7 @@ impl<'a> Capture<'a> {
                             return Ok(self.blocked(reason));
                         }
                     }
-                    if self.health.records > before {
+                    if self.health.books > books_before {
                         failures = 0;
                     }
                 }
@@ -684,12 +709,16 @@ pub(crate) fn ws_url(venue: &str, instrument: &str, base: &str) -> String {
         return base.into();
     }
     let lower = instrument.to_ascii_lowercase();
-    let trades = if USD_M_SYMBOLS.contains(&instrument) {
+    let trades = trade_channel(instrument);
+    format!("{base}?streams={lower}@{DEPTH_CHANNEL}/{lower}@{trades}")
+}
+
+fn trade_channel(instrument: &str) -> &'static str {
+    if USD_M_SYMBOLS.contains(&instrument) {
         "aggTrade"
     } else {
         "trade"
-    };
-    format!("{base}?streams={lower}@depth@100ms/{lower}@{trades}")
+    }
 }
 
 pub(crate) fn depth_url(usd_m: bool, instrument: &str, base: &str) -> String {
@@ -810,7 +839,10 @@ impl Capture<'_> {
             if self.venue == "binance" {
                 let message: Combined<'_> = serde_json::from_str(raw)
                     .map_err(|_| "message is not a Binance combined-stream envelope".to_owned())?;
-                if !(message.stream.ends_with("@trade") || message.stream.ends_with("@aggTrade")) {
+                let channel = message
+                    .channel(self.instrument)
+                    .map_err(|reason| format!("decoder rejected a message ({})", reason.code()))?;
+                if channel == Channel::Depth {
                     continue;
                 }
             }

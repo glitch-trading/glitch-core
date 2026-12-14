@@ -3,7 +3,7 @@
 use super::*;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
 };
 use tokio_websockets::ServerBuilder;
@@ -250,6 +250,39 @@ async fn coinbase_accepts_a_full_book_snapshot_above_the_default_frame_limit() {
 }
 
 #[tokio::test]
+async fn spot_combined_stream_rejects_unsubscribed_channels_before_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = Sources::load(None).unwrap();
+    let rest = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    sources.endpoints.force(
+        services::REST_BINANCE_SPOT,
+        &format!("http://{}/", rest.local_addr().unwrap()),
+    );
+    let mut capture = Capture::new(dir.path(), &sources, "binance", "BTCUSDC").unwrap();
+    capture.http = reqwest::Client::new();
+    let mut protocol = capture.protocol().unwrap();
+    let trade = json!({"e":"trade","s":"BTCUSDC","t":17,"T":200,"p":"10","q":"1","m":false});
+    for stream in ["ethusdc@trade", "btcusdc@aggTrade", "btcusdc@ticker"] {
+        let raw = json!({"stream":stream,"data":trade}).to_string();
+        let result = tokio::select! {
+            result = capture.decode(&mut protocol, 201, &raw) => result,
+            request = rest.accept() => panic!("unexpected snapshot request: {request:?}"),
+        };
+        assert!(
+            matches!(result, Err(Stop::Gap(GapReason::Malformed))),
+            "unexpected result for {stream}"
+        );
+    }
+    let raw = json!({"stream":"btcusdc@trade","data":trade}).to_string();
+    let records = capture.decode(&mut protocol, 201, &raw).await.ok().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].kind(), "trade");
+    assert_eq!(records[0].venue_ms, Some(200));
+}
+
+#[tokio::test]
 async fn binance_snapshot_refusal_blocks_the_stream() {
     let dir = tempfile::tempdir().unwrap();
     let sources = Sources::load(None).unwrap();
@@ -303,6 +336,64 @@ async fn binance_snapshot_refusal_blocks_the_stream() {
     .await
     .unwrap();
     assert!(matches!(stop, Stop::Blocked("http_451")));
+}
+
+#[tokio::test]
+async fn spot_snapshot_enforces_body_limit_before_end_of_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = Sources::load(None).unwrap();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    sources.endpoints.force(
+        services::REST_BINANCE_SPOT,
+        &format!("http://{}/", listener.local_addr().unwrap()),
+    );
+    let mut capture = Capture::new(dir.path(), &sources, "binance", "BTCUSDC").unwrap();
+    capture.http = reqwest::Client::new();
+
+    for oversized in [false, true] {
+        let reply = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut request).await.unwrap() > 0);
+            }
+            assert!(request.starts_with("GET /api/v3/depth?symbol=BTCUSDC&limit=5000 HTTP/1.1"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let snapshot = r#"{"lastUpdateId":10,"bids":[["10","1"]],"asks":[["11","1"]]}"#;
+            stream
+                .write_all(format!("{:x}\r\n{snapshot}\r\n", snapshot.len()).as_bytes())
+                .await
+                .unwrap();
+            if oversized {
+                stream
+                    .write_all(format!("{MAX_SNAPSHOT:x}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(&vec![b' '; MAX_SNAPSHOT]).await.unwrap();
+            } else {
+                stream.write_all(b"0\r\n\r\n").await.unwrap();
+            }
+            snapshot
+        };
+        let (body, snapshot) = timeout(Duration::from_secs(5), async {
+            tokio::join!(capture.snapshot(), reply)
+        })
+        .await
+        .unwrap();
+        if oversized {
+            assert!(matches!(body, Err(Stop::Gap(GapReason::Overflow))));
+        } else {
+            assert!(matches!(body, Ok(body) if body == snapshot.as_bytes()));
+        }
+    }
 }
 
 #[test]
@@ -418,6 +509,59 @@ fn hyperliquid_book(coin: &str) -> Value {
 }
 
 #[tokio::test]
+async fn trade_only_reconnect_does_not_restore_live_book_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = Sources::load(None).unwrap();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("ws://{}/stream", listener.local_addr().unwrap());
+    let capture = Capture::new(dir.path(), &sources, "hyperliquid", "BTC").unwrap();
+    let collect = capture.run(
+        |_, limit| client(&endpoint, limit),
+        std::future::pending(),
+        Some(2),
+    );
+    let serve = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_, mut first) = ServerBuilder::new().accept(stream).await.unwrap();
+        for _ in 0..3 {
+            first.next().await.unwrap().unwrap();
+        }
+        first
+            .send(Message::text(hyperliquid_book("BTC").to_string()))
+            .await
+            .unwrap();
+        first
+            .send(Message::text(hyperliquid_book("ETH").to_string()))
+            .await
+            .unwrap();
+        assert!(first.next().await.unwrap().unwrap().is_close());
+        first.flush().await.unwrap();
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_, mut second) = ServerBuilder::new().accept(stream).await.unwrap();
+        for _ in 0..3 {
+            second.next().await.unwrap().unwrap();
+        }
+        let trade = json!({"channel":"trades","data":[{"coin":"BTC","time":1_767_225_600_200_i64,
+            "tid":1,"side":"B","px":"10","sz":"1"}]});
+        second.send(Message::text(trade.to_string())).await.unwrap();
+        second.close().await.unwrap();
+    };
+    let (health, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(collect, serve)
+    })
+    .await
+    .unwrap();
+    let health = health.unwrap();
+    assert_eq!(health.state, "budget_exhausted");
+    assert_eq!(health.reconnect_count, 1);
+    assert_eq!(health.books, 1);
+    assert_eq!(health.records, 2);
+}
+
+#[tokio::test]
 async fn probe_passes_on_the_first_decoded_book() {
     let ack = json!({"channel": "subscriptionResponse", "data": {}});
     let checks = run_probe(
@@ -450,6 +594,23 @@ async fn binance_probe_skips_depth_diffs_and_accepts_a_trade() {
     .await;
     assert!(checks.iter().all(|check| check["ok"] == true), "{checks:?}");
     assert!(checks[2]["detail"].as_str().unwrap().contains("trade"));
+}
+
+#[tokio::test]
+async fn spot_probe_rejects_unsubscribed_depth_channel() {
+    let bad_depth = json!({"stream":"ethusdc@depth@100ms","data":{}});
+    let trade = json!({"stream":"btcusdc@trade","data":{"e":"trade","s":"BTCUSDC",
+        "t":17,"T":200,"p":"10","q":"1","m":false}});
+    let checks = run_probe(
+        "binance",
+        "BTCUSDC",
+        0,
+        vec![bad_depth, trade],
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(checks[2]["ok"], false);
+    assert!(checks[2]["detail"].as_str().unwrap().contains("malformed"));
 }
 
 #[tokio::test]

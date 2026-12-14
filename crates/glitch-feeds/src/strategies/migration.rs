@@ -1,29 +1,38 @@
-use super::{Result, sha256};
-use glitch_engine::position_plan::{Entry, Instrument, InstrumentId, PositionPlanV2, Product};
-use rusqlite::{Connection, OptionalExtension, params};
+use super::{Result, StoredPlan, sha256};
+use glitch_engine::position_plan::{Entry, Instrument, InstrumentId, Product};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
 fn blocked(path: &str) -> Value {
-    json!({"format_version":2,"ready":false,"warning":path,"legs":[]})
+    json!({"warning":path,"legs":[]})
 }
 
-pub(super) fn derive(source: &str) -> Result<Value> {
-    let mut lines = source.lines().enumerate().filter(|(_, line)| {
+fn directives(source: &str) -> impl Iterator<Item = (usize, &str)> {
+    source.lines().enumerate().filter(|(_, line)| {
         line.trim_start().strip_prefix('#').is_some_and(|s| {
             s.trim_start()
                 .split([':', ' ', '\t'])
                 .next()
                 .is_some_and(|name| name.eq_ignore_ascii_case("orders"))
         })
-    });
+    })
+}
+pub(super) fn paired(source: &str) -> bool {
+    directives(source).any(|(_, line)| line.contains('|') || line.contains("polymarket"))
+}
+pub(crate) fn declared(source: &str) -> bool {
+    directives(source).next().is_some()
+}
+pub(super) fn derive(source: &str) -> Value {
+    let mut lines = directives(source);
     let Some((index, line)) = lines.next() else {
-        return Ok(blocked("orders.binding"));
+        return blocked("orders.binding");
     };
     if index != 1 || lines.next().is_some() {
-        return Ok(blocked("orders.directive"));
+        return blocked("orders.directive");
     }
     let Some(raw) = line.strip_prefix("# orders: ") else {
-        return Ok(blocked("orders.directive"));
+        return blocked("orders.directive");
     };
     let fields: Vec<_> = raw.split(' ').collect();
     let [
@@ -34,13 +43,13 @@ pub(super) fn derive(source: &str) -> Result<Value> {
         tail @ ..,
     ] = fields.as_slice()
     else {
-        return Ok(blocked("orders.perpetual"));
+        return blocked("orders.perpetual");
     };
     let signals = match *side {
         "follow" => [-1, 0, 1],
         "long" => [0, 0, 1],
         "short" => [0, 0, -1],
-        _ => return Ok(blocked("orders.direction")),
+        _ => return blocked("orders.direction"),
     };
     let instrument = Instrument {
         id: InstrumentId {
@@ -56,17 +65,17 @@ pub(super) fn derive(source: &str) -> Result<Value> {
     let leg = |bps: u16| json!({"key":"perp","instrument":instrument,"direction":side,"allocation_bps":bps});
     if !tail.is_empty() {
         let ["|", "polymarket", outcome @ ("YES" | "NO"), percent, slug] = tail else {
-            return Ok(blocked("orders.prediction"));
+            return blocked("orders.prediction");
         };
         if *network != "mainnet" || *side == "follow" {
-            return Ok(blocked("orders.prediction"));
+            return blocked("orders.prediction");
         }
         let Some(share) = percent
             .parse::<u16>()
             .ok()
             .filter(|n| (1..=99).contains(n) && n.to_string() == *percent)
         else {
-            return Ok(blocked("orders.prediction.percent"));
+            return blocked("orders.prediction.percent");
         };
         if *slug == "replace-market-slug"
             || slug.len() > 180
@@ -77,88 +86,61 @@ pub(super) fn derive(source: &str) -> Result<Value> {
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
             })
         {
-            return Ok(blocked("orders.prediction.slug"));
+            return blocked("orders.prediction.slug");
         }
-        return Ok(json!({
-            "format_version":2,"ready":false,"warning":"orders.prediction.token",
+        return json!({
+            "warning":"orders.prediction.token",
             "legs":[leg(10000-share*100),{"key":"prediction","venue":"polymarket","slug":slug,
                 "outcome":outcome,"direction":"buy","allocation_bps":share*100}],
             "targets":signals.map(|s|[s,i32::from(s!=0)])
-        }));
-    }
-    let mut plans = serde_json::Map::new();
-    let mut hashes = serde_json::Map::new();
-    for target in signals {
-        if target == 0 {
-            continue;
-        }
-        let entry = if target < 0 {
-            Entry::OpenShort
-        } else {
-            Entry::OpenLong
-        };
-        let wire = json!({
-            "schema_version":2,
-            "subscriptions":[{"key":"hourly","instrument":instrument,"stream":"candle_close"}],
-            "groups":[{"key":"legacy","trigger":{"subscription_key":"hourly"},
-                "execution_policy":"sequential_paper",
-                "sizing_policy":{"basis":"group_capital_absolute_notional","valuation_currency":"USD","idle_cash":"retain"},
-                "legs":[{"key":"perp","instrument":instrument,"entry":entry,"allocation_bps":10000}]}]
         });
-        let plan = PositionPlanV2::from_json(&serde_json::to_vec(&wire)?)?;
-        drop(hashes.insert(target.to_string(), json!(plan.executable_hash()?)));
-        drop(plans.insert(target.to_string(), wire));
     }
-    Ok(
-        json!({"format_version":2,"ready":true,"legs":[leg(10000)],"targets":signals.map(|s|[s]),
-        "plans":plans,"plan_hashes":hashes}),
-    )
+    let targets = signals.map(|s| [s]);
+    if *side == "follow" {
+        return json!({"legs":[leg(10000)],"targets":targets,"warning":"orders.direction.binding"});
+    }
+    let entry = if *side == "short" {
+        Entry::OpenShort
+    } else {
+        Entry::OpenLong
+    };
+    let wire = json!({
+        "schema_version":2,
+        "subscriptions":[{"key":"hourly","instrument":instrument,"stream":"candle_close"}],
+        "groups":[{"key":"legacy","trigger":{"subscription_key":"hourly"},
+            "execution_policy":"sequential_paper",
+            "sizing_policy":{"basis":"group_capital_absolute_notional","valuation_currency":"USD","idle_cash":"retain"},
+            "legs":[{"key":"perp","instrument":instrument,"entry":entry,"allocation_bps":10000}]}]
+    });
+    json!({"plan":wire,"targets":targets})
 }
 
-pub(super) fn store(db: &Connection, version: &str, source: &str) -> Result<()> {
-    if sha256(source.as_bytes()) != version {
-        return Err("strategy source hash mismatch".into());
-    }
-    let body = derive(source)?.to_string();
-    db.execute(
-        "INSERT INTO strategy_plans(source_hash,format_version,body,digest)
-         VALUES(?1,2,?2,?3) ON CONFLICT DO NOTHING",
-        params![version, body, sha256(body.as_bytes())],
-    )?;
-    Ok(())
-}
-pub(super) fn load(db: &Connection, version: &str) -> Result<Value> {
-    let (source, format, body, digest): (String, i64, String, String) = db.query_row(
-        "SELECT source,format_version,body,digest FROM strategy_sources
-         JOIN strategy_plans ON source_hash=sha256 WHERE sha256=?1",
-        [version],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
-    if format != 2 || sha256(source.as_bytes()) != version || sha256(body.as_bytes()) != digest {
-        return Err("strategy version or digest mismatch".into());
-    }
-    let mut result = derive(&source)?;
-    if serde_json::to_vec(&result)? != body.as_bytes() {
-        return Err("derived strategy mismatch".into());
-    }
-    let fields = result.as_object_mut().ok_or("invalid position metadata")?;
-    drop(fields.insert("digest".into(), json!(digest)));
-    Ok(result)
+pub(super) fn fixed(source: &str) -> Result<Option<StoredPlan>> {
+    let derived = derive(source);
+    let Some(wire) = derived.get("plan") else {
+        return Ok(None);
+    };
+    let raw = serde_json::value::to_raw_value(wire)?;
+    Ok(StoredPlan::decode(Some(&raw))?)
 }
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS strategy_plans(
- source_hash TEXT PRIMARY KEY REFERENCES strategy_sources(sha256),
- format_version INTEGER NOT NULL,body TEXT NOT NULL,digest TEXT NOT NULL) STRICT;",
-    )?;
     let mut stmt = db.prepare(
-        "SELECT sha256,source FROM strategy_sources
-         WHERE NOT EXISTS (SELECT 1 FROM strategy_plans WHERE source_hash=sha256)",
+        "SELECT v.strategy_id,v.sha256,s.source FROM strategy_versions v
+         JOIN strategy_sources s ON s.sha256=v.sha256
+         WHERE NOT EXISTS (SELECT 1 FROM strategy_position_plans p
+            WHERE p.strategy_id=v.strategy_id AND p.source_sha256=v.sha256)
+         AND instr(lower(s.source),'orders')>0",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        store(db, &row.get::<_, String>(0)?, &row.get::<_, String>(1)?)?;
+        let version: String = row.get(1)?;
+        let source: String = row.get(2)?;
+        if sha256(source.as_bytes()) == version
+            && let Some(plan) = fixed(&source)?
+        {
+            plan.save(db, &row.get::<_, String>(0)?, &version)?;
+        }
     }
     Ok(())
 }
@@ -179,7 +161,9 @@ pub(super) fn runner_review(db: &Connection) -> Result<Option<&'static str>> {
         .optional()?
         .flatten();
     let Some(raw) = profile else { return Ok(None) };
-    let value: Value = serde_json::from_str(&raw)?;
+    let Ok(Value::Object(value)) = serde_json::from_str(&raw) else {
+        return Ok(Some("Review malformed runner settings before starting."));
+    };
     Ok(
         (value.get("exchange").is_some() || value.get("coin").is_some())
             .then_some("Review runner exchange and coin against saved order legs before starting."),

@@ -30,8 +30,8 @@ pub(crate) const SIZES: [(&str, i32); 5] =
 pub(crate) struct Token {
     pub(crate) symbol: &'static str,
     pub(crate) asset: &'static str,
-    address: &'static str,
-    decimals: u32,
+    pub(crate) address: &'static str,
+    pub(crate) decimals: u32,
 }
 
 const WETH: Token = Token {

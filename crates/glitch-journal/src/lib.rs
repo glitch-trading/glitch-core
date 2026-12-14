@@ -426,7 +426,9 @@ impl Journal {
     pub fn record_intent<'a>(&'a mut self, intent: &'a Intent) -> Result<SendPermit<'a>, Error> {
         let tx = self.db.transaction()?;
         require_running(&tx)?;
-        if current_state(&tx, &intent.client_id)?.is_some() {
+        if current_state(&tx, &intent.client_id)?.is_some()
+            || compound::exists(&tx, &intent.client_id)?
+        {
             return Err(Error::Duplicate);
         }
         if !lookup_ids(&tx)?.is_empty() {
@@ -511,7 +513,13 @@ impl Journal {
         snapshot: impl FnOnce(&Binding) -> Option<(Binding, T)>,
     ) -> Result<(), Error> {
         require_running(&self.db)?;
-        for id in self.unresolved()? {
+        let unresolved = self.unresolved()?;
+        for id in &unresolved {
+            if compound::exists(&self.db, id)? {
+                return Err(Error::Unresolved);
+            }
+        }
+        for id in unresolved {
             let observation = lookup(&self.binding, &id).ok_or(Error::Unresolved)?;
             self.reconcile(&id, observation)?;
         }
@@ -594,7 +602,14 @@ fn lookup_ids(db: &Connection) -> Result<Vec<String>, Error> {
     let mut query = db.prepare(
         "SELECT client_id FROM intents AS intent WHERE (
             SELECT state FROM events WHERE client_id = intent.client_id ORDER BY seq DESC LIMIT 1
-        ) IN ('pending', 'accepted', 'unknown', 'open') ORDER BY client_id",
+        ) IN ('pending', 'accepted', 'unknown', 'open')
+        UNION SELECT client FROM position_attempts AS a
+        WHERE coalesce((SELECT state FROM position_events WHERE client=a.client
+                        ORDER BY sequence DESC LIMIT 1),'pending')
+                    IN ('pending','accepted','partial','unknown')
+           OR EXISTS(SELECT 1 FROM position_events WHERE client=a.client
+                     GROUP BY client HAVING count(*)<>max(sequence))
+        ORDER BY client_id",
     )?;
     Ok(query
         .query_map([], |r| r.get(0))?

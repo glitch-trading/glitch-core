@@ -16,6 +16,7 @@ glitch-engine = { version = "0.1.0", path = "../glitch-engine" }
 glitch-lab = { version = "0.1.0", path = "../glitch-lab" }
 glitch-store = { version = "0.1.0", path = "../glitch-store" }
 glitch-num = { version = "0.1.0", path = "../glitch-num" }
+glitch-polymarket = { version = "0.1.0", path = "../glitch-polymarket" }
 glitch-web = { version = "0.1.0", path = "../glitch-web" }
 num-bigint = "0.4"
 rustix = { version = "1.1", features = ["fs"] }

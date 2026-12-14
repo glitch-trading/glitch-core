@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use glitch_polymarket::{
-    Book, Decimal, Error, Level, Market, MarketSpec, QuoteTime, complete_set, estimate_buy,
-    fee_for, threshold_dominance,
+    Book, Decimal, Error, Level, Market, MarketLifecycle, MarketObservation, MarketSpec, QuoteTime,
+    ResolutionStatus, complete_set, estimate_buy, fee_for, threshold_dominance,
 };
 
 fn d(value: &str) -> Decimal {
@@ -47,6 +47,169 @@ const NOW: QuoteTime = QuoteTime {
     now_ms: 10_000,
     max_age_ms: 2_000,
 };
+
+#[test]
+fn rejects_pre_session_book_at_entry() {
+    let market = Market::new(MarketSpec {
+        start_ms: 10_000,
+        end_ms: 310_000,
+        ..spec()
+    })
+    .unwrap();
+    let quote = book(&market, "1", 9_999, &[("0.4", "5")]);
+    assert_eq!(
+        estimate_buy(&market, &quote, d("5"), NOW),
+        Err(Error::Timing)
+    );
+}
+
+fn active_observation(market: &Market) -> MarketObservation<'_> {
+    MarketObservation {
+        condition_id: &market.spec().condition_id,
+        source_ms: NOW.now_ms,
+        active: true,
+        closed: false,
+        accepting_orders: true,
+        resolution: ResolutionStatus::Unavailable,
+    }
+}
+
+#[test]
+fn entry_requires_fresh_status_and_book_for_the_pinned_outcome() {
+    use glitch_polymarket::Side;
+
+    let market = Market::new(spec()).unwrap();
+    let observation = active_observation(&market);
+    let quote = book(&market, "1", NOW.now_ms, &[("0.4", "5")]);
+    let estimate = market
+        .estimate_entry(observation, Side::Up, &quote, d("5"), NOW)
+        .unwrap();
+    assert_eq!(estimate.token_id, "1");
+    assert_eq!(estimate.total_cost, d("2.084"));
+
+    for blocked in [
+        MarketObservation {
+            closed: true,
+            ..observation
+        },
+        MarketObservation {
+            active: false,
+            ..observation
+        },
+        MarketObservation {
+            accepting_orders: false,
+            ..observation
+        },
+    ] {
+        assert_eq!(
+            market.estimate_entry(blocked, Side::Up, &quote, d("5"), NOW),
+            Err(Error::EntryClosed(MarketLifecycle::Suspended)),
+        );
+    }
+
+    let stale = NOW.now_ms - NOW.max_age_ms - 1;
+    let stale_status = MarketObservation {
+        source_ms: stale,
+        ..observation
+    };
+    assert_eq!(
+        market.estimate_entry(stale_status, Side::Up, &quote, d("5"), NOW),
+        Err(Error::Timing),
+    );
+    let stale_book = book(&market, "1", stale, &[("0.4", "5")]);
+    assert_eq!(
+        market.estimate_entry(observation, Side::Up, &stale_book, d("5"), NOW),
+        Err(Error::Timing),
+    );
+    assert_eq!(
+        market.estimate_entry(observation, Side::Down, &quote, d("5"), NOW),
+        Err(Error::Identity),
+    );
+    let other = Market::new(MarketSpec {
+        condition_id: format!("0x{}", "f".repeat(64)),
+        ..spec()
+    })
+    .unwrap();
+    assert_eq!(
+        market.estimate_entry(active_observation(&other), Side::Up, &quote, d("5"), NOW),
+        Err(Error::Identity),
+    );
+    let other_book = book(&other, "1", NOW.now_ms, &[("0.4", "5")]);
+    assert_eq!(
+        market.estimate_entry(observation, Side::Up, &other_book, d("5"), NOW),
+        Err(Error::Identity),
+    );
+    assert_eq!(
+        market.estimate_entry(observation, Side::Up, &quote, d("0.99"), NOW),
+        Err(Error::OrderSize),
+    );
+}
+
+#[test]
+fn cutoff_closes_entry_and_resolution_states_require_post_cutoff_evidence() {
+    use glitch_polymarket::Side;
+
+    let market = Market::new(spec()).unwrap();
+    let cutoff = market.spec().end_ms;
+    let quote = book(&market, "1", cutoff - 1, &[("0.4", "5")]);
+    let time = QuoteTime {
+        now_ms: cutoff,
+        ..NOW
+    };
+    let observation = MarketObservation {
+        source_ms: cutoff - 1,
+        ..active_observation(&market)
+    };
+    for (resolution, state) in [
+        (ResolutionStatus::Unavailable, MarketLifecycle::Expired),
+        (
+            ResolutionStatus::Pending,
+            MarketLifecycle::PendingResolution,
+        ),
+        (ResolutionStatus::Final, MarketLifecycle::Settled),
+    ] {
+        let observed_at_cutoff = MarketObservation {
+            source_ms: cutoff,
+            resolution,
+            ..observation
+        };
+        assert_eq!(market.lifecycle(observed_at_cutoff, cutoff), Ok(state));
+        assert_eq!(
+            market.estimate_entry(observed_at_cutoff, Side::Up, &quote, d("5"), time),
+            Err(Error::EntryClosed(state)),
+        );
+    }
+    assert_eq!(
+        market.lifecycle(
+            MarketObservation {
+                resolution: ResolutionStatus::Final,
+                ..observation
+            },
+            cutoff
+        ),
+        Err(Error::Settlement),
+    );
+    assert_eq!(
+        market.lifecycle(
+            MarketObservation {
+                source_ms: cutoff + 1,
+                ..observation
+            },
+            cutoff
+        ),
+        Err(Error::Timing),
+    );
+    let scheduled = Market::new(MarketSpec {
+        start_ms: 10_001,
+        end_ms: 310_001,
+        ..spec()
+    })
+    .unwrap();
+    assert_eq!(
+        scheduled.lifecycle(active_observation(&scheduled), NOW.now_ms),
+        Ok(MarketLifecycle::Scheduled),
+    );
+}
 
 #[test]
 fn walks_depth_and_reserves_per_level_fees_and_notional() {
@@ -458,6 +621,17 @@ fn settlement_reserves_cash_across_conditions_until_final_full_redemption() {
     let empty = PaperPortfolio::new(d("3"), vec![], false).unwrap();
     let (mut ledger, accepted) = decide(&first, &empty, 10_000).unwrap();
     assert!(accepted.is_some());
+    let expiry = first.spec().end_ms;
+    assert_eq!(
+        first.lifecycle(active_observation(&first), expiry),
+        Ok(MarketLifecycle::Expired),
+    );
+    let unresolved = ledger.liabilities_at(expiry).unwrap();
+    assert_eq!(
+        unresolved.first().unwrap().status,
+        LiabilityStatus::Unresolved
+    );
+    assert_eq!(unresolved.first().unwrap().cost, d("2.5875"));
     assert!(decide(&second, &ledger, 300_000).unwrap().1.is_none());
     assert_eq!(
         ledger.apply_settlement(&first, 300_000, SettlementEvent::Redeemed(d("5"))),

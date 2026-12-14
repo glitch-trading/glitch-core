@@ -182,7 +182,13 @@ impl Poller {
             if let Some(book) = book(&state, pool, &head, received_ms)? {
                 records.push(book);
             }
-            records.push(snapshot(state, &head, unpriced, received_ms));
+            records.push(snapshot(
+                state,
+                &tracked.pool.address,
+                &head,
+                unpriced,
+                received_ms,
+            ));
             batches.push(Batch {
                 pool: index,
                 head: head.clone(),
@@ -277,7 +283,13 @@ fn book(
     }))
 }
 
-fn snapshot(state: pools::State, head: &Head, unpriced_swaps: u32, received_ms: i64) -> Record {
+fn snapshot(
+    state: pools::State,
+    pool_address: &str,
+    head: &Head,
+    unpriced_swaps: u32,
+    received_ms: i64,
+) -> Record {
     let quote = |fill: std::result::Result<pools::Fill, pools::RungFailure>| match fill {
         Ok(fill) => RungQuote::Ok {
             price: fill.price,
@@ -289,6 +301,7 @@ fn snapshot(state: pools::State, head: &Head, unpriced_swaps: u32, received_ms: 
         received_ms,
         venue_ms: Some(head.time_ms),
         event: Event::Pool {
+            pool_address: Some(pool_address.into()),
             block: head.number,
             block_hash: head.hash.clone(),
             price: state.price,

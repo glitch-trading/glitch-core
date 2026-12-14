@@ -158,6 +158,18 @@ fn legacy_binding_partial_and_overfill_rollback() -> Result<(), Error> {
     let b = Binding::new(Market::Hyperliquid, "testnet", "alpha")?;
     let mut j = Journal::open(&path, &b)?;
     assert_eq!(j.state("legacy")?, glitch_journal::State::Accepted);
+    assert!(matches!(
+        j.attempt(&b, &attempt(1), &intent("one", "3")?),
+        Err(Error::Unresolved)
+    ));
+    j.reconcile(
+        "legacy",
+        glitch_journal::Observation::new(
+            b.clone(),
+            intent("legacy", "1")?,
+            glitch_journal::VenueStatus::Canceled,
+        ),
+    )?;
     assert!(j.attempt(&b, &attempt(1), &intent("one", "3")?)?);
     let mut first = filled(1)?;
     first.state = Status::Partial;
@@ -181,5 +193,232 @@ fn legacy_binding_partial_and_overfill_rollback() -> Result<(), Error> {
         j.attempt(&b, &bad, &intent("two", "1")?),
         Err(Error::Mismatch)
     ));
+    Ok(())
+}
+
+fn binding() -> Result<Binding, Error> {
+    Binding::new(Market::Hyperliquid, "testnet", "test")
+}
+
+#[test]
+fn client_id_and_unresolved_barrier_are_shared() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let b = binding()?;
+    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let first = intent("legacy", "1")?;
+    let _permit = j.record_intent(&first)?;
+    assert!(matches!(
+        j.attempt(&b, &attempt(1), &intent("legacy", "2")?),
+        Err(Error::Duplicate)
+    ));
+    assert!(matches!(
+        j.attempt(&b, &attempt(1), &intent("other", "2")?),
+        Err(Error::Unresolved)
+    ));
+    j.mark("legacy", glitch_journal::Outcome::Rejected)?;
+    assert!(matches!(
+        j.attempt(&b, &attempt(1), &first),
+        Err(Error::Duplicate)
+    ));
+    j.attempt(&b, &attempt(1), &intent("one", "2")?)?;
+    assert!(matches!(
+        j.record_intent(&intent("one", "3")?),
+        Err(Error::Duplicate)
+    ));
+    assert!(matches!(
+        j.record_intent(&intent("two", "1")?),
+        Err(Error::Unresolved)
+    ));
+    assert_eq!(j.unresolved()?, ["one"]);
+    assert!(matches!(
+        j.recover(|_, _| None, &(), |_| Some((b.clone(), ()))),
+        Err(Error::Unresolved)
+    ));
+    for seq in 1..=2 {
+        for cause in [
+            Cause::Cancel("one"),
+            Cause::Compensate("one"),
+            Cause::Replace("one"),
+        ] {
+            let next = Attempt {
+                attempt: 2,
+                cause: Some(cause),
+                ..attempt(1)
+            };
+            assert!(matches!(
+                j.attempt(&b, &next, &intent("two", "2")?),
+                Err(Error::Unresolved)
+            ));
+        }
+        assert!(matches!(
+            j.attempt(&b, &attempt(2), &intent("two", "2")?),
+            Err(Error::Unresolved)
+        ));
+        j.observe(
+            &b,
+            "one",
+            &event(
+                seq,
+                if seq == 1 {
+                    Status::Unknown
+                } else {
+                    Status::Canceled
+                },
+            ),
+        )?;
+    }
+    assert!(matches!(
+        j.record_intent(&intent("one", "3")?),
+        Err(Error::Duplicate)
+    ));
+    let next = Attempt {
+        attempt: 2,
+        cause: Some(Cause::Replace("one")),
+        ..attempt(1)
+    };
+    assert!(j.attempt(&b, &next, &intent("two", "2")?)?);
+    Ok(())
+}
+
+#[test]
+fn retry_checks_all_intent_fields() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let b = binding()?;
+    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let first = intent("one", "2")?;
+    j.attempt(&b, &attempt(1), &first)?;
+    for (asset, side, price, reduce) in [
+        ("ETH", Side::Buy, "10", false),
+        ("BTC", Side::Sell, "10", false),
+        ("BTC", Side::Buy, "11", false),
+        ("BTC", Side::Buy, "10", true),
+    ] {
+        let other = Intent::new(
+            "one",
+            asset,
+            side,
+            Dec::parse(price)?,
+            Dec::parse("2")?,
+            reduce,
+        )?;
+        assert!(matches!(
+            j.attempt(&b, &attempt(1), &other),
+            Err(Error::Mismatch)
+        ));
+    }
+    for other in [
+        Attempt {
+            quantity_unit: "ETH",
+            ..attempt(1)
+        },
+        Attempt {
+            cash_unit: "EUR",
+            ..attempt(1)
+        },
+        Attempt {
+            decision_ms: 101,
+            ..attempt(1)
+        },
+        Attempt {
+            leg: "other",
+            ..attempt(1)
+        },
+        Attempt {
+            decision: 2,
+            ..attempt(1)
+        },
+        attempt(2),
+    ] {
+        assert!(matches!(
+            j.attempt(&b, &other, &first),
+            Err(Error::Mismatch)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_attempts_and_fills_before_writing() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let b = binding()?;
+    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let order = intent("one", "1")?;
+    assert!(matches!(
+        j.attempt(
+            &b,
+            &Attempt {
+                attempt: 2,
+                ..attempt(1)
+            },
+            &order
+        ),
+        Err(Error::InvalidInput)
+    ));
+    j.attempt(&b, &attempt(1), &order)?;
+    let mut bad = filled(1)?;
+    bad.state = Status::Partial;
+    assert!(matches!(j.observe(&b, "one", &bad), Err(Error::Mismatch)));
+    let f = bad.fill.as_mut().ok_or(Error::Missing)?;
+    f.quantity = Dec::parse("0.5")?;
+    f.side = Side::Sell;
+    assert!(matches!(
+        j.observe(&b, "one", &bad),
+        Err(Error::InvalidInput)
+    ));
+    let f = bad.fill.as_mut().ok_or(Error::Missing)?;
+    f.side = Side::Buy;
+    f.revision = 2;
+    assert!(matches!(j.observe(&b, "one", &bad), Err(Error::Mismatch)));
+    assert_eq!(j.confirmed("one")?.state, Status::Pending);
+    j.observe(&b, "one", &event(1, Status::Rejected))?;
+    j.halt("fixture")?;
+    assert!(matches!(
+        j.attempt(&b, &attempt(2), &intent("two", "1")?),
+        Err(Error::Halted)
+    ));
+    Ok(())
+}
+
+#[test]
+fn missing_event_replays_against_later_fill() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let b = binding()?;
+    let path = dir.path().join("orders");
+    let mut j = Journal::open(&path, &b)?;
+    j.attempt(&b, &attempt(1), &intent("one", "2")?)?;
+    j.observe(&b, "one", &filled(2)?)?;
+    assert_eq!(j.confirmed("one")?.state, Status::Unknown);
+    assert_eq!(j.unresolved()?, ["one"]);
+    drop(j);
+    let mut j = Journal::open(&path, &b)?;
+    assert!(matches!(
+        j.observe(&b, "one", &event(1, Status::Rejected)),
+        Err(Error::Transition)
+    ));
+    assert_eq!(j.confirmed("one")?.state, Status::Unknown);
+    assert!(j.observe(&b, "one", &event(1, Status::Accepted))?);
+    assert_eq!(j.confirmed("one")?.state, Status::Filled);
+    assert_eq!(j.confirmed("one")?.quantity.to_canonical_string(), "2");
+    assert!(j.unresolved()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn partial_arrives_after_terminal_fill() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let binding = Binding::new(Market::Hyperliquid, "testnet", "alpha")?;
+    let mut j = Journal::open(&dir.path().join("orders"), &binding)?;
+    j.attempt(&binding, &attempt(1), &intent("one", "4")?)?;
+    let mut last = filled(2)?;
+    last.fill.as_mut().ok_or(Error::Missing)?.execution = "trade-2";
+    j.observe(&binding, "one", &last)?;
+    assert_eq!(j.confirmed("one")?.state, Status::Unknown);
+    let mut first = filled(1)?;
+    first.state = Status::Partial;
+    assert!(j.observe(&binding, "one", &first)?);
+    let totals = j.confirmed("one")?;
+    assert_eq!(totals.state, Status::Filled);
+    assert_eq!(totals.quantity.to_canonical_string(), "4");
+    assert_eq!(totals.cash.to_canonical_string(), "40");
     Ok(())
 }

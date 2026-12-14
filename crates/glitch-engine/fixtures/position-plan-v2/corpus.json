@@ -183,6 +183,70 @@
       "canonical_bytes": 776,
       "executable_sha256": "1ebe9ebd08f61d8ad9330bb38c5d9a7ee58338fbe68d2ede311914c7ebdc0c1f"
     },
+    "future": {
+      "plan": {
+        "schema_version": 2,
+        "subscriptions": [
+          {
+            "key": "btc_reference",
+            "instrument": {
+              "id": {
+                "venue": "venue_c",
+                "network": "paper",
+                "native_id": "BTC/USD",
+                "product": {
+                  "kind": "spot"
+                }
+              },
+              "quote_unit": "USD",
+              "settlement_unit": "USD",
+              "multiplier": "1"
+            },
+            "stream": "candle_close"
+          }
+        ],
+        "groups": [
+          {
+            "key": "basket",
+            "display_name": "Reference basket",
+            "trigger": {
+              "subscription_key": "btc_reference"
+            },
+            "execution_policy": "sequential_paper",
+            "sizing_policy": {
+              "basis": "group_capital_absolute_notional",
+              "idle_cash": "retain",
+              "valuation_currency": "USD"
+            },
+            "legs": [
+              {
+                "key": "btc_future",
+                "display_name": "BTC future",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_a",
+                    "network": "paper",
+                    "native_id": "BTC",
+                    "product": {
+                      "kind": "future",
+                      "expiry_ms": 9007199254740991
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "open_short",
+                "allocation_bps": 3000
+              }
+            ]
+          }
+        ]
+      },
+      "canonical_json": "{\"groups\":[{\"display_name\":\"Reference basket\",\"execution_policy\":\"sequential_paper\",\"key\":\"basket\",\"legs\":[{\"allocation_bps\":3000,\"display_name\":\"BTC future\",\"entry\":\"open_short\",\"instrument\":{\"id\":{\"native_id\":\"BTC\",\"network\":\"paper\",\"product\":{\"expiry_ms\":9007199254740991,\"kind\":\"future\"},\"venue\":\"venue_a\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"btc_future\"}],\"sizing_policy\":{\"basis\":\"group_capital_absolute_notional\",\"idle_cash\":\"retain\",\"valuation_currency\":\"USD\"},\"trigger\":{\"subscription_key\":\"btc_reference\"}}],\"schema_version\":2,\"subscriptions\":[{\"instrument\":{\"id\":{\"native_id\":\"BTC/USD\",\"network\":\"paper\",\"product\":{\"kind\":\"spot\"},\"venue\":\"venue_c\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"btc_reference\",\"stream\":\"candle_close\"}]}",
+      "canonical_bytes": 801,
+      "executable_sha256": "b8aa4bcae4c6b0331a0e6b951b2c218613d2d0e1f8338800db3816b080bf9750"
+    },
     "identities": {
       "plan": {
         "schema_version": 2,
@@ -362,6 +426,48 @@
     }
   },
   "invalid": [
+    {
+      "base": "one_leg",
+      "replace": "/groups/0/legs/0/instrument/id/product",
+      "value": {
+        "kind": "future",
+        "expiry_ms": -1
+      },
+      "field": "expiry_ms"
+    },
+    {
+      "base": "one_leg",
+      "replace": "/groups/0/legs/0/instrument/id/product",
+      "value": {
+        "kind": "future",
+        "expiry_ms": 0.5
+      },
+      "field": "expiry_ms"
+    },
+    {
+      "base": "one_leg",
+      "replace": "/groups/0/legs/0/instrument/id/product",
+      "value": {
+        "kind": "future",
+        "expiry_ms": 0
+      },
+      "field": "expiry_ms"
+    },
+    {
+      "base": "one_leg",
+      "replace": "/groups/0/legs/0/instrument/id/product",
+      "value": {
+        "kind": "future",
+        "expiry_ms": 9007199254740992
+      },
+      "field": "expiry_ms"
+    },
+    {
+      "base": "one_leg",
+      "replace": "/schema_version",
+      "value": 4294967298,
+      "field": "schema_version"
+    },
     {
       "base": "basket",
       "replace": "/schema_version",
@@ -660,6 +766,24 @@
       "replace": "/groups/0/legs/0/allocation_bps",
       "value": 0,
       "field": "groups[0].legs[0].allocation_bps"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/allocation_bps",
+      "value": 65536,
+      "field": "allocation_bps"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/allocation_bps",
+      "value": -1,
+      "field": "allocation_bps"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/allocation_bps",
+      "value": 0.5,
+      "field": "allocation_bps"
     },
     {
       "base": "basket",
