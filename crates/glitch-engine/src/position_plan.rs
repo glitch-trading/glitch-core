@@ -12,6 +12,7 @@ const FULL_ALLOCATION_BPS: u16 = 10_000;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
+    #[serde(deserialize_with = "decode_schema_version")]
     schema_version: u32,
     subscriptions: Vec<Subscription>,
     groups: Vec<PositionGroup>,
@@ -125,6 +126,7 @@ pub enum Product {
     Spot {},
     Perpetual {},
     Future {
+        #[serde(deserialize_with = "decode_expiry_ms")]
         expiry_ms: u64,
     },
     Binary {
@@ -393,6 +395,14 @@ impl Instrument {
             .ok_or_else(|| field(&format!("{path}.multiplier"), "expected a positive decimal string with at most 38 integral and 18 fractional digits"))?;
         Ok(())
     }
+}
+
+fn decode_schema_version<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<u32, D::Error> {
+    decode_field(decoder, "schema_version")
+}
+
+fn decode_expiry_ms<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<u64, D::Error> {
+    decode_field(decoder, "expiry_ms")
 }
 
 fn decode_multiplier<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
