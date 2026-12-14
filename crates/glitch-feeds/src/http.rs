@@ -295,6 +295,12 @@ impl Api {
             if header.method != "GET" || !body.is_empty() {
                 return error(405, "market routes are read-only");
             }
+            if path == "/api/markets/instruments" {
+                return internal(crate::markets::instruments::route(
+                    self.markets.as_ref(),
+                    query,
+                ));
+            }
             if let Some(stream) = path.strip_prefix("/api/markets/recordings/") {
                 return match &self.live_sources {
                     Some(sources) => internal(now_ms().and_then(|now| {
@@ -1655,14 +1661,15 @@ mod serving_tests {
             &["feeds.example.net".into()],
             Some(token.clone()),
         );
-        let send = |method, path, host, origin, suffix: &str| -> Result<String> {
-            let raw =
-                format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}{suffix}");
-            let header = Header::parse(&raw).ok_or("invalid fixture")?;
-            let mut output = Vec::new();
-            dispatch(&api, &header, &[], &access, None, &mut output)?;
-            Ok(String::from_utf8(output)?)
-        };
+        let send =
+            |method: &str, path: &str, host: &str, origin: &str, suffix: &str| -> Result<String> {
+                let raw =
+                    format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}{suffix}");
+                let header = Header::parse(&raw).ok_or("invalid fixture")?;
+                let mut output = Vec::new();
+                dispatch(&api, &header, &[], &access, None, &mut output)?;
+                Ok(String::from_utf8(output)?)
+            };
         let secondary_book = "/api/markets/ETH-USDC/venues/captured-pool-secondary/book";
         let book = "/api/markets/ETH-USDC/venues/captured-pool/book";
         let trades = "/api/markets/ETH-USDC/venues/captured-pool/trades";
@@ -1671,14 +1678,47 @@ mod serving_tests {
         let host = "feeds.example.net";
         let origin = "https://feeds.example.net";
         let authorized = format!("\r\nX-Glitch-Proxy-Token: {token}");
+        let instruments = "/api/markets/instruments";
         for (host, origin, suffix) in [
             (host, origin, ""),
             ("other.example.net", origin, authorized.as_str()),
             (host, "https://other.example.net", authorized.as_str()),
         ] {
-            for path in [book, secondary_book, trades, candles, stats] {
+            for path in [book, secondary_book, trades, candles, stats, instruments] {
                 assert!(send("GET", path, host, origin, suffix)?.starts_with("HTTP/1.1 403"));
             }
+        }
+        let page = send("GET", instruments, host, origin, &authorized)?;
+        assert!(page.starts_with("HTTP/1.1 200"));
+        let (_, body) = page.split_once("\r\n\r\n").ok_or("missing catalog body")?;
+        let body: Value = serde_json::from_str(body)?;
+        assert_eq!(
+            body.get("instruments")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(body.pointer("/instruments/0/base"), Some(&json!("WETH")));
+        assert_eq!(body.pointer("/instruments/0/quote"), Some(&json!("USDC")));
+        assert_eq!(
+            body.pointer("/instruments/0/operations"),
+            Some(&json!([
+                "discovery",
+                "quotes",
+                "candles",
+                "depth",
+                "trades"
+            ]))
+        );
+        assert!(send("POST", instruments, host, origin, &authorized)?.starts_with("HTTP/1.1 405"));
+        for query in [
+            "unknown=BTC",
+            "limit=101",
+            "cursor=bad",
+            "base=BTC&base=ETH",
+        ] {
+            let path = format!("{instruments}?{query}");
+            assert!(send("GET", &path, host, origin, &authorized)?.starts_with("HTTP/1.1 400"));
         }
         let catalog = send("GET", "/api/markets", host, origin, &authorized)?;
         assert!(catalog.contains("captured-pool-secondary"));

@@ -460,3 +460,40 @@ fn rejects_unknown_routes_and_malformed_queries() {
         assert_eq!(fixture.get(path, query, NOW).0, code, "{path}?{query}");
     }
 }
+
+#[test]
+fn recorded_catalog_preserves_native_units_and_does_not_enable_orders() {
+    use glitch_feeds::instrument_catalog::{AdmissionError, Catalog, Operation, Product};
+
+    let fixture = Fixture::new();
+    let catalog = Catalog::discover(&[&fixture.markets]).unwrap();
+    let rows = catalog
+        .instruments()
+        .filter(|row| row.base == "BTC")
+        .collect::<Vec<_>>();
+    let quotes = rows
+        .iter()
+        .map(|row| row.quote.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(quotes, BTreeSet::from(["USD", "USDC", "USDT"]));
+    assert!(
+        rows.iter()
+            .any(|row| matches!(row.id.product, Product::Spot {}))
+    );
+    let perpetual = rows
+        .iter()
+        .find(|row| matches!(row.id.product, Product::Perpetual {}))
+        .unwrap();
+    assert_eq!(
+        catalog.revalidate(catalog.revision(), &perpetual.id, &[Operation::Depth]),
+        Ok(())
+    );
+    assert_eq!(
+        catalog.revalidate(
+            catalog.revision(),
+            &perpetual.id,
+            &[Operation::AccountReads]
+        ),
+        Err(AdmissionError::Unsupported(Operation::AccountReads))
+    );
+}

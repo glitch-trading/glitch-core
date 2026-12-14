@@ -287,6 +287,37 @@ pub(crate) struct RecordedMarkets {
     pairs: BTreeMap<String, Pair>,
 }
 
+impl glitch_feeds::instrument_catalog::CatalogAdapter for RecordedMarkets {
+    fn instruments(&self) -> Result<Vec<glitch_feeds::instrument_catalog::Instrument>> {
+        use glitch_feeds::instrument_catalog::{
+            Instrument as CatalogInstrument, InstrumentId, Product,
+        };
+
+        Ok(self
+            .pairs
+            .values()
+            .flat_map(|pair| &pair.venues)
+            .map(|venue| {
+                let listing = &venue.listing;
+                CatalogInstrument::data_listing(
+                    InstrumentId {
+                        venue: listing.source.clone(),
+                        network: "mainnet".into(),
+                        native_id: listing.symbol.clone(),
+                        product: match listing.instrument {
+                            Instrument::Spot => Product::Spot {},
+                            Instrument::Perpetual => Product::Perpetual {},
+                        },
+                    },
+                    listing.base.clone(),
+                    listing.quote.into(),
+                    crate::markets::instruments::PUBLIC_MARKET_OPERATIONS.to_vec(),
+                )
+            })
+            .collect())
+    }
+}
+
 impl RecordedMarkets {
     pub(crate) fn new(root: &Path, sources: &Sources) -> Result<Option<Self>> {
         let mut grouped = BTreeMap::<String, Vec<Listing>>::new();
