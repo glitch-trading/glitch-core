@@ -231,3 +231,88 @@ fn unknown_and_open_orders_block_new_intents() -> Result<(), Box<dyn std::error:
     let _permit = journal.record_intent(&another)?;
     Ok(())
 }
+
+#[test]
+fn rejected_outcome_leg_does_not_clear_open_perpetual_during_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let perpetual_binding = binding();
+    let outcome_binding = Binding::new(Market::Polymarket, "fixture", "outcome account")?;
+    let perpetual_path = dir.path().join("perpetual.db");
+    let outcome_path = dir.path().join("outcome.db");
+    let mut perpetual = Journal::open(&perpetual_path, &perpetual_binding)?;
+    let mut outcome = Journal::open(&outcome_path, &outcome_binding)?;
+    let perpetual_intent = order();
+    let outcome_intent = Intent::new(
+        "client-1",
+        "fixture-condition/token-123",
+        Side::Buy,
+        Dec::parse("0.51")?,
+        Dec::parse("2")?,
+        false,
+    )?;
+
+    let _permit = perpetual.record_intent(&perpetual_intent)?;
+    perpetual.mark("client-1", Outcome::Accepted)?;
+    let _permit = outcome.record_intent(&outcome_intent)?;
+    outcome.mark("client-1", Outcome::Rejected)?;
+    drop(perpetual);
+    drop(outcome);
+
+    let mut perpetual = Journal::open(&perpetual_path, &perpetual_binding)?;
+    let outcome = Journal::open(&outcome_path, &outcome_binding)?;
+    assert_eq!(outcome.state("client-1")?, State::Rejected);
+    assert!(outcome.unresolved()?.is_empty());
+
+    let mut lookups = 0;
+    let mut lookup = |bound: &Binding, id: &str, status| {
+        assert_eq!(bound, &perpetual_binding);
+        assert_eq!(id, "client-1");
+        lookups += 1;
+        Some(Observation::new(
+            bound.clone(),
+            perpetual_intent.clone(),
+            status,
+        ))
+    };
+    let mut snapshots = 0;
+    let mut snapshot = |bound: &Binding| {
+        snapshots += 1;
+        Some((bound.clone(), ()))
+    };
+    let first = perpetual.recover(
+        |bound, id| lookup(bound, id, VenueStatus::Open),
+        &(),
+        &mut snapshot,
+    );
+    assert!(matches!(first, Err(Error::Unresolved)));
+    assert_eq!(
+        perpetual.state("client-1")?,
+        State::Reconciled(VenueStatus::Open)
+    );
+    assert_eq!(perpetual.unresolved()?, ["client-1"]);
+
+    perpetual.recover(
+        |bound, id| lookup(bound, id, VenueStatus::Canceled),
+        &(),
+        &mut snapshot,
+    )?;
+    assert_eq!(lookups, 2);
+    assert_eq!(snapshots, 1);
+    assert!(perpetual.unresolved()?.is_empty());
+    assert_eq!(
+        perpetual.state("client-1")?,
+        State::Reconciled(VenueStatus::Canceled)
+    );
+    let history = perpetual.history("client-1")?;
+    assert!(matches!(
+        perpetual.reconcile(
+            "client-1",
+            Observation::new(perpetual_binding, perpetual_intent, VenueStatus::Canceled),
+        ),
+        Err(Error::Transition)
+    ));
+    assert_eq!(perpetual.history("client-1")?, history);
+    assert_eq!(outcome.state("client-1")?, State::Rejected);
+    Ok(())
+}
