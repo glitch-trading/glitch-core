@@ -212,6 +212,9 @@ class Synchronizer:
                 return False
             if stream.kind != "quote" and event.time_ns == watermark.event.time_ns:
                 return False
+            if stream.kind == "candle" and event.time_ns - watermark.event.time_ns > HOUR:
+                buffer = _Buffer()
+                self._buffers[stream] = buffer
         if len(buffer.observations) == STREAM_CAPACITY:
             buffer.evicted_ns = buffer.observations.popleft().event.time_ns
         buffer.observations.append(observation)

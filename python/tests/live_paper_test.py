@@ -195,3 +195,32 @@ def test_funding_stream_rejects_price_events() -> None:
     fake = Observation(Event(HOUR, "funding", "", Decimal(100)), HOUR, 1)
     with pytest.raises(ValueError, match="matching its declared stream"):
         session.observe(stream, fake)
+
+
+def test_missing_candle_restarts_only_dependent_warmup() -> None:
+    secondary = Stream("venue-b/BTC-USD", "candle")
+    session = Synchronizer(
+        (
+            group(Input("secondary", secondary, 3 * HOUR, 2, 0)),
+            group(name="independent"),
+        )
+    )
+
+    for hour in range(1, 6):
+        assert session.observe(SIGNAL, candle(hour))
+        if hour != 3:
+            assert session.observe(secondary, candle(hour))
+        if hour == 4:
+            assert not session.observe(secondary, candle(3, 4 * HOUR))
+            retry = session.evaluate("strategy", 3 * HOUR, 4 * HOUR)
+            assert retry.reason == "duplicate_trigger"
+            assert retry.decision_id is None
+
+        decision = session.evaluate("strategy", hour * HOUR, hour * HOUR)
+        assert session.evaluate("independent", hour * HOUR, hour * HOUR).decision_id is not None
+        if hour in (2, 5):
+            assert decision.decision_id is not None
+            assert decision.snapshot.inputs[1].observations == (candle(hour - 1), candle(hour))
+        else:
+            assert decision.decision_id is None
+            assert decision.snapshot.inputs[1].missing == ("stale" if hour == 3 else "warmup")
