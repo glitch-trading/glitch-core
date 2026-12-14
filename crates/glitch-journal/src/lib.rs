@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::cmp::Ordering;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
+pub mod synthetic;
 
 pub mod compound;
 
@@ -50,6 +51,10 @@ impl Binding {
             Market::Hyperliquid => "hyperliquid",
             Market::Polymarket => "polymarket",
         }
+    }
+
+    fn tracks_cumulative_fills(&self) -> bool {
+        self.market == Market::Polymarket && self.network == "synthetic"
     }
 }
 
@@ -206,6 +211,7 @@ pub struct Observation {
     binding: Binding,
     intent: Intent,
     status: VenueStatus,
+    cumulative_fill: Option<Dec>,
 }
 
 impl Observation {
@@ -214,7 +220,13 @@ impl Observation {
             binding,
             intent,
             status,
+            cumulative_fill: None,
         }
+    }
+
+    pub fn with_cumulative_fill(mut self, quantity: Dec) -> Self {
+        self.cumulative_fill = Some(quantity);
+        self
     }
 }
 
@@ -350,7 +362,7 @@ impl Journal {
                     params![binding.market_key(), binding.network, binding.account],
                 )?;
             }
-            (0x474C4A52, 1) => {
+            (0x474C4A52, 1 | 2) => {
                 let saved: (String, String, String) = tx.query_row(
                     "SELECT market, network, account FROM binding WHERE id = 1",
                     [],
@@ -362,10 +374,19 @@ impl Journal {
                 {
                     return Err(Error::Binding);
                 }
+                if version == 2 && !binding.tracks_cumulative_fills() {
+                    return Err(Error::Format);
+                }
             }
             _ => return Err(Error::Format),
         }
         tx.execute_batch(include_str!("compound.sql"))?;
+        if binding.tracks_cumulative_fills() && version < 2 {
+            tx.execute_batch(
+                "ALTER TABLE events ADD COLUMN cumulative_fill TEXT;
+                 PRAGMA user_version = 2;",
+            )?;
+        }
         tx.commit()?;
         Ok(Self {
             db,
@@ -485,25 +506,89 @@ impl Journal {
         lookup_ids(&self.db)
     }
 
-    pub fn reconcile(&mut self, id: &str, observation: Observation) -> Result<(), Error> {
-        require_running(&self.db)?;
+    pub fn cumulative_fill(&self, id: &str) -> Result<Option<Dec>, Error> {
+        if !self.binding.tracks_cumulative_fills() {
+            return Err(Error::InvalidInput);
+        }
+        self.state(id)?;
+        let quantity: Option<String> = self
+            .db
+            .query_row(
+                "SELECT cumulative_fill FROM events
+                 WHERE client_id = ?1 AND cumulative_fill IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        quantity
+            .map(|value| Dec::parse(&value).map_err(Error::from))
+            .transpose()
+    }
+
+    pub fn intent(&self, id: &str) -> Result<Intent, Error> {
         let (instrument, buy, price, quantity, reduce_only): (String, bool, String, String, bool) =
             self.db.query_row(
                 "SELECT instrument, buy, price, quantity, reduce_only FROM intents WHERE client_id = ?1",
                 [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             ).optional()?.ok_or(Error::Missing)?;
-        let saved = Intent::new(
+        Intent::new(
             id,
             &instrument,
             if buy { Side::Buy } else { Side::Sell },
             Dec::parse(&price)?,
             Dec::parse(&quantity)?,
             reduce_only,
-        )?;
+        )
+    }
+
+    pub fn reconcile(&mut self, id: &str, observation: Observation) -> Result<(), Error> {
+        require_running(&self.db)?;
+        let saved = self.intent(id)?;
         if observation.binding != self.binding || !saved.matches(&observation.intent) {
             return self.mismatch("venue order differs from journal intent");
         }
-        self.transition(id, State::Reconciled(observation.status))
+        match (
+            self.binding.tracks_cumulative_fills(),
+            observation.cumulative_fill,
+        ) {
+            (false, None) => self.transition(id, State::Reconciled(observation.status)),
+            (true, Some(quantity)) => self.reconcile_fill(&saved, observation.status, quantity),
+            _ => Err(Error::InvalidInput),
+        }
+    }
+
+    fn reconcile_fill(
+        &mut self,
+        intent: &Intent,
+        status: VenueStatus,
+        quantity: Dec,
+    ) -> Result<(), Error> {
+        let id = intent.client_id();
+        let current = self.state(id)?;
+        let next = State::Reconciled(status);
+        let prior = self.cumulative_fill(id)?;
+        if current == next && prior.is_some_and(|prior| quantity.compare(&prior).is_eq()) {
+            return Ok(());
+        }
+        if !current.permits(next) {
+            return Err(Error::Transition);
+        }
+        let zero = Dec::parse("0")?;
+        let valid_status = match status {
+            VenueStatus::Open | VenueStatus::Canceled => {
+                quantity.compare(&intent.quantity()).is_lt()
+            }
+            VenueStatus::Filled => quantity.compare(&intent.quantity()).is_eq(),
+            VenueStatus::Rejected => quantity.compare(&zero).is_eq(),
+        };
+        if !valid_status || quantity.compare(&prior.unwrap_or(zero)).is_lt() {
+            return self.mismatch("venue cumulative fill differs from journal intent or history");
+        }
+        self.db.execute(
+            "INSERT INTO events (client_id, state, cumulative_fill) VALUES (?1, ?2, ?3)",
+            params![id, next.key(), quantity.to_canonical_string()],
+        )?;
+        Ok(())
     }
 
     pub fn recover<T: Eq>(
@@ -522,6 +607,9 @@ impl Journal {
         for id in unresolved {
             let observation = lookup(&self.binding, &id).ok_or(Error::Unresolved)?;
             self.reconcile(&id, observation)?;
+        }
+        if !self.unresolved()?.is_empty() {
+            return Err(Error::Unresolved);
         }
         match snapshot(&self.binding) {
             Some((binding, state)) if binding == self.binding && &state == expected => Ok(()),

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes
-import json
 import os
 import select
 import selectors
@@ -15,7 +14,20 @@ from pathlib import Path
 from time import monotonic, sleep
 from types import FrameType
 
-from ._protocol import MAX_BARS, MAX_INPUT, SOCKET_PATH, WALL_SECONDS, market_identity, read_frame, write_frame
+from ._protocol import (
+    COMPOUND_HEADER,
+    COMPOUND_TAG,
+    MAX_BARS,
+    MAX_DECISION_BYTES,
+    MAX_INPUT,
+    SOCKET_PATH,
+    WALL_SECONDS,
+    compound_job,
+    market_identity,
+    read_frame,
+    read_job,
+    write_frame,
+)
 
 PR_SET_DUMPABLE = 4
 
@@ -28,7 +40,8 @@ class InvalidSignals(Exception):
     pass
 
 
-def _evaluate(payload: bytes, count: int, check: Callable[[], None]) -> bytes:
+def _evaluate(payload: bytes, count: int | None, check: Callable[[], None]) -> bytes:
+    limit = MAX_DECISION_BYTES + COMPOUND_HEADER.size if count is None else count + 1
     with subprocess.Popen(
         [sys.executable, "-I", "-S", "-B", "/app/worker.py"],
         stdin=subprocess.PIPE,
@@ -39,12 +52,20 @@ def _evaluate(payload: bytes, count: int, check: Callable[[], None]) -> bytes:
         close_fds=True,
     ) as process:
         try:
-            output = _exchange(process, payload, count + 1, check)
+            output = _exchange(process, payload, limit, check)
         finally:
             if process.poll() is None:
                 process.kill()
         if process.returncode != 0:
             raise InvalidSignals
+    if count is None:
+        if len(output) <= COMPOUND_HEADER.size:
+            raise InvalidSignals
+        tag, size = COMPOUND_HEADER.unpack_from(output)
+        payload = output[COMPOUND_HEADER.size :]
+        if tag != COMPOUND_TAG or size != len(payload):
+            raise InvalidSignals
+        return COMPOUND_TAG + payload
     if len(output) != count + 1 or output[:1] != b"S" or any(value not in (0, 1, 2, 255) for value in output[1:]):
         raise InvalidSignals
     return output
@@ -96,16 +117,20 @@ def _job(conn: socket.socket) -> None:
 
     try:
         payload = read_frame(conn, MAX_INPUT, check_time)
-        job = json.loads(payload)
-        if not isinstance(job, list) or not 4 <= len(job) <= 5:
-            raise ValueError("Expected source, bars, funding, parameters and optional market")
-        source, bars, funding, _, *extra = job
-        if not isinstance(source, str) or not isinstance(bars, list) or not isinstance(funding, list):
-            raise ValueError("Expected source text and arrays of bars and funding")
-        market_identity(extra)
-        count = len(bars)
-        if not 1 <= count <= MAX_BARS or len(funding) > MAX_BARS or len(source) > 65536:
-            raise ValueError("job input exceeds its budget")
+        job = read_job(payload)
+        if isinstance(job, dict):
+            compound_job(job)
+            count = None
+        else:
+            if not isinstance(job, list) or not 4 <= len(job) <= 5:
+                raise ValueError("Expected source, bars, funding, parameters and optional market")
+            source, bars, funding, _, *extra = job
+            if not isinstance(source, str) or not isinstance(bars, list) or not isinstance(funding, list):
+                raise ValueError("Expected source text and arrays of bars and funding")
+            market_identity(extra)
+            count = len(bars)
+            if not 1 <= count <= MAX_BARS or len(funding) > MAX_BARS or len(source) > 65536:
+                raise ValueError("job input exceeds its budget")
         output = _evaluate(payload, count, check_worker)
     except JobTimeout:
         deadline += 0.1

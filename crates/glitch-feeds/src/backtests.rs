@@ -190,9 +190,6 @@ pub fn enqueue(
             "invalid version, UTC range (2 to 512 whole hours), fee or params",
         ));
     }
-    let Some(archive) = selector.select(&request)? else {
-        return Ok(error(404, "unknown hourly candle archive"));
-    };
     let db = queue.db()?;
     let source: Option<String> = db
         .query_row(
@@ -216,6 +213,11 @@ pub fn enqueue(
             "position_plan: requires a compound position runner",
         ));
     }
+    drop(db);
+    let Some(archive) = selector.select(&request)? else {
+        return Ok(error(404, "unknown hourly candle archive"));
+    };
+    let db = queue.db()?;
     let full: bool = db.query_row(
         "SELECT (SELECT count(*) FROM backtests WHERE state IN ('queued','running')) >= ?1
              OR (SELECT count(*) FROM backtests) >= ?2",
@@ -228,14 +230,18 @@ pub fn enqueue(
             "backtest queue or trial storage capacity reached",
         ));
     }
-    let id: i64 = db.query_row(
+    let id: Option<i64> = db.query_row(
         "INSERT INTO backtests (strategy_id, strategy_sha256, trial_number, request, archive, state, attempt_nonce)
-         VALUES (?1, ?2, (SELECT coalesce(max(id),0)+1 FROM backtests),
-                 ?3, ?4, 'queued', lower(hex(randomblob(16)))) RETURNING id",
+         SELECT ?1, ?2, (SELECT coalesce(max(id),0)+1 FROM backtests),
+                ?3, ?4, 'queued', lower(hex(randomblob(16)))
+         FROM strategies WHERE id=?1 AND deleted=0 RETURNING id",
         params![strategy_id, request.version, serde_json::to_string(&request)?,
             serde_json::to_string(&archive)?],
         |row| row.get(0),
-    )?;
+    ).optional()?;
+    let Some(id) = id else {
+        return Ok(error(404, "unknown strategy or version"));
+    };
     if let Err(error) = queue.sync_evidence(&db) {
         eprintln!("backtest evidence pending: {error}");
     }
@@ -878,6 +884,180 @@ mod tests {
     }
 
     #[test]
+    fn saved_four_leg_preview_rejects_source_edit_at_start_preflight() -> Result<()> {
+        use std::collections::BTreeMap;
+
+        use glitch_engine::group_sizing::{Account, LegSnapshot};
+        use glitch_engine::position_plan::PositionPlanV2;
+        use glitch_feeds::instrument_catalog::{Catalog, CatalogAdapter, Instrument, Operation};
+        use glitch_feeds::paper_preview::{PreviewBlocker, PreviewContext, PreviewRequest};
+        use glitch_num::Dec;
+
+        struct Listings(Vec<Instrument>);
+
+        impl CatalogAdapter for Listings {
+            fn instruments(&self) -> Result<Vec<Instrument>> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let corpus: Value = serde_json::from_str(include_str!(
+            "../../glitch-engine/fixtures/position-plan-v2/corpus.json"
+        ))?;
+        let wire_plan = &corpus["valid"]["basket"]["plan"];
+        let source = "# reviewed source";
+        let (status, created) = send(
+            &api,
+            "POST",
+            "/api/strategies",
+            Some(json!({"name": "Basket", "source": source, "position_plan": wire_plan})),
+            true,
+        );
+        assert_eq!(status, 201, "{created}");
+        let id = created["id"].as_str().ok_or("missing id")?;
+        let path = format!("/api/strategies/{id}");
+        let (status, saved) = send(&api, "GET", &path, None, true);
+        assert_eq!(status, 200);
+        assert_eq!(saved["version"], sha256(source.as_bytes()));
+        let plan = PositionPlanV2::from_json(&serde_json::to_vec(&saved["position_plan"])?)?;
+        let group = &plan.groups()[0];
+        let signal = &plan.subscriptions()[0].instrument;
+        let mut listings = vec![Instrument::data_listing(
+            signal.id.clone(),
+            "BTC".into(),
+            signal.quote_unit.clone(),
+            vec![Operation::Candles],
+        )];
+        let mut snapshots = BTreeMap::new();
+        let mut accounts = BTreeMap::new();
+        let mut aliases = BTreeMap::new();
+        let mut leg_aliases = BTreeMap::new();
+
+        for (leg, (base, price, lot, margin, funding, balance)) in group.legs.iter().zip([
+            ("BTC", "60000", "0.001", "0.5", "0.0005", "4952"),
+            ("ETH", "3000", "0.01", "0.5", "0.0005", "4952"),
+            ("SOL", "100", "0.1", "1", "0", "2600"),
+            ("ETH", "3000", "0.01", "1", "0", "2500"),
+        ]) {
+            let account = &leg.instrument.id.venue;
+            let alias = format!("paper-{account}");
+            aliases.insert(alias.clone(), account.clone());
+            leg_aliases.insert(leg.key.clone(), alias);
+            listings.push(Instrument::data_listing(
+                leg.instrument.id.clone(),
+                base.into(),
+                leg.instrument.quote_unit.clone(),
+                vec![Operation::PaperModeling],
+            ));
+            accounts.insert(
+                account.clone(),
+                Account {
+                    settlement_unit: leg.instrument.settlement_unit.clone(),
+                    available: Dec::parse(balance)?,
+                },
+            );
+            snapshots.insert(
+                leg.key.clone(),
+                LegSnapshot {
+                    instrument_id: leg.instrument.id.clone(),
+                    account: account.clone(),
+                    price: Dec::parse(price)?,
+                    observed_ms: 100,
+                    quantity_step: Dec::parse(lot)?,
+                    minimum_quantity: Dec::parse(lot)?,
+                    minimum_quote_notional: Dec::parse("1")?,
+                    confirmed_quantity: Dec::parse("0")?,
+                    has_open_orders: false,
+                    margin_rate: Dec::parse(margin)?,
+                    fee_rate: Dec::parse("0.001")?,
+                    funding_rate_buffer: Dec::parse(funding)?,
+                },
+            );
+        }
+        let catalog = Catalog::discover(&[&Listings(listings)])?;
+        let fx = BTreeMap::new();
+        let mut context = PreviewContext {
+            strategy_id: id,
+            strategy_version: saved["version"].as_str().ok_or("missing version")?,
+            runner_revision: "fixture-runner",
+            plan: &plan,
+            catalog: &catalog,
+            max_budget: Dec::parse("10000")?,
+            aliases: &aliases,
+            snapshots: &snapshots,
+            accounts: &accounts,
+            fx: &fx,
+            now_ms: 100,
+            max_age_ms: 10,
+            ttl_ms: 20,
+        };
+        let request = PreviewRequest::decode(&serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "strategy_id": id,
+            "strategy_version": saved["version"],
+            "plan_hash": saved["plan_metadata"]["sha256"],
+            "runner_revision": context.runner_revision,
+            "group_key": group.key,
+            "account_aliases": leg_aliases,
+            "group_budget": "10000",
+            "mode": "paper",
+            "policy": "sequential_paper"
+        }))?)
+        .map_err(|error| format!("preview request: {error:?}"))?;
+        let reviewed = context
+            .preview(request, "fixture-preview".into())
+            .map_err(|error| format!("preview: {error:?}"))?;
+        let response = serde_json::to_value(reviewed.response())?;
+        let expected = ["-0.049", "0.66", "24.9", "0.83"];
+        let legs = response["legs"].as_array().ok_or("missing legs")?;
+        assert_eq!(legs.len(), expected.len());
+        for (leg, quantity) in legs.iter().zip(expected) {
+            assert_eq!(leg["quantity_delta"], quantity);
+        }
+        let sized = context
+            .check_start(&reviewed)
+            .map_err(|error| format!("start preflight: {error:?}"))?;
+        assert_eq!(
+            sized
+                .iter()
+                .map(|leg| leg.delta.to_canonical_string())
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        let edited_source = "# edited source";
+        let (status, edit) = send(
+            &api,
+            "PUT",
+            &path,
+            Some(json!({
+                "source": edited_source,
+                "position_plan": saved["position_plan"],
+                "expected_version": saved["version"],
+            })),
+            true,
+        );
+        assert_eq!(status, 200, "{edit}");
+        let (status, current) = send(&api, "GET", &path, None, true);
+        assert_eq!(status, 200);
+        assert_eq!(current["version"], sha256(edited_source.as_bytes()));
+        assert_ne!(saved["version"], current["version"]);
+        assert_eq!(
+            saved["plan_metadata"]["sha256"],
+            current["plan_metadata"]["sha256"]
+        );
+        context.strategy_version = current["version"]
+            .as_str()
+            .ok_or("missing current version")?;
+        assert_eq!(
+            context.check_start(&reviewed).err(),
+            Some(PreviewBlocker::Conflict)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn planned_strategy_preserves_source_and_rejects_scalar_clients() -> Result<()> {
         let api = api(Queue::new(Connection::open_in_memory()?)?)?;
         let corpus: Value = serde_json::from_str(include_str!(
@@ -935,16 +1115,72 @@ mod tests {
         );
         assert_eq!(status, 409);
         assert!(rejection.to_string().contains("position_plan"));
-        let (status, rejection) = send(
+        let backtests = format!("{path}/backtests");
+        for feed_id in ["hl-btc-1h", "missing-feed"] {
+            let (status, rejection) = send(
+                &api,
+                "POST",
+                &backtests,
+                Some(request(&detail["version"], feed_id)),
+                true,
+            );
+            assert_eq!(status, 409, "{rejection}");
+            assert!(rejection.to_string().contains("position_plan"));
+        }
+        let (_, scalar) = send(&api, "GET", "/api/strategies/breakout", None, true);
+        assert_eq!(
+            send(
+                &api,
+                "POST",
+                "/api/strategies/breakout/backtests",
+                Some(request(&scalar["version"], "missing-feed")),
+                true,
+            )
+            .0,
+            404
+        );
+        let queued: i64 =
+            api.queue
+                .db()?
+                .query_row("SELECT count(*) FROM backtests", [], |row| row.get(0))?;
+        assert_eq!(queued, 0);
+        assert_eq!(send(&api, "GET", &path, None, true), (200, detail));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_selection_cannot_enqueue_a_removed_strategy() -> Result<()> {
+        struct RemoveOnSelect<'a> {
+            api: &'a Api,
+            path: &'a str,
+        }
+
+        impl ArchiveSelector for RemoveOnSelect<'_> {
+            fn select(&self, request: &Request) -> Result<Option<Archive>> {
+                let archive = self.api.select(request)?.ok_or("missing fixture archive")?;
+                assert_eq!(send(self.api, "DELETE", self.path, None, true).0, 200);
+                Ok(Some(archive))
+            }
+        }
+
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let (status, strategy) = send(
             &api,
             "POST",
-            &format!("{path}/backtests"),
-            Some(request(&entry["version"], "hl-btc-1h")),
+            "/api/strategies",
+            Some(json!({"name": "Example", "source": "# original"})),
             true,
         );
-        assert_eq!(status, 409);
-        assert!(rejection.to_string().contains("position_plan"));
-        assert_eq!(send(&api, "GET", &path, None, true), (200, detail));
+        assert_eq!(status, 201);
+        let id = strategy["id"].as_str().ok_or("missing id")?;
+        let selector = RemoveOnSelect {
+            api: &api,
+            path: &format!("/api/strategies/{id}"),
+        };
+        let body = request(&strategy["version"], "hl-btc-1h").to_string();
+        let (status, _) = enqueue(&api.queue, id, body.as_bytes(), &selector)?;
+        assert_eq!(status, 404);
+        assert_eq!(send(&api, "GET", selector.path, None, true).0, 404);
         Ok(())
     }
 
@@ -1317,6 +1553,16 @@ mod tests {
         assert_eq!(unchanged, updated);
 
         let enqueue_path = format!("{strategy_path}/backtests");
+        let mut crafted = request(&first["version"], "hl-btc-1h");
+        crafted["mode"] = json!("real");
+        crafted["credential"] = json!("synthetic-canary-do-not-echo");
+        let (status, rejection) = send(&api, "POST", &enqueue_path, Some(crafted), true);
+        assert_eq!(status, 400);
+        assert!(
+            !rejection
+                .to_string()
+                .contains("synthetic-canary-do-not-echo")
+        );
         let mut bad = request(&first["version"], "hl-btc-1h");
         bad["end"] = json!(2 * HOUR_MS + 1);
         assert_eq!(send(&api, "POST", &enqueue_path, Some(bad), true).0, 400);

@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 import pytest
-from glitch.sandbox._events import HOUR, MS, Event
+from glitch.sandbox._events import HOUR, MS, Event, read_event
 from glitch.sandbox._snapshots import Group, Input, Observation, SettledFunding, Stream, Synchronizer
 
 SIGNAL = Stream("venue-a/BTC-USD", "candle")
@@ -86,6 +86,35 @@ def test_gap_is_local_and_recovery_requires_warmup() -> None:
     session.observe(QUOTE, quote(3 * HOUR - MS, sequence=2))
     session.observe(SIGNAL, candle(3))
     assert session.evaluate("strategy", 3 * HOUR, 3 * HOUR).decision_id is not None
+
+
+def test_shared_feed_rejects_crossed_book_and_deduplicates_per_strategy() -> None:
+    shared = Input("quote", QUOTE, HOUR, 1, HOUR)
+    second_book = Input("second_book", OPTIONAL, HOUR, 1, HOUR)
+    session = Synchronizer((group(shared, second_book, name="basket"), group(shared, name="control")))
+
+    crossed = {"kind": "quote", "time_ns": HOUR - MS, "bid": "101", "ask": "99"}
+    with pytest.raises(ValueError, match="ask at or above bid"):
+        read_event(crossed)
+    assert session.observe(OPTIONAL, quote(HOUR - MS))
+    assert session.observe(SIGNAL, candle(1))
+    for name in ("basket", "control"):
+        result = session.evaluate(name, HOUR, HOUR)
+        assert result.snapshot.inputs[1].missing == "missing"
+        assert result.decision_id is None
+
+    observed = quote(2 * HOUR - MS, sequence=2)
+    assert session.observe(QUOTE, observed)
+    assert session.observe(OPTIONAL, observed)
+    assert session.observe(SIGNAL, candle(2))
+    basket = session.evaluate("basket", 2 * HOUR, 2 * HOUR)
+    control = session.evaluate("control", 2 * HOUR, 2 * HOUR)
+    assert basket.snapshot.inputs[1].observations == control.snapshot.inputs[1].observations == (observed,)
+    assert basket.decision_id is not None
+    assert control.decision_id is not None
+    assert basket.decision_id != control.decision_id
+    for name in ("basket", "control"):
+        assert session.evaluate(name, 2 * HOUR, 2 * HOUR).reason == "duplicate_trigger"
 
 
 def test_skew_boundary_and_optional_stream_cannot_block_required_inputs() -> None:
@@ -197,11 +226,12 @@ def test_funding_stream_rejects_price_events() -> None:
         session.observe(stream, fake)
 
 
-def test_missing_candle_restarts_only_dependent_warmup() -> None:
+@pytest.mark.parametrize(("freshness", "missing"), [(0, "stale"), (HOUR, "gap")])
+def test_missing_candle_restarts_only_dependent_warmup(freshness: int, missing: str) -> None:
     secondary = Stream("venue-b/BTC-USD", "candle")
     session = Synchronizer(
         (
-            group(Input("secondary", secondary, 3 * HOUR, 2, 0)),
+            group(Input("secondary", secondary, 3 * HOUR, 2, freshness)),
             group(name="independent"),
         )
     )
@@ -223,4 +253,28 @@ def test_missing_candle_restarts_only_dependent_warmup() -> None:
             assert decision.snapshot.inputs[1].observations == (candle(hour - 1), candle(hour))
         else:
             assert decision.decision_id is None
-            assert decision.snapshot.inputs[1].missing == ("stale" if hour == 3 else "warmup")
+            assert decision.snapshot.inputs[1].missing == (missing if hour == 3 else "warmup")
+
+
+def test_optional_candle_from_previous_hour_is_not_carried_forward() -> None:
+    secondary = Stream("venue-b/BTC-USD", "candle")
+    session = Synchronizer((group(Input("secondary", secondary, HOUR, 1, HOUR, required=False)),))
+    assert session.observe(secondary, candle(1))
+    assert session.observe(SIGNAL, candle(2))
+
+    decision = session.evaluate("strategy", 2 * HOUR, 2 * HOUR)
+    assert decision.decision_id is not None
+    assert decision.snapshot.inputs[1].missing == "gap"
+    assert decision.snapshot.inputs[1].observations == ()
+
+
+def test_delayed_evaluation_uses_secondary_candles_through_the_trigger_hour() -> None:
+    secondary = Stream("venue-b/BTC-USD", "candle")
+    session = Synchronizer((group(Input("secondary", secondary, 2 * HOUR, 1, HOUR)),))
+    assert session.observe(SIGNAL, candle(1))
+    assert session.observe(secondary, candle(1))
+    assert session.observe(secondary, candle(2))
+
+    decision = session.evaluate("strategy", HOUR, 2 * HOUR)
+    assert decision.decision_id is not None
+    assert decision.snapshot.inputs[1].observations == (candle(1),)

@@ -301,3 +301,279 @@ fn aggregate_depth_can_contain_sub_cent_share_fills() {
     assert_eq!(prepared.fee_reserve(), total_fee);
     assert_eq!(prepared.cash_reserve(), d("10.5"));
 }
+
+fn observation(market: &Market) -> glitch_polymarket::MarketObservation<'_> {
+    glitch_polymarket::MarketObservation {
+        condition_id: &market.spec().condition_id,
+        source_ms: NOW,
+        active: true,
+        closed: false,
+        accepting_orders: true,
+        resolution: glitch_polymarket::ResolutionStatus::Unavailable,
+    }
+}
+
+fn binding(market: &Market) -> glitch_exec_pm::OutcomeBinding<'_> {
+    glitch_exec_pm::OutcomeBinding {
+        market,
+        network: "fixture-network",
+        account: "fixture-account",
+        token: "123",
+    }
+}
+
+fn snapshot<'a>(market: &'a Market, book: &'a Book) -> glitch_exec_pm::OutcomeSnapshot<'a> {
+    glitch_exec_pm::OutcomeSnapshot {
+        market,
+        book,
+        network: "fixture-network",
+        observation: observation(market),
+        inventory: glitch_exec_pm::ConfirmedInventory {
+            account: "fixture-account",
+            network: "fixture-network",
+            condition: &market.spec().condition_id,
+            token: book.token_id(),
+            source_ms: NOW,
+            held: d("0"),
+            sellable: d("0"),
+        },
+    }
+}
+
+#[test]
+fn guarded_prepare_pins_outcome_and_rejects_replaced_identity() {
+    use glitch_exec_pm::{OutcomeBinding, OutcomeSnapshot, prepare_outcome};
+
+    let market = market();
+    let up_book = book(&market, "123", NOW, true);
+    let down_book = book(&market, "456", NOW, true);
+    let pin = binding(&market);
+    let up = snapshot(&market, &up_book);
+    let down = snapshot(&market, &down_book);
+    assert_eq!(
+        prepare_outcome(pin, Some(up), order(), limits(), NOW)
+            .unwrap()
+            .token_id(),
+        "123"
+    );
+    let down_order = Order {
+        outcome: Side::Down,
+        ..order()
+    };
+    assert_eq!(
+        prepare_outcome(
+            OutcomeBinding {
+                token: "456",
+                ..pin
+            },
+            Some(down),
+            down_order,
+            limits(),
+            NOW
+        )
+        .unwrap()
+        .token_id(),
+        "456"
+    );
+    assert_eq!(
+        prepare_outcome(pin, Some(down), down_order, limits(), NOW).unwrap_err(),
+        PrepareError::Outcome
+    );
+
+    let mut changed_spec = market.spec().clone();
+    changed_spec.condition_id = format!("0x{}", "c".repeat(64));
+    let changed = Market::new(changed_spec).unwrap();
+    let changed_book = book(&changed, "123", NOW, true);
+    for observed in [
+        snapshot(&changed, &changed_book),
+        OutcomeSnapshot {
+            network: "other-network",
+            ..up
+        },
+    ] {
+        assert_eq!(
+            prepare_outcome(pin, Some(observed), order(), limits(), NOW).unwrap_err(),
+            PrepareError::Outcome
+        );
+    }
+}
+
+#[test]
+fn guarded_prepare_reuses_existing_order_constraints() {
+    use glitch_exec_pm::prepare_outcome;
+
+    let market = market();
+    let book = book(&market, "123", NOW, true);
+    let pin = binding(&market);
+    let observed = Some(snapshot(&market, &book));
+    for rejected in [
+        Order {
+            limit_price: d("0"),
+            ..order()
+        },
+        Order {
+            limit_price: d("1"),
+            ..order()
+        },
+        Order {
+            limit_price: d("0.5101"),
+            ..order()
+        },
+        Order {
+            shares: d("1.001"),
+            ..order()
+        },
+        Order {
+            shares: d("0.99"),
+            ..order()
+        },
+    ] {
+        assert_eq!(
+            prepare_outcome(pin, observed, rejected, limits(), NOW).unwrap_err(),
+            PrepareError::Precision
+        );
+    }
+    let low_fee_ceiling = Limits {
+        max_fee_rate: d("0.06"),
+        ..limits()
+    };
+    assert_eq!(
+        prepare_outcome(pin, observed, order(), low_fee_ceiling, NOW).unwrap_err(),
+        PrepareError::FeeCeiling
+    );
+}
+
+#[test]
+fn guarded_prepare_blocks_unavailable_and_closed_market_data() {
+    use glitch_exec_pm::{OutcomeSnapshot, prepare_outcome};
+
+    let market = market();
+    let book = book(&market, "123", NOW, true);
+    let snapshot = snapshot(&market, &book);
+    let pin = binding(&market);
+    assert_eq!(
+        prepare_outcome(pin, None, order(), limits(), NOW).unwrap_err(),
+        PrepareError::Unavailable
+    );
+    for observed in [
+        glitch_polymarket::MarketObservation {
+            accepting_orders: false,
+            ..snapshot.observation
+        },
+        glitch_polymarket::MarketObservation {
+            source_ms: NOW - 2_001,
+            ..snapshot.observation
+        },
+    ] {
+        assert!(
+            prepare_outcome(
+                pin,
+                Some(OutcomeSnapshot {
+                    observation: observed,
+                    ..snapshot
+                }),
+                order(),
+                limits(),
+                NOW,
+            )
+            .is_err()
+        );
+    }
+    assert!(prepare_outcome(pin, Some(snapshot), order(), limits(), 300_000).is_err());
+}
+
+#[test]
+fn guarded_prepare_checks_scoped_inventory_and_existing_buy_exposure() {
+    use glitch_exec_pm::{ConfirmedInventory, OutcomeSnapshot, prepare_outcome};
+
+    let market = market();
+    let book = book(&market, "123", NOW, true);
+    let snapshot = snapshot(&market, &book);
+    let pin = binding(&market);
+    let sell = Order {
+        direction: Direction::Sell,
+        limit_price: d("0.4"),
+        ..order()
+    };
+    let confirmed = ConfirmedInventory {
+        held: d("2"),
+        sellable: d("2"),
+        ..snapshot.inventory
+    };
+    assert!(
+        prepare_outcome(
+            pin,
+            Some(OutcomeSnapshot {
+                inventory: confirmed,
+                ..snapshot
+            }),
+            sell,
+            limits(),
+            NOW,
+        )
+        .is_ok()
+    );
+    for inventory in [
+        ConfirmedInventory {
+            account: "other-account",
+            ..confirmed
+        },
+        ConfirmedInventory {
+            network: "other-network",
+            ..confirmed
+        },
+        ConfirmedInventory {
+            condition: "other-condition",
+            ..confirmed
+        },
+        ConfirmedInventory {
+            token: "456",
+            ..confirmed
+        },
+        ConfirmedInventory {
+            source_ms: NOW + 1,
+            ..confirmed
+        },
+        ConfirmedInventory {
+            sellable: d("1.99"),
+            ..confirmed
+        },
+        ConfirmedInventory {
+            sellable: d("2.01"),
+            ..confirmed
+        },
+        ConfirmedInventory {
+            held: d("NaN"),
+            ..confirmed
+        },
+    ] {
+        assert_eq!(
+            prepare_outcome(
+                pin,
+                Some(OutcomeSnapshot {
+                    inventory,
+                    ..snapshot
+                }),
+                sell,
+                limits(),
+                NOW
+            )
+            .unwrap_err(),
+            PrepareError::Inventory
+        );
+    }
+    assert_eq!(
+        prepare_outcome(
+            pin,
+            Some(OutcomeSnapshot {
+                inventory: confirmed,
+                ..snapshot
+            }),
+            order(),
+            limits(),
+            NOW
+        )
+        .unwrap_err(),
+        PrepareError::ShareCap
+    );
+}
