@@ -11,14 +11,31 @@ from glitch.sandbox._container import InvalidSignals, _exchange, _job, _verify_r
 from glitch.sandbox._protocol import read_frame
 
 
-def test_job_rejects_malformed_input_without_running_worker() -> None:
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'["draft", [], [], null]',
+        b'["draft", [1], []]',
+        b'["draft", [1], [], null, ["BTC", "venue"], null]',
+        b'["draft", "bar", [], null]',
+        b'[{"draft": 1}, [1], [], null]',
+        b'["draft", [1], {}, null]',
+        b'{"draft": 0, "bar": 0, "funding": 0, "params": 0}',
+    ],
+)
+def test_job_rejects_malformed_input_without_running_worker(body: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    from glitch.sandbox import _container
+
+    def unexpected_worker(*args: object) -> bytes:
+        pytest.fail("malformed request reached the worker")
+
+    monkeypatch.setattr(_container, "_evaluate", unexpected_worker)
     client, runner = socket.socketpair()
 
     def check() -> None:
         assert monotonic() < deadline
 
     with client, runner:
-        body = b'["draft", [], [], null]'
         os.write(client.fileno(), struct.pack("!I", len(body)) + body)
         _job(runner)
         deadline = monotonic() + 1
@@ -38,6 +55,39 @@ def test_exchange_rejects_extra_worker_bytes() -> None:
     ) as worker:
         with pytest.raises(InvalidSignals):
             _exchange(worker, b"input", 2, check)
+
+
+@pytest.mark.parametrize(
+    ("worker_output", "status", "reply"),
+    [(b"S\x01", 0, b"S\x01"), (b"S", 0, b"E"), (b"S", 7, b"E"), (b"S\x01", 7, b"E")],
+)
+def test_job_publishes_only_complete_successful_worker_output(
+    worker_output: bytes, status: int, reply: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = subprocess.Popen
+
+    def fixture_worker(_command: list[str], **_kwargs: object) -> subprocess.Popen[bytes]:
+        script = f"import os; os.read(0, 4096); os.write(1, {worker_output!r}); os._exit({status})"
+        return launch(
+            [sys.executable, "-I", "-S", "-B", "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={},
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", fixture_worker)
+    client, runner = socket.socketpair()
+
+    def check() -> None:
+        assert monotonic() < deadline
+
+    with client, runner:
+        body = b'["draft", [1], [], null]'
+        os.write(client.fileno(), struct.pack("!I", len(body)) + body)
+        _job(runner)
+        deadline = monotonic() + 1
+        assert read_frame(client, 2, check) == reply
 
 
 @pytest.fixture
