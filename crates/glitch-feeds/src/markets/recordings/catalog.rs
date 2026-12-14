@@ -135,8 +135,18 @@ fn discover(
     Ok((row, latest))
 }
 
-fn at_size(latest: &Observations, size: Dec) -> Result<Value> {
+fn at_size(latest: &Observations, size: Dec, now: i64) -> Result<Value> {
     let mut result = serde_json::Map::new();
+    let source = latest
+        .get("book")
+        .or_else(|| latest.get("pool"))
+        .ok_or("no quote source")?;
+    let time = source["source_time_ms"]
+        .as_i64()
+        .ok_or("missing quote clock")?;
+    result.insert("source_time_ms".into(), json!(time));
+    result.insert("age_ms".into(), json!(now - time));
+    result.insert("sequence".into(), source["sequence"].clone());
     result.insert("size".into(), json!(text(size)));
     for (direction, levels, side) in [("buy", "asks", "ask"), ("sell", "bids", "bid")] {
         let quote_at_size = if let Some(book) = latest.get("book") {
@@ -268,7 +278,7 @@ pub(crate) fn route(sources: &Sources, query: &str, now: i64) -> Result<Response
         {
             return Ok(error(409, &reason.to_string()));
         }
-        let quote = size.map(|size| at_size(data, size)).transpose()?;
+        let quote = size.map(|size| at_size(data, size, now)).transpose()?;
         return Ok((
             200,
             json!({"revision":revision,"instrument":row,"observations":data,"quote_at_size":quote}),

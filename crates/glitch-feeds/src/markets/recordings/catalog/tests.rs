@@ -35,7 +35,7 @@ fn conformance() {
                 && !row.operations.contains(&Operation::PaperModeling)
         );
         assert_eq!(latest["book"]["sequence"], "9");
-        let quote = at_size(&latest, recording_price("2").unwrap()).unwrap();
+        let quote = at_size(&latest, recording_price("2").unwrap(), 1000).unwrap();
         assert_eq!(quote["buy"]["price"], "10.50000000");
         assert_eq!(quote["sell"]["price"], "9.00000000");
         assert_eq!(
@@ -73,7 +73,7 @@ fn conformance() {
             row.operations.contains(&Operation::Funding),
             venue == "hyperliquid"
         );
-        sources.streams.set(venue, symbol, health);
+        sources.streams.set(venue, symbol, health.clone());
         let page = route(&sources, &format!("venue={venue}&base=BTC"), 1000)
             .unwrap()
             .1;
@@ -100,6 +100,30 @@ fn conformance() {
         );
         let response = route(&sources, &format!("id={id}&size=2"), 1000).unwrap().1;
         assert_eq!(response["quote_at_size"], quote);
+        assert_eq!(quote["source_time_ms"], 999);
+        assert_eq!(quote["age_ms"], 1);
+        assert_eq!(quote["sequence"], "9");
+        let book: Record = serde_json::from_value(json!({
+            "received_ms":1010,"venue_ms":1009,
+            "event":{"kind":"book","bids":[{"price":"9","size":"2"}],"asks":[{"price":"12","size":"2"}]}
+        })).unwrap();
+        let mut changed = health.clone();
+        changed.observe(&book, 20, Some(10), None).unwrap();
+        sources.streams.set(venue, symbol, changed);
+        let (status, next) = route(
+            &sources,
+            &format!("id={id}&size=2&revision={revision}"),
+            1020,
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{venue} {next}");
+        assert_eq!(next["revision"], revision);
+        let next = &next["quote_at_size"];
+        assert_eq!(next["buy"]["price"], "12.00000000");
+        assert_eq!(next["source_time_ms"], 1009);
+        assert_eq!(next["age_ms"], 11);
+        assert_eq!(next["sequence"], "10");
+        sources.streams.set(venue, symbol, health);
     }
     sources.streams.set(
         "binance",
@@ -191,9 +215,10 @@ fn pool_is_a_signal_only() {
             && !row.operations.contains(&Operation::MarketOrder)
             && !row.operations.contains(&Operation::PaperModeling)
     );
+    assert_eq!(row.trading_state, TradingState::Disabled);
     assert_eq!(row.pool.unwrap().base_decimals, 18);
     assert_eq!(
-        at_size(&latest, recording_price("1").unwrap()).unwrap()["buy"]["impact_bps"],
+        at_size(&latest, recording_price("1").unwrap(), 1000).unwrap()["buy"]["impact_bps"],
         "1000.000000"
     );
 }

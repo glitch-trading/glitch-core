@@ -227,10 +227,21 @@ impl Pair {
     fn build(id: &str, listings: Vec<Listing>) -> Result<Self> {
         let mut venues: Vec<Venue> = Vec::with_capacity(listings.len());
         for listing in &listings {
-            let siblings = || listings.iter().filter(|item| item.source == listing.source);
+            let spot_alias =
+                |item: &Listing| item.source == "binance" && item.symbol.ends_with("-SPOT");
+            let siblings = || {
+                listings
+                    .iter()
+                    .filter(|item| item.source == listing.source && !spot_alias(item))
+            };
             let count = siblings().count();
             let (venue_id, name) = if let Some(pool) = &listing.pool {
                 (listing.symbol.clone(), pool.name.clone())
+            } else if spot_alias(listing) {
+                (
+                    format!("binance-{}-spot", listing.quote.to_ascii_lowercase()),
+                    format!("{} Spot {}", listing.display, listing.quote),
+                )
             } else if count == 1 {
                 (listing.source.clone(), listing.display.to_owned())
             } else if distinct(siblings().map(|item| item.quote), count) {
@@ -246,21 +257,6 @@ impl Pair {
             } else if distinct(siblings().map(|item| item.instrument), count) {
                 (
                     format!("{}-{}", listing.source, listing.instrument.suffix()),
-                    format!(
-                        "{} {} {}",
-                        listing.display,
-                        listing.instrument.label(),
-                        listing.quote
-                    ),
-                )
-            } else if distinct(siblings().map(|item| (item.quote, item.instrument)), count) {
-                (
-                    format!(
-                        "{}-{}-{}",
-                        listing.source,
-                        listing.quote.to_ascii_lowercase(),
-                        listing.instrument.suffix()
-                    ),
                     format!(
                         "{} {} {}",
                         listing.display,

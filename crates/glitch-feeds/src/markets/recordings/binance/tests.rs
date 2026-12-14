@@ -22,6 +22,14 @@ fn trade(payload: &str) -> Value {
 fn run(instrument: &str, observations: Vec<Value>) -> Vec<Value> {
     let dir = tempfile::tempdir().unwrap();
     let mut sources = Sources::load(None).unwrap();
+    if instrument == "SOLUSDT-SPOT" {
+        sources
+            .venues
+            .get_mut("binance")
+            .unwrap()
+            .instruments
+            .push(instrument.into());
+    }
     sources.recording.depth = 1;
     let capture = observations
         .into_iter()
@@ -150,4 +158,18 @@ fn rejects_bad_capture_envelopes_without_appending_a_partial_batch() {
     let input = format!("{start}\n{earlier}");
     assert!(import(dir.path(), &sources, "BTCUSDC", NOW, input.as_bytes()).is_err());
     assert!(!dir.path().join(super::super::ARCHIVE).exists());
+}
+
+#[test]
+fn spot_alias_import_accepts_native_trade() {
+    let rows = run(
+        "SOLUSDT-SPOT",
+        vec![
+            start(),
+            trade(
+                r#"{"e":"trade","s":"SOLUSDT","t":2,"p":"10","q":"1","T":1767225600200,"m":true}"#,
+            ),
+        ],
+    );
+    assert_eq!(rows[1]["kind"], "trade");
 }

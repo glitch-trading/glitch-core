@@ -363,11 +363,6 @@ fn main() -> Result<()> {
         news,
         live_sources: Some(live_sources),
     });
-    let _subscriptions = api
-        .live_sources
-        .as_ref()
-        .map(|sources| recordings::stream::start(&api.root, sources))
-        .transpose()?;
     for index in 0..options.workers {
         let api = Arc::clone(&api);
         let database = PathBuf::from(&database);
@@ -418,13 +413,26 @@ fn main() -> Result<()> {
                 }
             })?,
     );
-    http::serve(
-        &api,
-        listener,
-        &options.allowed_hosts,
-        options.proxy_token,
-        bundle.as_ref(),
-    )
+    serve_with_streams(&api.root, api.live_sources.as_ref(), || {
+        http::serve(
+            &api,
+            listener,
+            &options.allowed_hosts,
+            options.proxy_token,
+            bundle.as_ref(),
+        )
+    })
+}
+
+fn serve_with_streams(
+    root: &Path,
+    sources: Option<&markets::recordings::Sources>,
+    serve: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let _subscriptions = sources
+        .map(|sources| markets::recordings::stream::start(root, sources))
+        .transpose()?;
+    serve()
 }
 
 pub(crate) fn lock_archive_root(root: &Path) -> Result<fs::File> {

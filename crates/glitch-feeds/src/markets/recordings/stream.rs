@@ -75,7 +75,10 @@ impl LiveCandle {
         let Some(time) = record.venue_ms else {
             return Ok(());
         };
-        if time < 0 || time > record.received_ms {
+        if time > record.received_ms {
+            return Ok(());
+        }
+        if time < 0 {
             return Err("invalid candle clock".into());
         }
         let interval = crate::markets::MINUTE;
@@ -139,28 +142,42 @@ pub(crate) struct Registry {
     subscriptions: Arc<Mutex<Subscriptions>>,
 }
 
-type Subscriptions = BTreeMap<(String, String), std::sync::Weak<tokio::sync::oneshot::Sender<()>>>;
+type Subscriptions = BTreeMap<(String, String), Arc<Mutex<Option<Running>>>>;
 type Subscription = Arc<tokio::sync::oneshot::Sender<()>>;
+
+struct Running {
+    handle: std::sync::Weak<tokio::sync::oneshot::Sender<()>>,
+    worker: thread::JoinHandle<()>,
+}
 
 impl Registry {
     fn subscribe(
         &self,
         venue: &str,
         instrument: &str,
-        open: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> crate::Result<()>,
+        open: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> crate::Result<thread::JoinHandle<()>>,
     ) -> crate::Result<Subscription> {
-        let mut subscriptions = self
+        let slot = self
             .subscriptions
             .lock()
-            .map_err(|_| "subscription lock poisoned")?;
-        let key = (venue.to_owned(), instrument.to_owned());
-        if let Some(handle) = subscriptions.get(&key).and_then(std::sync::Weak::upgrade) {
+            .map_err(|_| "subscription lock poisoned")?
+            .entry((venue.to_owned(), instrument.to_owned()))
+            .or_default()
+            .clone();
+        let mut running = slot.lock().map_err(|_| "capture lock poisoned")?;
+        if let Some(handle) = running.as_ref().and_then(|old| old.handle.upgrade()) {
             return Ok(handle);
         }
+        if let Some(old) = running.take() {
+            old.worker.join().map_err(|_| "previous capture panicked")?;
+        }
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        open(receiver)?;
+        let worker = open(receiver)?;
         let handle = Arc::new(sender);
-        subscriptions.insert(key, Arc::downgrade(&handle));
+        *running = Some(Running {
+            handle: Arc::downgrade(&handle),
+            worker,
+        });
         Ok(handle)
     }
 
@@ -993,38 +1010,35 @@ pub(crate) fn start(root: &Path, sources: &Sources) -> crate::Result<Vec<Subscri
             subscriptions.push(sources.streams.subscribe(venue, instrument, |stopped| {
                 let (root, sources) = (root.to_path_buf(), sources.clone());
                 let (venue, instrument) = (venue.clone(), instrument.clone());
-                drop(
-                    thread::Builder::new()
-                        .name(format!("live-{venue}-{instrument}"))
-                        .spawn(move || {
-                            let result = (|| -> crate::Result<Health> {
-                                let capture = Capture::new(&root, &sources, &venue, &instrument)?;
-                                tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()?
-                                    .block_on(capture.run(
-                                        public_client,
-                                        async {
-                                            drop(stopped.await);
-                                        },
-                                        None,
-                                    ))
-                            })();
-                            if let Err(error) = result {
-                                eprintln!("live stream {venue}/{instrument} stopped: {error}");
-                                sources.streams.set(
-                                    &venue,
-                                    &instrument,
-                                    Health {
-                                        state: "blocked",
-                                        blocked_reason: Some("stream_error"),
-                                        ..Health::default()
+                Ok(thread::Builder::new()
+                    .name(format!("live-{venue}-{instrument}"))
+                    .spawn(move || {
+                        let result = (|| -> crate::Result<Health> {
+                            let capture = Capture::new(&root, &sources, &venue, &instrument)?;
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()?
+                                .block_on(capture.run(
+                                    public_client,
+                                    async {
+                                        drop(stopped.await);
                                     },
-                                );
-                            }
-                        })?,
-                );
-                Ok(())
+                                    None,
+                                ))
+                        })();
+                        if let Err(error) = result {
+                            eprintln!("live stream {venue}/{instrument} stopped: {error}");
+                            sources.streams.set(
+                                &venue,
+                                &instrument,
+                                Health {
+                                    state: "blocked",
+                                    blocked_reason: Some("stream_error"),
+                                    ..Health::default()
+                                },
+                            );
+                        }
+                    })?)
             })?);
         }
     }

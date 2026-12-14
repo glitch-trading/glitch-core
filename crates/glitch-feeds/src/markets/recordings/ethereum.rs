@@ -371,6 +371,16 @@ impl Writer<'_> {
 
     fn write(&mut self, batches: Vec<Batch>, received_ms: i64) -> Result<()> {
         for batch in batches {
+            let mut health = self
+                .health
+                .get(batch.pool)
+                .ok_or("unknown pool stream")?
+                .clone();
+            for record in &batch.records {
+                if record.kind() == "pool" {
+                    health.observe(record, self.sources.recording.depth, None, None)?;
+                }
+            }
             let mut lines = Vec::new();
             for record in &batch.records {
                 let mut line = Vec::new();
@@ -382,15 +392,6 @@ impl Writer<'_> {
                 lines.extend(line);
             }
             self.append(batch.pool, received_ms, &lines)?;
-            let health = self
-                .health
-                .get_mut(batch.pool)
-                .ok_or("unknown pool stream")?;
-            for record in &batch.records {
-                if record.kind() == "pool" {
-                    health.observe(record, self.sources.recording.depth, None, None)?;
-                }
-            }
             health.state = "live";
             health.last_error = None;
             health.last_message_ms = Some(received_ms);
@@ -401,6 +402,10 @@ impl Writer<'_> {
                 .iter()
                 .filter(|record| record.kind() == "book")
                 .count();
+            *self
+                .health
+                .get_mut(batch.pool)
+                .ok_or("unknown pool stream")? = health;
             self.publish(batch.pool);
         }
         Ok(())

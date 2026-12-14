@@ -209,14 +209,11 @@ impl Pin {
             .collect()
     }
 
-    async fn refresh(&self, client: &reqwest::Client) -> Result<Snapshot> {
-        let raw = get(
-            client,
-            &format!(
-                "https://gamma-api.polymarket.com/markets/slug/{}",
-                self.validate()?
-            ),
-        )
+    async fn refresh(&self, fetch: &impl AsyncFn(&str) -> Result<Vec<u8>>) -> Result<Snapshot> {
+        let raw = fetch(&format!(
+            "https://gamma-api.polymarket.com/markets/slug/{}",
+            self.validate()?
+        ))
         .await?;
         let received_ms = now_ms()?;
         let mut snapshot = Snapshot {
@@ -231,10 +228,9 @@ impl Pin {
                     ..
                 } = &row.id.product
             {
-                let raw = get(
-                    client,
-                    &format!("https://clob.polymarket.com/book?token_id={token}"),
-                )
+                let raw = fetch(&format!(
+                    "https://clob.polymarket.com/book?token_id={token}"
+                ))
                 .await?;
                 observations.insert("book", book(&mut row, &raw, now_ms()?)?);
             }
@@ -305,8 +301,10 @@ struct Denied;
 
 async fn get(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
     let mut response = client.get(url).send().await?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(Denied.into());
+    match response.status().as_u16() {
+        200 => {}
+        403 | 429 | 451 => return Err(Denied.into()),
+        _ => return Err("prediction source unavailable".into()),
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -327,13 +325,36 @@ fn deny_provider(pins: &[Pin]) {
     }
 }
 
-pub(in crate::markets::recordings) fn start(sources: &Sources) -> Result<()> {
-    let pins: Vec<_> = sources
+async fn poll(pins: &[Pin], fetch: impl AsyncFn(&str) -> Result<Vec<u8>>) {
+    loop {
+        for pin in pins {
+            match pin.refresh(&fetch).await {
+                Ok(snapshot) => pin.publish(snapshot),
+                Err(error) if error.is::<Denied>() => {
+                    deny_provider(pins);
+                    return;
+                }
+                Err(_) => pin.publish(Snapshot {
+                    reason: Some("invalid_or_unavailable_market"),
+                    ..Default::default()
+                }),
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
+
+fn confirmed(sources: &Sources) -> Vec<Pin> {
+    sources
         .outcomes
         .iter()
         .filter(|pin| pin.access_confirmed)
         .cloned()
-        .collect();
+        .collect()
+}
+
+pub(in crate::markets::recordings) fn start(sources: &Sources) -> Result<()> {
+    let pins = confirmed(sources);
     if pins.is_empty() {
         return Ok(());
     }
@@ -345,24 +366,7 @@ pub(in crate::markets::recordings) fn start(sources: &Sources) -> Result<()> {
         std::thread::Builder::new()
             .name("outcome-books".into())
             .spawn(move || {
-                runtime.block_on(async {
-                    loop {
-                        for pin in &pins {
-                            match pin.refresh(&client).await {
-                                Ok(snapshot) => pin.publish(snapshot),
-                                Err(error) if error.is::<Denied>() => {
-                                    deny_provider(&pins);
-                                    return;
-                                }
-                                Err(_) => pin.publish(Snapshot {
-                                    reason: Some("invalid_or_unavailable_market"),
-                                    ..Default::default()
-                                }),
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_secs(15)).await;
-                    }
-                })
+                runtime.block_on(poll(&pins, async |url: &str| get(&client, url).await))
             })?,
     );
     Ok(())
@@ -399,6 +403,7 @@ mod tests {
         );
         for (field, raw) in [
             ("conditionId", "other"),
+            ("clobTokenIds", "[\"33\",\"11\"]"),
             ("description", "changed"),
             ("clobTokenIds", "[\"22\",\"12\"]"),
             ("outcomes", "[\"No\",\"Up\"]"),
@@ -495,5 +500,110 @@ mod tests {
             assert_eq!(row.source_state, Some(state));
             assert!(book(&mut row, depth.to_string().as_bytes(), 1000).is_err());
         }
+    }
+
+    async fn response(status: u16, length: usize) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(socket.read(&mut [0; 1024]).await.unwrap() > 0);
+            socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            socket.write_all(&vec![b'x'; length]).await.unwrap();
+        };
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let (result, ()) = tokio::join!(get(&client, &url), server);
+        result
+    }
+
+    #[tokio::test]
+    async fn denial_stops_polling_all_pins_but_transient_errors_do_not() {
+        for status in [403, 429, 451, 404, 500] {
+            let pins = [fixture().0, fixture().0];
+            let calls = std::cell::Cell::new(0);
+            let fetch = async |_: &str| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    return response(status, 0).await;
+                }
+                assert_eq!(
+                    pins[0].snapshot().reason,
+                    Some("invalid_or_unavailable_market")
+                );
+                response(451, 0).await
+            };
+            tokio::time::timeout(Duration::from_secs(3), poll(&pins, fetch))
+                .await
+                .unwrap();
+            assert_eq!(calls.get(), if matches!(status, 404 | 500) { 2 } else { 1 });
+            for pin in pins {
+                assert!(
+                    pin.listings(1000)
+                        .iter()
+                        .all(|(row, _)| row.source_state == Some("provider_unavailable"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn response_limit_includes_exactly_256_kib() {
+        let limit = 256 * 1024;
+        assert_eq!(response(200, limit).await.unwrap().len(), limit);
+        assert_eq!(
+            response(200, limit + 1).await.unwrap_err().to_string(),
+            "oversized prediction response"
+        );
+    }
+
+    #[test]
+    fn loading_validates_ids_and_only_confirmed_pins_are_polled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sources.toml");
+        let template = include_str!("../../../../../../config/live-sources.toml");
+        let pin = fixture().0;
+        let config = format!(
+            r#"{template}
+[[outcomes]]
+base="BTC"
+condition_id="{}"
+slug="btc-updown-5m-1"
+up_token="11"
+down_token="22"
+expiry_ms=100000
+rules_sha256="{}"
+"#,
+            pin.condition_id, pin.rules_sha256
+        );
+        std::fs::write(&path, &config).unwrap();
+        assert!(confirmed(&Sources::load(Some(&path)).unwrap()).is_empty());
+        std::fs::write(&path, format!("{config}access_confirmed=true")).unwrap();
+        assert_eq!(confirmed(&Sources::load(Some(&path)).unwrap()).len(), 1);
+        std::fs::write(&path, config.replace("\"22\"", "\"bad\"")).unwrap();
+        assert!(Sources::load(Some(&path)).is_err());
+    }
+
+    #[test]
+    fn expiry_revokes_published_quotes_and_rejects_new_books() {
+        let (pin, market, mut depth) = fixture();
+        depth["timestamp"] = json!("99999");
+        let mut row = pin
+            .resolve(market.to_string().as_bytes(), 99999)
+            .unwrap()
+            .remove(0);
+        let raw = depth.to_string();
+        assert!(book(&mut row, raw.as_bytes(), 100000).is_err());
+        let view = book(&mut row, raw.as_bytes(), 99999).unwrap();
+        pin.publish(Snapshot {
+            rows: vec![(row, Observations::from([("book", view)]))],
+            received_ms: 99999,
+            reason: None,
+        });
+        assert!(pin.listings(99999)[0].1.contains_key("book"));
+        let (row, data) = pin.listings(100000).remove(0);
+        assert_eq!(row.source_state, Some("expired"));
+        assert_eq!(row.operations, vec![Operation::Discovery]);
+        assert!(data.is_empty());
     }
 }

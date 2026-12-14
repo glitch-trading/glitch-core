@@ -410,3 +410,54 @@ fn recorded_pools_serve_markets_as_amm_venues() {
     assert_eq!(pool["status"], "ok");
     assert_eq!(pool["bids"].as_array().unwrap().len(), 5);
 }
+
+#[test]
+fn pool_gap_requires_new_observation_and_invalid_batches_never_reach_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sources = load(root, &config()).unwrap();
+    let mut chain = MockChain::linked(100, 101);
+    let now = now_ms().unwrap();
+    for (height, block) in &mut chain.blocks {
+        block.2 = now as u64 / 1000 - 3 - (101 - height) * 12;
+    }
+    let mut batches = |now| {
+        new_poller()
+            .cycle(&mut |request| chain.rpc(request), now)
+            .unwrap()
+    };
+    let mut writer = Writer {
+        root,
+        sources: &sources,
+        ids: vec!["uniswap-v2".into(), "uniswap-v3-5bps".into()],
+        health: vec![Health::default(); 2],
+    };
+    let mut invalid = batches(now);
+    for record in &mut invalid[0].records {
+        if let Event::Pool { price, .. } = &mut record.event {
+            *price = "0".into();
+        }
+    }
+    assert!(writer.write(invalid, now).is_err());
+    assert!(!root.join(super::super::ARCHIVE).exists());
+    writer.write(batches(now), now).unwrap();
+    let route = |q: &str| super::super::catalog::route(&sources, q, now_ms().unwrap()).unwrap();
+    let page = route("venue=ethereum").1;
+    let row = page["instruments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["pool"]["pool_id"] == "uniswap-v2")
+        .unwrap();
+    let id = row["canonical_id"].as_str().unwrap();
+    let quote = || route(&format!("id={id}&size=1")).0;
+    assert_eq!(quote(), 200);
+    writer
+        .interrupt(&[true, false], GapReason::Disconnect, Some("disconnect"))
+        .unwrap();
+    assert!(writer.health[0].latest.is_empty());
+    assert_eq!(quote(), 409);
+    let now = now_ms().unwrap();
+    writer.write(batches(now), now).unwrap();
+    assert_eq!(quote(), 200);
+}
