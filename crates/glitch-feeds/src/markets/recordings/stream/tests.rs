@@ -418,6 +418,59 @@ fn hyperliquid_book(coin: &str) -> Value {
 }
 
 #[tokio::test]
+async fn trade_only_reconnect_does_not_restore_live_book_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = Sources::load(None).unwrap();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("ws://{}/stream", listener.local_addr().unwrap());
+    let capture = Capture::new(dir.path(), &sources, "hyperliquid", "BTC").unwrap();
+    let collect = capture.run(
+        |_, limit| client(&endpoint, limit),
+        std::future::pending(),
+        Some(2),
+    );
+    let serve = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_, mut first) = ServerBuilder::new().accept(stream).await.unwrap();
+        for _ in 0..3 {
+            first.next().await.unwrap().unwrap();
+        }
+        first
+            .send(Message::text(hyperliquid_book("BTC").to_string()))
+            .await
+            .unwrap();
+        first
+            .send(Message::text(hyperliquid_book("ETH").to_string()))
+            .await
+            .unwrap();
+        assert!(first.next().await.unwrap().unwrap().is_close());
+        first.flush().await.unwrap();
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_, mut second) = ServerBuilder::new().accept(stream).await.unwrap();
+        for _ in 0..3 {
+            second.next().await.unwrap().unwrap();
+        }
+        let trade = json!({"channel":"trades","data":[{"coin":"BTC","time":1_767_225_600_200_i64,
+            "tid":1,"side":"B","px":"10","sz":"1"}]});
+        second.send(Message::text(trade.to_string())).await.unwrap();
+        second.close().await.unwrap();
+    };
+    let (health, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(collect, serve)
+    })
+    .await
+    .unwrap();
+    let health = health.unwrap();
+    assert_eq!(health.state, "budget_exhausted");
+    assert_eq!(health.reconnect_count, 1);
+    assert_eq!(health.books, 1);
+    assert_eq!(health.records, 2);
+}
+
+#[tokio::test]
 async fn probe_passes_on_the_first_decoded_book() {
     let ack = json!({"channel": "subscriptionResponse", "data": {}});
     let checks = run_probe(
