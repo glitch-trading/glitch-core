@@ -48,6 +48,8 @@ pub(super) static APPEND: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct Health {
+    #[serde(skip)]
+    pub(super) latest: BTreeMap<&'static str, Arc<serde_json::Map<String, serde_json::Value>>>,
     pub(super) state: &'static str,
     pub(super) blocked_reason: Option<&'static str>,
     pub(super) last_error: Option<&'static str>,
@@ -59,7 +61,60 @@ pub(crate) struct Health {
     pub(super) books: usize,
 }
 
+#[derive(Default)]
+struct LiveCandle {
+    first_bucket: Option<i64>,
+    current: Option<crate::markets::Candle>,
+}
+
+impl LiveCandle {
+    fn trade(&mut self, record: &Record, health: &mut Health) -> crate::Result<()> {
+        let super::Event::Trade { price, size, .. } = &record.event else {
+            return Ok(());
+        };
+        let Some(time) = record.venue_ms else {
+            return Ok(());
+        };
+        if time < 0 || time > record.received_ms {
+            return Err("invalid candle clock".into());
+        }
+        let interval = crate::markets::MINUTE;
+        let start = time.div_euclid(interval) * interval;
+        if start <= *self.first_bucket.get_or_insert(start) {
+            return Ok(());
+        }
+        let level = super::recording_level(price, size)?;
+        if let Some(candle) = &mut self.current {
+            if candle.start == start {
+                return candle.add(time, level);
+            }
+            let serde_json::Value::Object(mut view) = candle.view(interval) else {
+                return Err("invalid candle".into());
+            };
+            view.insert("received_ms".into(), json!(record.received_ms));
+            view.insert("time_basis".into(), json!("venue"));
+            health.latest.insert("candle", Arc::new(view));
+        }
+        self.current = Some(crate::markets::Candle::new(start, time, level));
+        Ok(())
+    }
+}
+
 impl Health {
+    pub(super) fn observe(
+        &mut self,
+        record: &Record,
+        depth: usize,
+        sequence: Option<u64>,
+        source_time: Option<&str>,
+    ) -> crate::Result<()> {
+        let mut view = record.view(depth)?;
+        view.insert("sequence".into(), json!(sequence.map(|n| n.to_string())));
+        view.insert("source_timestamp".into(), json!(source_time));
+        self.latest.insert(record.kind(), Arc::new(view));
+        Ok(())
+    }
+
     pub(crate) fn completed(&self) -> bool {
         self.state == "stopped" && self.books > 0
     }
@@ -67,9 +122,9 @@ impl Health {
 
 #[derive(Serialize)]
 pub(super) struct StreamHealth {
-    instrument: String,
+    pub(super) instrument: String,
     #[serde(flatten)]
-    health: Health,
+    pub(super) health: Health,
 }
 
 impl StreamHealth {
@@ -79,11 +134,38 @@ impl StreamHealth {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Registry(Arc<Mutex<BTreeMap<(String, String), Health>>>);
+pub(crate) struct Registry {
+    health: Arc<Mutex<BTreeMap<(String, String), Health>>>,
+    subscriptions: Arc<Mutex<Subscriptions>>,
+}
+
+type Subscriptions = BTreeMap<(String, String), std::sync::Weak<tokio::sync::oneshot::Sender<()>>>;
+type Subscription = Arc<tokio::sync::oneshot::Sender<()>>;
 
 impl Registry {
+    fn subscribe(
+        &self,
+        venue: &str,
+        instrument: &str,
+        open: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> crate::Result<()>,
+    ) -> crate::Result<Subscription> {
+        let mut subscriptions = self
+            .subscriptions
+            .lock()
+            .map_err(|_| "subscription lock poisoned")?;
+        let key = (venue.to_owned(), instrument.to_owned());
+        if let Some(handle) = subscriptions.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(handle);
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        open(receiver)?;
+        let handle = Arc::new(sender);
+        subscriptions.insert(key, Arc::downgrade(&handle));
+        Ok(handle)
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<(String, String), Health>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.health.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn set(&self, venue: &str, instrument: &str, health: Health) {
@@ -179,7 +261,7 @@ enum Channel {
 impl Combined<'_> {
     fn channel(&self, instrument: &str) -> Result<Channel, GapReason> {
         let (symbol, channel) = self.stream.split_once('@').ok_or(GapReason::Malformed)?;
-        if !symbol.eq_ignore_ascii_case(instrument) {
+        if !symbol.eq_ignore_ascii_case(super::binance::native(instrument)) {
             return Err(GapReason::Malformed);
         }
         match channel {
@@ -294,7 +376,7 @@ impl<'a> Capture<'a> {
                 Protocol::Binance {
                     market,
                     depth: Box::new(
-                        Depth::new(market, self.instrument, depth)
+                        Depth::new(market, super::binance::native(self.instrument), depth)
                             .map_err(|_| "invalid Binance depth stream")?,
                     ),
                     segment: Segment::default(),
@@ -385,7 +467,9 @@ impl<'a> Capture<'a> {
                     serde_json::from_str(raw).map_err(|_| GapReason::Malformed)?;
                 let payload = message.data.get();
                 let update = match message.channel(self.instrument)? {
-                    Channel::Trade => segment.trade(*market, self.instrument, payload)?,
+                    Channel::Trade => {
+                        segment.trade(*market, super::binance::native(self.instrument), payload)?
+                    }
                     Channel::Depth => {
                         if !depth.ready() {
                             segment.snapshot = Some(self.snapshot().await?);
@@ -465,6 +549,7 @@ impl<'a> Capture<'a> {
         let mut next_ping = last_book + HEARTBEAT;
         let mut pong_due = None;
         let mut venue_times = BTreeMap::new();
+        let mut candle = LiveCandle::default();
         let mut book_written_ms: Option<i64> = None;
         loop {
             let frame = tokio::select! {
@@ -535,7 +620,30 @@ impl<'a> Capture<'a> {
                     }
                     *prior = time;
                 }
-                if let Err(error) = record.view(self.sources.recording.depth) {
+                let sequence = match &protocol {
+                    Protocol::Binance { depth, .. } if record.kind() == "book" => depth.sequence(),
+                    Protocol::Bitget(session) if record.kind() == "book" => session.sequence(),
+                    _ => None,
+                };
+                #[derive(Deserialize)]
+                struct Clock {
+                    time: Option<String>,
+                    sequence: Option<u64>,
+                }
+                let clock = if matches!(protocol, Protocol::Coinbase(_)) {
+                    serde_json::from_str::<Clock>(raw).ok()
+                } else {
+                    None
+                };
+                if let Err(error) = self.health.observe(
+                    record,
+                    self.sources.recording.depth,
+                    sequence.or_else(|| clock.as_ref().and_then(|c| c.sequence)),
+                    clock.as_ref().and_then(|c| c.time.as_deref()),
+                ) {
+                    return Ok(self.reject(GapReason::Malformed, &error));
+                }
+                if let Err(error) = candle.trade(record, &mut self.health) {
                     return Ok(self.reject(GapReason::Malformed, &error));
                 }
                 if record.kind() == "book" {
@@ -603,6 +711,8 @@ impl<'a> Capture<'a> {
                         () = &mut stop => None,
                         outcome = self.session(&mut socket) => Some(outcome),
                     };
+                    self.health.latest.clear();
+                    self.set_state("reconnecting");
                     let _close = timeout(IO_TIMEOUT, socket.close()).await;
                     match outcome.transpose()? {
                         None => {
@@ -708,7 +818,7 @@ pub(crate) fn ws_url(venue: &str, instrument: &str, base: &str) -> String {
     if venue != "binance" {
         return base.into();
     }
-    let lower = instrument.to_ascii_lowercase();
+    let lower = super::binance::native(instrument).to_ascii_lowercase();
     let trades = trade_channel(instrument);
     format!("{base}?streams={lower}@{DEPTH_CHANNEL}/{lower}@{trades}")
 }
@@ -722,6 +832,7 @@ fn trade_channel(instrument: &str) -> &'static str {
 }
 
 pub(crate) fn depth_url(usd_m: bool, instrument: &str, base: &str) -> String {
+    let instrument = super::binance::native(instrument);
     let base = base.trim_end_matches('/');
     if usd_m {
         format!("{base}/fapi/v1/depth?symbol={instrument}&limit=1000")
@@ -869,44 +980,55 @@ impl Capture<'_> {
     }
 }
 
-pub(crate) fn start(root: &Path, sources: &Sources) -> crate::Result<()> {
+pub(crate) fn start(root: &Path, sources: &Sources) -> crate::Result<Vec<Subscription>> {
+    let mut subscriptions = Vec::new();
     super::ethereum::start(root, sources)?;
+    super::catalog::prediction::start(sources)?;
     for (venue, source) in sources
         .venues
         .iter()
         .filter(|(venue, source)| source.real && *venue != super::ethereum::VENUE)
     {
         for instrument in &source.instruments {
-            let (root, sources) = (root.to_path_buf(), sources.clone());
-            let (venue, instrument) = (venue.clone(), instrument.clone());
-            drop(
-                thread::Builder::new()
-                    .name(format!("live-{venue}-{instrument}"))
-                    .spawn(move || {
-                        let result = (|| -> crate::Result<Health> {
-                            let capture = Capture::new(&root, &sources, &venue, &instrument)?;
-                            tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()?
-                                .block_on(capture.run(public_client, std::future::pending(), None))
-                        })();
-                        if let Err(error) = result {
-                            eprintln!("live stream {venue}/{instrument} stopped: {error}");
-                            sources.streams.set(
-                                &venue,
-                                &instrument,
-                                Health {
-                                    state: "blocked",
-                                    blocked_reason: Some("stream_error"),
-                                    ..Health::default()
-                                },
-                            );
-                        }
-                    })?,
-            );
+            subscriptions.push(sources.streams.subscribe(venue, instrument, |stopped| {
+                let (root, sources) = (root.to_path_buf(), sources.clone());
+                let (venue, instrument) = (venue.clone(), instrument.clone());
+                drop(
+                    thread::Builder::new()
+                        .name(format!("live-{venue}-{instrument}"))
+                        .spawn(move || {
+                            let result = (|| -> crate::Result<Health> {
+                                let capture = Capture::new(&root, &sources, &venue, &instrument)?;
+                                tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()?
+                                    .block_on(capture.run(
+                                        public_client,
+                                        async {
+                                            drop(stopped.await);
+                                        },
+                                        None,
+                                    ))
+                            })();
+                            if let Err(error) = result {
+                                eprintln!("live stream {venue}/{instrument} stopped: {error}");
+                                sources.streams.set(
+                                    &venue,
+                                    &instrument,
+                                    Health {
+                                        state: "blocked",
+                                        blocked_reason: Some("stream_error"),
+                                        ..Health::default()
+                                    },
+                                );
+                            }
+                        })?,
+                );
+                Ok(())
+            })?);
         }
     }
-    Ok(())
+    Ok(subscriptions)
 }
 
 pub(crate) fn record(

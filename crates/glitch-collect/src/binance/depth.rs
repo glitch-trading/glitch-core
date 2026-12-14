@@ -113,7 +113,9 @@ struct State {
 impl Depth {
     pub fn new(market: Market, symbol: &str, depth: usize) -> Result<Self, Gap> {
         let allowed = match market {
-            Market::Spot => &["BTCUSDC", "ETHUSDC", "SOLUSDC"][..],
+            Market::Spot => &[
+                "BTCUSDC", "ETHUSDC", "SOLUSDC", "BTCUSDT", "ETHUSDT", "SOLUSDT",
+            ][..],
             Market::UsdM => super::USD_M_SYMBOLS,
         };
         if !allowed.contains(&symbol) || !(1..=100).contains(&depth) {
@@ -153,6 +155,10 @@ impl Depth {
             asks,
         });
         Ok(())
+    }
+
+    pub fn sequence(&self) -> Option<u64> {
+        self.state.as_ref().map(|state| state.last)
     }
 
     pub fn ready(&self) -> bool {

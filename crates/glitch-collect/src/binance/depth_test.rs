@@ -17,6 +17,7 @@ fn spot_replays_buffer_and_resets_after_gap() {
     book.snapshot(SNAPSHOT, SPOT_OLD).unwrap();
     assert!(book.apply(SPOT_OLD, 2000).unwrap().is_none());
     let top = book.apply(SPOT_DIFF, 2001).unwrap().unwrap();
+    assert_eq!(book.sequence(), Some(12));
     assert_eq!((top.venue_ms, top.received_ms), (1001, 2001));
     let (price, size) = top.bids.first().unwrap();
     assert_eq!(price.to_canonical_string(), "98.5");
@@ -24,6 +25,7 @@ fn spot_replays_buffer_and_resets_after_gap() {
     assert_eq!(top.asks.first().unwrap().1.to_canonical_string(), "2");
     let gap = br#"{"e":"depthUpdate","E":1002,"s":"BTCUSDC","U":14,"u":15,"b":[],"a":[]}"#;
     assert_eq!(book.apply(gap, 2002).unwrap_err(), Gap::Sequence);
+    assert_eq!(book.sequence(), None);
     assert_eq!(book.apply(SPOT_DIFF, 2003).unwrap_err(), Gap::Sequence);
     book.snapshot(SNAPSHOT, SPOT_OLD).unwrap();
     assert!(book.apply(SPOT_DIFF, 2004).unwrap().is_some());

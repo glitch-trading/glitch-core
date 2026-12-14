@@ -112,6 +112,15 @@ fn usd_quote(symbol: &str) -> Option<(&str, &'static str)> {
         .find_map(|quote| symbol.strip_suffix(quote).map(|base| (base, quote)))
 }
 
+pub(super) fn identity(source: &str, symbol: &str) -> Result<(String, &'static str, bool)> {
+    let listing = describe(source, symbol)?;
+    Ok((
+        listing.base,
+        listing.quote,
+        listing.instrument == Instrument::Perpetual,
+    ))
+}
+
 fn describe(source: &str, symbol: &str) -> Result<Listing> {
     let unknown = || format!("no Markets pair mapping for recorded {source} {symbol}");
     let (base, class, display, instrument, quote) = match source {
@@ -126,7 +135,7 @@ fn describe(source: &str, symbol: &str) -> Result<Listing> {
             ),
         },
         "binance" => {
-            let (base, quote) = usd_quote(symbol).ok_or_else(unknown)?;
+            let (base, quote) = usd_quote(super::binance::native(symbol)).ok_or_else(unknown)?;
             let instrument = if USD_M_SYMBOLS.contains(&symbol) {
                 Instrument::Perpetual
             } else {
@@ -244,6 +253,21 @@ impl Pair {
                         listing.quote
                     ),
                 )
+            } else if distinct(siblings().map(|item| (item.quote, item.instrument)), count) {
+                (
+                    format!(
+                        "{}-{}-{}",
+                        listing.source,
+                        listing.quote.to_ascii_lowercase(),
+                        listing.instrument.suffix()
+                    ),
+                    format!(
+                        "{} {} {}",
+                        listing.display,
+                        listing.instrument.label(),
+                        listing.quote
+                    ),
+                )
             } else {
                 return Err(format!(
                     "recorded {} instruments in {id} cannot be told apart",
@@ -307,10 +331,16 @@ impl glitch_feeds::instrument_catalog::CatalogAdapter for RecordedMarkets {
                     InstrumentId {
                         venue: listing.source.clone(),
                         network: "mainnet".into(),
-                        native_id: listing
-                            .pool
-                            .as_ref()
-                            .map_or_else(|| listing.symbol.clone(), |pool| pool.address.clone()),
+                        native_id: listing.pool.as_ref().map_or_else(
+                            || {
+                                if listing.source == "binance" {
+                                    super::binance::native(&listing.symbol).into()
+                                } else {
+                                    listing.symbol.clone()
+                                }
+                            },
+                            |pool| pool.address.clone(),
+                        ),
                         product: match listing.instrument {
                             Instrument::Spot => Product::Spot {},
                             Instrument::Perpetual => Product::Perpetual {},

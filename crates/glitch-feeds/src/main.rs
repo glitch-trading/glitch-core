@@ -363,9 +363,11 @@ fn main() -> Result<()> {
         news,
         live_sources: Some(live_sources),
     });
-    if let Some(sources) = &api.live_sources {
-        recordings::stream::start(&api.root, sources)?;
-    }
+    let _subscriptions = api
+        .live_sources
+        .as_ref()
+        .map(|sources| recordings::stream::start(&api.root, sources))
+        .transpose()?;
     for index in 0..options.workers {
         let api = Arc::clone(&api);
         let database = PathBuf::from(&database);

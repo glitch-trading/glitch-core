@@ -11,6 +11,10 @@ use super::{
 };
 use crate::{Result, markets::text};
 
+pub(super) fn native(instrument: &str) -> &str {
+    instrument.strip_suffix("-SPOT").unwrap_or(instrument)
+}
+
 const MAX_CAPTURE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 
@@ -155,7 +159,7 @@ pub(crate) fn import(
     } else {
         Market::Spot
     };
-    let mut depth = Depth::new(market, instrument, sources.recording.depth)?;
+    let mut depth = Depth::new(market, native(instrument), sources.recording.depth)?;
     let mut segment = None;
     let mut capture = Vec::new();
     input
@@ -210,7 +214,7 @@ pub(crate) fn import(
             Observation::Trade { payload } => segment
                 .as_mut()
                 .ok_or(GapReason::Sequence)
-                .and_then(|state| state.trade(market, instrument, &payload)),
+                .and_then(|state| state.trade(market, native(instrument), &payload)),
         };
         match result {
             Ok(Some((venue_ms, event))) => {

@@ -386,6 +386,11 @@ impl Writer<'_> {
                 .health
                 .get_mut(batch.pool)
                 .ok_or("unknown pool stream")?;
+            for record in &batch.records {
+                if record.kind() == "pool" {
+                    health.observe(record, self.sources.recording.depth, None, None)?;
+                }
+            }
             health.state = "live";
             health.last_error = None;
             health.last_message_ms = Some(received_ms);
@@ -413,6 +418,7 @@ impl Writer<'_> {
             write_gap(&mut lines, time, reason)?;
             self.append(index, time, &lines)?;
             if let Some(health) = self.health.get_mut(index) {
+                health.latest.clear();
                 health.gap_count += 1;
                 health.last_error = error;
                 if error.is_some() {

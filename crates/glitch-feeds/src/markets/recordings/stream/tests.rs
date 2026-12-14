@@ -698,3 +698,102 @@ async fn public_resolver_refuses_private_addresses() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "explicit bounded public market read"]
+async fn public_market_smoke() {
+    let sources = Sources::load(None).unwrap();
+    let mut failures = Vec::new();
+    for (venue, symbol) in [
+        ("hyperliquid", "BTC"),
+        ("binance", "BTCUSDC"),
+        ("coinbase", "BTC-USD"),
+    ] {
+        let capture = Capture::new(Path::new(""), &sources, venue, symbol).unwrap();
+        let checks = probe(
+            &sources,
+            venue,
+            symbol,
+            public_client(&capture.endpoint, capture.max_frame).unwrap(),
+            Duration::from_secs(8),
+        )
+        .await;
+        eprintln!("{venue} {symbol} {}", json!(checks));
+        if checks.iter().any(|check| !check.ok) {
+            failures.push(venue);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn last_subscriber_cancels_the_shared_stream() {
+    let registry = Registry::default();
+    let mut stop = None;
+    let first = registry
+        .subscribe("coinbase", "BTC-USD", |rx| {
+            stop = Some(rx);
+            Ok(())
+        })
+        .unwrap();
+    let second = registry
+        .subscribe("coinbase", "BTC-USD", |_| Err("opened twice".into()))
+        .unwrap();
+    let mut stopped = stop.unwrap();
+    drop(first);
+    assert!(matches!(
+        stopped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    drop(second);
+    assert!(stopped.await.is_err());
+}
+
+#[test]
+fn live_candle_requires_continuous_coverage_and_a_closing_trade() {
+    let mut health = Health::default();
+    let mut candle = LiveCandle::default();
+    let trade = |time, price: &str| Record {
+        venue_ms: Some(time),
+        received_ms: time + 1,
+        event: super::super::Event::Trade {
+            id: time,
+            side: None,
+            price: price.into(),
+            size: "2".into(),
+        },
+    };
+    for (at, price) in [(1000, "1"), (60000, "2"), (119999, "3")] {
+        candle.trade(&trade(at, price), &mut health).unwrap();
+        assert!(!health.latest.contains_key("candle"));
+    }
+    candle.trade(&trade(120000, "4"), &mut health).unwrap();
+    let closed = &health.latest["candle"];
+    assert_eq!(closed["open"], "2");
+    assert_eq!(closed["close"], "3");
+    assert_eq!(closed["volume"], "4");
+    assert_eq!(closed["end_ms"], 120000);
+}
+
+#[test]
+fn binance_spot_alias_uses_spot_channels_and_native_wire_symbol() {
+    let symbol = "SOLUSDT-SPOT";
+    let channel = |name: &str| {
+        serde_json::from_str::<Combined>(&format!(r#"{{"stream":"{name}","data":{{}}}}"#))
+            .unwrap()
+            .channel(symbol)
+    };
+    assert!(matches!(channel("solusdt@trade"), Ok(Channel::Trade)));
+    assert!(matches!(
+        channel("solusdt@aggTrade"),
+        Err(GapReason::Malformed)
+    ));
+    assert!(matches!(
+        channel("btcusdt@trade"),
+        Err(GapReason::Malformed)
+    ));
+    assert!(
+        depth_url(false, symbol, "https://example.org")
+            .ends_with("/api/v3/depth?symbol=SOLUSDT&limit=5000")
+    );
+}

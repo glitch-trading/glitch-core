@@ -372,10 +372,7 @@ fn detail(
     };
     let metadata = plan_metadata(&source, verified.as_ref());
     let catalog_preview = match (preview_api, verified.as_ref()) {
-        (Some(api), Some((plan, _))) => Some(crate::markets::instruments::plan_preview(
-            api.markets.as_ref(),
-            plan,
-        )?),
+        (Some(api), Some((plan, _))) => Some(crate::markets::instruments::plan_preview(api, plan)?),
         _ => None,
     };
     let position_plan = stored
