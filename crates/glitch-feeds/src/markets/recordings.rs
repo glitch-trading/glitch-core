@@ -243,6 +243,8 @@ enum Event {
         funding: Option<String>,
     },
     Pool {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool_address: Option<String>,
         block: u64,
         block_hash: String,
         price: String,
@@ -298,6 +300,7 @@ fn uint_text(raw: &str) -> bool {
 impl Event {
     fn check_pool(&self) -> Result<()> {
         let Self::Pool {
+            pool_address,
             block_hash,
             price,
             curve,
@@ -307,6 +310,12 @@ impl Event {
         else {
             return Ok(());
         };
+        if pool_address
+            .as_deref()
+            .is_some_and(|id| crate::evm_quotes::address(id).is_none())
+        {
+            return Err("invalid recorded pool address".into());
+        }
         let hash = block_hash.strip_prefix("0x").unwrap_or_default();
         if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("invalid pool block hash".into());
@@ -468,6 +477,7 @@ impl Record {
                 curve,
                 ladder,
                 unpriced_swaps,
+                ..
             } => {
                 self.event.check_pool()?;
                 json!({

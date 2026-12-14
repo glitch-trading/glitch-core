@@ -270,6 +270,8 @@ fn a_failed_read_keeps_nothing_and_a_foreign_chain_stops() {
 
 #[test]
 fn recorded_pools_serve_markets_as_amm_venues() {
+    use glitch_feeds::instrument_catalog::{AdmissionError, Catalog, Operation};
+
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let sources = load(root, &config()).unwrap();
@@ -324,11 +326,63 @@ fn recorded_pools_serve_markets_as_amm_venues() {
     assert_eq!(ladder["status"], "ok");
     assert_eq!(ladder["block"], "0x65");
     assert_eq!(ladder["curve"], "constant_product");
-    assert_eq!(
-        ladder["quotes"][2]["bid"],
-        json!({"status": "ok", "price": "1445.952975"})
-    );
+    assert_eq!(ladder["execution_supported"], false);
+    assert_eq!(ladder["pool_identity_pinned"], true);
+    assert_eq!(ladder["chain_id"], 1);
+    assert_eq!(ladder["base_token"]["decimals"], 18);
+    assert_eq!(ladder["quote_token"]["decimals"], 6);
+    assert_ne!(ladder["base_token"]["id"], ladder["quote_token"]["id"]);
+    assert_eq!(ladder["quotes"][2]["size"], "1");
+    assert_eq!(ladder["quotes"][2]["bid"]["price"], "1445.952975");
+    assert_eq!(ladder["quotes"][2]["bid"]["direction"], "sell_base");
+    assert_eq!(ladder["quotes"][2]["ask"]["direction"], "buy_base");
+    let impact = |side: &str| {
+        glitch_num::Dec::parse(
+            ladder["quotes"][2][side]["price_impact_bps"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let zero = glitch_num::Dec::parse("0").unwrap();
+    assert!(impact("bid").compare(&zero).is_lt());
+    assert!(impact("ask").compare(&zero).is_gt());
     assert_eq!(ladder["fee"]["bps"], "30");
+
+    let catalog = Catalog::discover(&[&markets]).unwrap();
+    let pool = catalog
+        .instruments()
+        .find(|row| row.id.native_id == V2)
+        .unwrap();
+    assert_eq!(
+        catalog.revalidate(catalog.revision(), &pool.id, &[Operation::Quotes]),
+        Ok(())
+    );
+    assert_eq!(
+        catalog.revalidate(catalog.revision(), &pool.id, &[Operation::LimitOrder]),
+        Err(AdmissionError::Unsupported(Operation::LimitOrder))
+    );
+
+    let changed = config().replace(V2, "0x0000000000000000000000000000000000000001");
+    let changed_sources = load(root, &changed).unwrap();
+    let changed_markets = RecordedMarkets::new(root, &changed_sources)
+        .unwrap()
+        .unwrap();
+    let (_, rejected) = changed_markets
+        .route(
+            &format!(
+                "/api/markets/ETH-USD/venues/{}/book",
+                writer.ids.first().unwrap()
+            ),
+            "",
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rejected,
+        json!({"status": "missing", "reason": "pool_identity_mismatch", "execution_supported": false})
+    );
 
     let trades = get("venues/uniswap-v2/trades", "");
     assert_eq!(trades["trades"][0]["price"], "1445.952975");
