@@ -618,6 +618,7 @@ dependencies = [
  "glitch-engine",
  "glitch-lab",
  "glitch-num",
+ "glitch-polymarket",
  "glitch-store",
  "glitch-web",
  "num-bigint",
