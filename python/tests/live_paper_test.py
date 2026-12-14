@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 from glitch.sandbox._events import HOUR, MS, Event
-from glitch.sandbox._snapshots import Group, Input, Observation, Stream, Synchronizer
+from glitch.sandbox._snapshots import Group, Input, Observation, SettledFunding, Stream, Synchronizer
 
 SIGNAL = Stream("venue-a/BTC-USD", "candle")
 QUOTE = Stream("venue-b/BTC-USD", "quote")
@@ -22,8 +22,8 @@ def quote(time: int, received: int | None = None, sequence: int = 1) -> Observat
     )
 
 
-def group(*inputs: Input, name: str = "strategy") -> Group:
-    return Group(name, "signal", (Input("signal", SIGNAL, HOUR, 1, HOUR), *inputs), HOUR)
+def group(*inputs: Input, name: str = "strategy", max_skew_ns: int = HOUR) -> Group:
+    return Group(name, "signal", (Input("signal", SIGNAL, HOUR, 1, HOUR), *inputs), max_skew_ns)
 
 
 @pytest.mark.parametrize(("age", "reason"), [(MS, None), (2 * MS, "stale")])
@@ -141,3 +141,57 @@ def test_no_snapshot_when_window_exceeds_buffer_capacity() -> None:
     result = session.evaluate("strategy", HOUR, HOUR)
     assert result.snapshot.inputs[1].missing == "retention"
     assert result.decision_id is None
+
+
+@pytest.mark.parametrize("delay", [0, MS])
+def test_settled_funding_excludes_the_candle_close_boundary(delay: int) -> None:
+    stream = Stream("venue-b/BTC-PERP", "funding")
+
+    def replay() -> tuple[str, str]:
+        session = Synchronizer((group(Input("settled", stream, HOUR, 1, HOUR)),))
+        boundary = Observation(SettledFunding(HOUR, Decimal("-0.001")), HOUR, 2)
+        assert session.observe(stream, boundary)
+        session.observe(SIGNAL, candle(1))
+
+        skipped = session.evaluate("strategy", HOUR, HOUR + delay)
+        assert skipped.reason == "required_input"
+        assert skipped.snapshot.inputs[1].missing == "missing"
+        assert skipped.decision_id is None
+
+        assert not session.observe(stream, Observation(SettledFunding(HOUR, Decimal("-0.002")), HOUR + MS, 3))
+        session.observe(SIGNAL, candle(2))
+        accepted = session.evaluate("strategy", 2 * HOUR, 2 * HOUR)
+        assert accepted.snapshot.inputs[1].observations == (boundary,)
+        assert accepted.decision_id is not None
+        return accepted.snapshot.snapshot_id, accepted.decision_id
+
+    assert replay() == replay()
+
+
+@pytest.mark.parametrize("rate", ["NaN", "Infinity", "1e1000", "1e-1000"])
+def test_settled_funding_rejects_invalid_decimal(rate: str) -> None:
+    with pytest.raises(ValueError, match="funding rate"):
+        SettledFunding(HOUR, Decimal(rate))
+
+
+def test_late_funding_becomes_visible_only_at_a_later_trigger() -> None:
+    stream = Stream("venue-b/BTC-PERP", "funding")
+    session = Synchronizer((group(Input("settled", stream, 2 * HOUR, 1, 2 * HOUR), max_skew_ns=HOUR + MS),))
+    session.observe(SIGNAL, candle(1))
+    skipped = session.evaluate("strategy", HOUR, HOUR)
+    assert skipped.reason == "required_input"
+    late = Observation(SettledFunding(HOUR - MS, Decimal("0.001")), HOUR + MS, 1)
+    assert session.observe(stream, late)
+    assert session.evaluate("strategy", HOUR, HOUR + MS).snapshot == skipped.snapshot
+    session.observe(SIGNAL, candle(2))
+    accepted = session.evaluate("strategy", 2 * HOUR, 2 * HOUR)
+    assert accepted.decision_id is not None
+    assert accepted.snapshot.inputs[1].observations == (late,)
+
+
+def test_funding_stream_rejects_price_events() -> None:
+    stream = Stream("venue-b/BTC-PERP", "funding")
+    session = Synchronizer((group(Input("settled", stream, HOUR, 1, HOUR)),))
+    fake = Observation(Event(HOUR, "funding", "", Decimal(100)), HOUR, 1)
+    with pytest.raises(ValueError, match="matching its declared stream"):
+        session.observe(stream, fake)
