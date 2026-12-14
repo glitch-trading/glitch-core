@@ -1,11 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use glitch_engine::group_sizing::{Account, LegSnapshot};
 use glitch_engine::position_plan::PositionPlanV2;
 use glitch_feeds::instrument_catalog::{Catalog, CatalogAdapter, Instrument, Operation};
-use glitch_feeds::paper_preview::{PreviewBlocker, PreviewContext, PreviewRequest};
+use glitch_feeds::paper_preview::{
+    PreviewBlocker, PreviewContext, PreviewRegistry, PreviewRequest,
+};
 use glitch_num::Dec;
 use serde_json::{Value, json};
 
@@ -98,7 +100,6 @@ fn preview_binds_reviewed_inputs_and_start_rechecks_sizing() {
         "mode": "paper",
         "policy": "sequential_paper"
     });
-    let request = PreviewRequest::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
     let mut invalid = wire.clone();
     invalid["mode"] = json!("live");
     assert!(PreviewRequest::decode(&serde_json::to_vec(&invalid).unwrap()).is_err());
@@ -106,20 +107,45 @@ fn preview_binds_reviewed_inputs_and_start_rechecks_sizing() {
     invalid["instrument"] = json!("override");
     assert!(PreviewRequest::decode(&serde_json::to_vec(&invalid).unwrap()).is_err());
 
-    let reviewed = context
-        .preview(request, "fixture-reference".into())
-        .unwrap();
-    let response = serde_json::to_value(reviewed.response()).unwrap();
-    assert_eq!(response["preview_ref"], "fixture-reference");
+    let registry = PreviewRegistry::new(NonZeroUsize::MIN);
+    let issue = |context: &PreviewContext<'_>, operator, reference| {
+        let request = PreviewRequest::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        registry.issue(context, operator, request, reference)
+    };
+    let start =
+        |context: &PreviewContext<'_>| registry.check_start(context, "operator-a", "opaque-a");
+    assert!(matches!(
+        issue(&context, " ", "opaque-a".into()),
+        Err(PreviewBlocker::InvalidRequest)
+    ));
+    let response = issue(&context, "operator-a", "opaque-a".into()).unwrap();
+    let response = serde_json::to_value(response).unwrap();
+    assert_eq!(response["preview_ref"], "opaque-a");
+    assert!(matches!(
+        registry.check_start(&context, "operator-b", "opaque-a"),
+        Err(PreviewBlocker::UnknownPreview)
+    ));
+    assert!(matches!(
+        registry.check_start(&context, "operator-a", "unknown"),
+        Err(PreviewBlocker::UnknownPreview)
+    ));
+    assert!(matches!(
+        issue(&context, "operator-b", "opaque-a".into()),
+        Err(PreviewBlocker::Conflict)
+    ));
+    assert!(matches!(
+        issue(&context, "operator-a", "opaque-b".into()),
+        Err(PreviewBlocker::Unavailable)
+    ));
     assert_eq!(response["expires_ms"], 120);
     assert_eq!(response["legs"][0]["quantity_delta"], "-3");
-    assert!(context.check_start(&reviewed).is_ok());
+    assert!(start(&context).is_ok());
 
     let mut repriced = snapshots.clone();
     repriced.get_mut(&leg.key).unwrap().price = dec("150");
     context.snapshots = &repriced;
     assert!(
-        context.check_start(&reviewed).unwrap()[0]
+        start(&context).unwrap()[0]
             .delta
             .compare(&dec("-2"))
             .is_eq()
@@ -127,49 +153,30 @@ fn preview_binds_reviewed_inputs_and_start_rechecks_sizing() {
     context.snapshots = &snapshots;
 
     context.max_budget = dec("2000");
-    assert_eq!(
-        context.check_start(&reviewed).unwrap_err(),
-        PreviewBlocker::Conflict
-    );
+    assert_eq!(start(&context).unwrap_err(), PreviewBlocker::Conflict);
     context.max_budget = dec("1000");
     context.now_ms = 120;
-    assert_eq!(
-        context.check_start(&reviewed).unwrap_err(),
-        PreviewBlocker::Expired
-    );
+    assert_eq!(start(&context).unwrap_err(), PreviewBlocker::Expired);
     context.now_ms = 111;
-    assert_eq!(
-        context.check_start(&reviewed).unwrap_err(),
-        PreviewBlocker::StaleData
-    );
+    assert_eq!(start(&context).unwrap_err(), PreviewBlocker::StaleData);
     context.now_ms = 100;
     context.runner_revision = "runner-b";
-    assert_eq!(
-        context.check_start(&reviewed).unwrap_err(),
-        PreviewBlocker::Conflict
-    );
+    assert_eq!(start(&context).unwrap_err(), PreviewBlocker::Conflict);
     context.runner_revision = "runner-a";
     context.strategy_version = "version-b";
-    assert_eq!(
-        context.check_start(&reviewed).unwrap_err(),
-        PreviewBlocker::Conflict
-    );
+    assert_eq!(start(&context).unwrap_err(), PreviewBlocker::Conflict);
     context.strategy_version = "version-a";
     context.catalog = &withdrawn;
-    assert_eq!(
-        context.check_start(&reviewed).unwrap_err(),
-        PreviewBlocker::Conflict
-    );
-    let request = PreviewRequest::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
+    assert_eq!(start(&context).unwrap_err(), PreviewBlocker::Conflict);
     assert!(matches!(
-        context.preview(request, "withdrawn-reference".into()),
+        issue(&context, "operator-a", "withdrawn-reference".into()),
         Err(PreviewBlocker::UnsupportedCapability)
     ));
     context.catalog = &catalog;
     let revoked = BTreeMap::new();
     context.aliases = &revoked;
     assert_eq!(
-        context.check_start(&reviewed).unwrap_err(),
+        start(&context).unwrap_err(),
         PreviewBlocker::UnsupportedAccount
     );
     context.aliases = &aliases;
@@ -182,7 +189,23 @@ fn preview_binds_reviewed_inputs_and_start_rechecks_sizing() {
     )]);
     context.accounts = &short;
     assert_eq!(
-        context.check_start(&reviewed).unwrap_err(),
+        start(&context).unwrap_err(),
         PreviewBlocker::InsufficientBalance
+    );
+
+    let mut refreshed = snapshots.clone();
+    refreshed.get_mut(&leg.key).unwrap().observed_ms = 120;
+    context.snapshots = &refreshed;
+    context.accounts = &accounts;
+    context.now_ms = 120;
+    assert!(issue(&context, "operator-a", "opaque-b".into()).is_ok());
+    assert!(matches!(
+        start(&context),
+        Err(PreviewBlocker::UnknownPreview)
+    ));
+    assert!(
+        registry
+            .check_start(&context, "operator-a", "opaque-b")
+            .is_ok()
     );
 }

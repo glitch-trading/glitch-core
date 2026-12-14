@@ -1,4 +1,8 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+};
 
 use glitch_canon::{DecimalString, Strict};
 use glitch_engine::group_sizing::{Account, Fx, LegSnapshot, SizedLeg, SizingError, size_group};
@@ -46,6 +50,8 @@ impl PreviewRequest {
 #[serde(rename_all = "snake_case")]
 pub enum PreviewBlocker {
     InvalidRequest,
+    UnknownPreview,
+    Unavailable,
     Conflict,
     Expired,
     UnsupportedCapability,
@@ -73,7 +79,7 @@ impl From<SizingError> for PreviewBlocker {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PreviewResponse {
     schema_version: u32,
     preview_ref: String,
@@ -86,7 +92,7 @@ pub struct PreviewResponse {
     legs: Vec<PreviewLeg>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct PreviewLeg {
     leg_key: String,
     allocation: String,
@@ -115,7 +121,7 @@ impl From<SizedLeg> for PreviewLeg {
     }
 }
 
-// keep: The caller stores this record under a server-issued reference scoped to the authorized operator.
+// keep: The review record stays server-side because it binds canonical custody account IDs.
 pub struct ReviewedPreview {
     request: PreviewRequest,
     response: PreviewResponse,
@@ -127,6 +133,78 @@ pub struct ReviewedPreview {
 impl ReviewedPreview {
     pub fn response(&self) -> &PreviewResponse {
         &self.response
+    }
+}
+
+pub struct PreviewRegistry {
+    capacity: NonZeroUsize,
+    entries: Mutex<BTreeMap<String, PreviewEntry>>,
+}
+
+struct PreviewEntry {
+    operator: String,
+    reviewed: Arc<ReviewedPreview>,
+}
+
+impl PreviewRegistry {
+    pub fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            capacity,
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    // keep: Only the authenticated server caller supplies the operator and a fresh opaque reference.
+    pub fn issue(
+        &self,
+        context: &PreviewContext<'_>,
+        operator: &str,
+        request: PreviewRequest,
+        preview_ref: String,
+    ) -> Result<PreviewResponse, PreviewBlocker> {
+        if operator.trim().is_empty() {
+            return Err(PreviewBlocker::InvalidRequest);
+        }
+        let reviewed = context.preview(request, preview_ref)?;
+        let response = reviewed.response().clone();
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| PreviewBlocker::Unavailable)?;
+        if entries.contains_key(&response.preview_ref) {
+            return Err(PreviewBlocker::Conflict);
+        }
+        if entries.len() == self.capacity.get() {
+            entries.retain(|_, entry| entry.reviewed.response.expires_ms > context.now_ms);
+            if entries.len() == self.capacity.get() {
+                return Err(PreviewBlocker::Unavailable);
+            }
+        }
+        entries.insert(
+            response.preview_ref.clone(),
+            PreviewEntry {
+                operator: operator.into(),
+                reviewed: Arc::new(reviewed),
+            },
+        );
+        Ok(response)
+    }
+
+    pub fn check_start(
+        &self,
+        context: &PreviewContext<'_>,
+        operator: &str,
+        preview_ref: &str,
+    ) -> Result<Vec<SizedLeg>, PreviewBlocker> {
+        let reviewed = self
+            .entries
+            .lock()
+            .map_err(|_| PreviewBlocker::Unavailable)?
+            .get(preview_ref)
+            .filter(|entry| entry.operator == operator)
+            .map(|entry| Arc::clone(&entry.reviewed))
+            .ok_or(PreviewBlocker::UnknownPreview)?;
+        context.check_start(&reviewed)
     }
 }
 
