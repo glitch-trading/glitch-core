@@ -7,6 +7,7 @@ use glitch_feeds::prediction_catalog::PredictionSnapshot;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::{
+    collections::BTreeSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -62,8 +63,29 @@ struct Book {
     asks: Vec<WireLevel>,
 }
 
+pub(in crate::markets::recordings) fn validate_pins(pins: &[Pin]) -> Result<()> {
+    if pins.len() > 8 {
+        return Err("too many outcome markets".into());
+    }
+    let mut slugs = BTreeSet::new();
+    let mut conditions = BTreeSet::new();
+    let mut tokens = BTreeSet::new();
+    for pin in pins {
+        if !slugs.insert(pin.validate()?) {
+            return Err("duplicate outcome slug".into());
+        }
+        if !conditions.insert(&pin.condition_id) {
+            return Err("duplicate outcome condition".into());
+        }
+        if !tokens.insert(&pin.up_token) || !tokens.insert(&pin.down_token) {
+            return Err("duplicate outcome token".into());
+        }
+    }
+    Ok(())
+}
+
 impl Pin {
-    pub(in crate::markets::recordings) fn validate(&self) -> Result<&str> {
+    fn validate(&self) -> Result<&str> {
         if !matches!(self.base.as_str(), "BTC" | "ETH" | "SOL")
             || self.slug.is_empty()
             || self.slug.len() > 128
@@ -77,8 +99,7 @@ impl Pin {
                 &self.down_token,
             )
             || self.expiry_ms == 0
-            || self.rules_sha256.len() != 64
-            || !self.rules_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || !crate::strategies::valid_sha256(&self.rules_sha256)
         {
             return Err("invalid prediction pin".into());
         }
@@ -581,6 +602,69 @@ rules_sha256="{}"
         std::fs::write(&path, format!("{config}access_confirmed=true")).unwrap();
         assert_eq!(confirmed(&Sources::load(Some(&path)).unwrap()).len(), 1);
         std::fs::write(&path, config.replace("\"22\"", "\"bad\"")).unwrap();
+        assert!(Sources::load(Some(&path)).is_err());
+        for digest in [
+            pin.rules_sha256.to_ascii_uppercase(),
+            "a".repeat(63),
+            "g".repeat(64),
+        ] {
+            std::fs::write(&path, config.replace(&pin.rules_sha256, &digest)).unwrap();
+            assert!(Sources::load(Some(&path)).is_err(), "{digest}");
+        }
+    }
+
+    #[test]
+    fn configured_markets_require_distinct_slugs_conditions_and_outcome_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sources.toml");
+        let base = include_str!("../../../../../../config/live-sources.toml");
+        let market = |slug: &str, condition: char, up: u64, down: u64| {
+            format!(
+                r#"
+[[outcomes]]
+base="BTC"
+condition_id="0x{}"
+slug="{slug}"
+up_token="{up}"
+down_token="{down}"
+expiry_ms=100000
+rules_sha256="{}"
+"#,
+                condition.to_string().repeat(64),
+                sha256_hex(b"rule")
+            )
+        };
+        let first = market("first", 'a', 11, 22);
+        let load = |other: String| {
+            std::fs::write(&path, format!("{base}{first}{other}")).unwrap();
+            Sources::load(Some(&path))
+        };
+        let independent = load(market("second", 'b', 33, 44)).unwrap();
+        let (_, page) = super::super::route(&independent, "product=binary&base=BTC", 1000).unwrap();
+        assert_eq!(page["instruments"].as_array().unwrap().len(), 4);
+        assert!(load(market("first", 'b', 33, 44)).is_err());
+        assert!(load(market("second", 'a', 11, 22)).is_err());
+        assert!(load(market("second", 'a', 33, 44)).is_err());
+        assert!(load(market("second", 'b', 22, 44)).is_err());
+        assert!(load(market("second", 'b', 33, 11)).is_err());
+        let markets: String = (1..=8)
+            .map(|index| {
+                let name = index.to_string();
+                market(
+                    &name,
+                    name.chars().next().unwrap(),
+                    index * 2,
+                    index * 2 + 1,
+                )
+            })
+            .collect();
+        std::fs::write(&path, format!("{base}{markets}")).unwrap();
+        Sources::load(Some(&path)).unwrap();
+        std::fs::write(
+            &path,
+            format!("{base}{markets}{}", market("last", 'f', 100, 101)),
+        )
+        .unwrap();
         assert!(Sources::load(Some(&path)).is_err());
     }
 

@@ -145,15 +145,7 @@ impl Sources {
         {
             source.instruments = chain.pools.iter().map(|pool| pool.id.clone()).collect();
         }
-        let mut slugs = BTreeSet::new();
-        if config.outcomes.len() > 8 {
-            return Err("too many outcome markets".into());
-        }
-        for pin in &config.outcomes {
-            if !slugs.insert(pin.validate()?) {
-                return Err("duplicate outcome slug".into());
-            }
-        }
+        catalog::prediction::validate_pins(&config.outcomes)?;
         Ok(config)
     }
 
