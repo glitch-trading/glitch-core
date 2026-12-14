@@ -1,3 +1,4 @@
+import json
 import os
 import socket
 import struct
@@ -8,7 +9,7 @@ from time import monotonic
 
 import pytest
 from glitch.sandbox._container import InvalidSignals, _exchange, _job, _verify_runtime
-from glitch.sandbox._protocol import read_frame
+from glitch.sandbox._protocol import read_frame, write_frame
 
 
 @pytest.mark.parametrize(
@@ -21,6 +22,17 @@ from glitch.sandbox._protocol import read_frame
         b'[{"draft": 1}, [1], [], null]',
         b'["draft", [1], {}, null]',
         b'{"draft": 0, "bar": 0, "funding": 0, "params": 0}',
+        b'{"version":2,"version":2,"source":"","params":null,"snapshot_id":"'
+        + b"a" * 64
+        + b'","decision_id":"'
+        + b"b" * 64
+        + b'"}',
+        b'{"version":3,"source":"","params":null,"snapshot_id":"'
+        + b"a" * 64
+        + b'","decision_id":"'
+        + b"b" * 64
+        + b'"}',
+        b'{"version":2,"source":"","snapshot_id":"","decision_id":"","params":null}',
     ],
 )
 def test_job_rejects_malformed_input_without_running_worker(body: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -173,3 +185,52 @@ def test_reject_invalid_market_identity(extra: list[object]) -> None:
 
     with pytest.raises(ValueError, match="asset and venue"):
         market_identity(extra)
+
+
+@pytest.mark.parametrize(
+    ("worker_output", "status", "hang", "expected"),
+    [
+        (b"C\x00\x00\x00\x02{}", 0, False, b"C{}"),
+        (b"C\x00\x00\x00\x03{}", 0, False, b"E"),
+        (b"C\x00\x00\x00\x02{}", 7, False, b"E"),
+        (b"S\x01", 0, False, b"E"),
+        (b"C\x00\x00\x00\x02{}", 0, True, b"T"),
+    ],
+)
+def test_compound_job_publishes_only_complete_successful_response(
+    worker_output: bytes, status: int, hang: bool, expected: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from glitch.sandbox import _container
+
+    popen = subprocess.Popen
+
+    def launch(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        finish = "import time; time.sleep(10)" if hang else f"sys.exit({status})"
+        return popen(
+            [
+                sys.executable,
+                "-c",
+                f"import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write({worker_output!r}); "
+                f"sys.stdout.buffer.flush(); {finish}",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    if hang:
+        monkeypatch.setattr(_container, "WALL_SECONDS", 0.75)
+    payload = json.dumps(
+        {
+            "version": 2,
+            "source": "",
+            "params": None,
+            "snapshot_id": "a" * 64,
+            "decision_id": "b" * 64,
+        }
+    ).encode()
+    client, runner = socket.socketpair()
+    with client, runner:
+        write_frame(client, payload, lambda: None)
+        _job(runner)
+        assert read_frame(client, 64, lambda: None) == expected

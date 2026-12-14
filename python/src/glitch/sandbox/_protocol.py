@@ -1,3 +1,4 @@
+import json
 import os
 import select
 import socket
@@ -5,6 +6,11 @@ import struct
 from collections.abc import Callable
 
 HOUR_MS = 3_600_000
+COMPOUND_VERSION = 2
+COMPOUND_TAG = b"C"
+COMPOUND_HEADER = struct.Struct("!cI")
+MAX_DECISION_BYTES = 64 * 1024
+MAX_ACTIONS = 64
 MAX_BARS = 10_000
 MAX_INPUT = 4 * 1024 * 1024
 WALL_SECONDS = 12.0
@@ -56,3 +62,36 @@ def market_identity(extra: list[object]) -> tuple[str | None, str | None]:
         if all(isinstance(value, str) and 1 <= len(value) <= 80 and value.isprintable() for value in (asset, venue)):
             return asset, venue
     raise ValueError("Expected one asset and venue")
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Expected distinct compound job fields")
+    return fields
+
+
+def read_job(payload: bytes) -> object:
+    text = payload.decode("utf-8")
+    if text.lstrip().startswith("{"):
+        return json.loads(text, object_pairs_hook=_unique_fields)
+    return json.loads(text)
+
+
+def compound_job(job: object) -> tuple[str, str, str, object]:
+    if not isinstance(job, dict) or job.keys() != {"version", "source", "snapshot_id", "decision_id", "params"}:
+        raise ValueError("Expected version, source, snapshot_id, decision_id and params")
+    version, source, snapshot, decision = (job[key] for key in ("version", "source", "snapshot_id", "decision_id"))
+    if type(version) is not int or version != COMPOUND_VERSION:
+        raise ValueError("Expected compound job version 2")
+    if not isinstance(source, str) or len(source.encode()) > 65536:
+        raise ValueError("Expected at most 65536 UTF-8 bytes of source")
+    if (
+        not isinstance(snapshot, str)
+        or not isinstance(decision, str)
+        or not all(
+            len(value) == 64 and all(char in "0123456789abcdef" for char in value) for value in (snapshot, decision)
+        )
+    ):
+        raise ValueError("Expected lowercase snapshot and decision digests")
+    return source, snapshot, decision, job["params"]
