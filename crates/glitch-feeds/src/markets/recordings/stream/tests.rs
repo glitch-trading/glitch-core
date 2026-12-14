@@ -250,6 +250,39 @@ async fn coinbase_accepts_a_full_book_snapshot_above_the_default_frame_limit() {
 }
 
 #[tokio::test]
+async fn spot_combined_stream_rejects_unsubscribed_channels_before_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = Sources::load(None).unwrap();
+    let rest = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    sources.endpoints.force(
+        services::REST_BINANCE_SPOT,
+        &format!("http://{}/", rest.local_addr().unwrap()),
+    );
+    let mut capture = Capture::new(dir.path(), &sources, "binance", "BTCUSDC").unwrap();
+    capture.http = reqwest::Client::new();
+    let mut protocol = capture.protocol().unwrap();
+    let trade = json!({"e":"trade","s":"BTCUSDC","t":17,"T":200,"p":"10","q":"1","m":false});
+    for stream in ["ethusdc@trade", "btcusdc@aggTrade", "btcusdc@ticker"] {
+        let raw = json!({"stream":stream,"data":trade}).to_string();
+        let result = tokio::select! {
+            result = capture.decode(&mut protocol, 201, &raw) => result,
+            request = rest.accept() => panic!("unexpected snapshot request: {request:?}"),
+        };
+        assert!(
+            matches!(result, Err(Stop::Gap(GapReason::Malformed))),
+            "unexpected result for {stream}"
+        );
+    }
+    let raw = json!({"stream":"btcusdc@trade","data":trade}).to_string();
+    let records = capture.decode(&mut protocol, 201, &raw).await.ok().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].kind(), "trade");
+    assert_eq!(records[0].venue_ms, Some(200));
+}
+
+#[tokio::test]
 async fn binance_snapshot_refusal_blocks_the_stream() {
     let dir = tempfile::tempdir().unwrap();
     let sources = Sources::load(None).unwrap();
@@ -503,6 +536,23 @@ async fn binance_probe_skips_depth_diffs_and_accepts_a_trade() {
     .await;
     assert!(checks.iter().all(|check| check["ok"] == true), "{checks:?}");
     assert!(checks[2]["detail"].as_str().unwrap().contains("trade"));
+}
+
+#[tokio::test]
+async fn spot_probe_rejects_unsubscribed_depth_channel() {
+    let bad_depth = json!({"stream":"ethusdc@depth@100ms","data":{}});
+    let trade = json!({"stream":"btcusdc@trade","data":{"e":"trade","s":"BTCUSDC",
+        "t":17,"T":200,"p":"10","q":"1","m":false}});
+    let checks = run_probe(
+        "binance",
+        "BTCUSDC",
+        0,
+        vec![bad_depth, trade],
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(checks[2]["ok"], false);
+    assert!(checks[2]["detail"].as_str().unwrap().contains("malformed"));
 }
 
 #[tokio::test]
