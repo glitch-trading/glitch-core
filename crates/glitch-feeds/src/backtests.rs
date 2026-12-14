@@ -860,6 +860,76 @@ mod tests {
     }
 
     #[test]
+    fn historical_strategy_detail_reads_only_linked_verified_revisions() -> Result<()> {
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let corpus: Value = serde_json::from_str(include_str!(
+            "../../glitch-engine/fixtures/position-plan-v2/corpus.json"
+        ))?;
+        let plan = &corpus["valid"]["basket"]["plan"];
+        let source = "# original\r\n";
+        let (status, original) = send(
+            &api,
+            "POST",
+            "/api/strategies",
+            Some(json!({"name": "Example", "source": source, "position_plan": plan})),
+            true,
+        );
+        assert_eq!(status, 201);
+        let id = original["id"].as_str().ok_or("missing id")?;
+        let version = original["version"].as_str().ok_or("missing version")?;
+        let path = format!("/api/strategies/{id}");
+        let historical = format!("{path}/versions/{version}");
+        let (status, current) = send(
+            &api,
+            "PUT",
+            &path,
+            Some(json!({
+                "source": "# updated", "expected_version": version,
+                "position_plan": corpus["valid"]["one_leg"]["plan"],
+            })),
+            true,
+        );
+        assert_eq!(status, 200);
+        let (status, recovered) = send(&api, "GET", &historical, None, true);
+        assert_eq!(status, 200, "{recovered}");
+        assert_eq!(recovered["source"], source);
+        assert_eq!(recovered["version"], sha256(source.as_bytes()));
+        assert_eq!(recovered["position_plan"], original["position_plan"]);
+        assert_eq!(recovered["plan_metadata"], original["plan_metadata"]);
+        assert_eq!(send(&api, "GET", &path, None, true), (200, current));
+
+        let foreign = format!("/api/strategies/breakout/versions/{version}");
+        assert_eq!(send(&api, "GET", &foreign, None, true).0, 404);
+        assert_eq!(send(&api, "GET", &historical, None, false).0, 403);
+        let malformed = format!("{path}/versions/unknown");
+        let (status, error) = send(&api, "GET", &malformed, None, true);
+        assert_eq!(status, 400);
+        assert!(error.to_string().contains("version"));
+        assert_eq!(send(&api, "DELETE", &historical, None, true).0, 405);
+
+        api.queue.db()?.execute(
+            "UPDATE strategy_position_plans SET canonical_json='{}'
+             WHERE strategy_id=?1 AND source_sha256=?2",
+            params![id, version],
+        )?;
+        let (status, error) = send(&api, "GET", &historical, None, true);
+        assert_eq!(status, 409);
+        assert!(error.to_string().contains("position_plan"));
+
+        api.queue.db()?.execute(
+            "UPDATE strategy_sources SET source='# altered' WHERE sha256=?1",
+            [version],
+        )?;
+        let (status, error) = send(&api, "GET", &historical, None, true);
+        assert_eq!(status, 409);
+        assert!(error.to_string().contains("source"));
+
+        assert_eq!(send(&api, "DELETE", &path, None, true).0, 200);
+        assert_eq!(send(&api, "GET", &historical, None, true).0, 404);
+        Ok(())
+    }
+
+    #[test]
     fn planned_edit_validates_and_commits_atomically() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let jobs = directory.path().join("jobs.sqlite3");
