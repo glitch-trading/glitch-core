@@ -20,17 +20,21 @@ from glitch.engine import replay_hourly
 from ._events import read_event, reject_legacy_format
 from ._events import trigger as trigger
 from ._protocol import (
-    HOUR_MS as HOUR_MS,
-)
-from ._protocol import (
+    COMPOUND_TAG,
+    COMPOUND_VERSION,
     MAX_BARS,
+    MAX_DECISION_BYTES,
     MAX_INPUT,
     SOCKET_PATH,
     START_SECONDS,
     WALL_SECONDS,
+    compound_job,
     market_identity,
     read_frame,
     write_frame,
+)
+from ._protocol import (
+    HOUR_MS as HOUR_MS,
 )
 
 type Bar = tuple[int, str, str, str, str]
@@ -133,10 +137,17 @@ def _exchange_job(
     if cancel.is_set():
         raise SandboxCancelled("Strategy run cancelled")
     _reject_legacy(source)
+    job: list[object] = [source, bars, funding, params]
+    if market is not None:
+        job.append(market)
+    output = _exchange_frame(job, len(bars) + 1, cancel, socket_path, lock_path)
+    if output == b"E":
+        raise SandboxError("Strategy failed before returning valid signals")
+    return output
+
+
+def _exchange_frame(job: object, limit: int, cancel: Event, socket_path: Path, lock_path: Path) -> bytes:
     try:
-        job: list[object] = [source, bars, funding, params]
-        if market is not None:
-            job.append(market)
         payload = json.dumps(job, allow_nan=False).encode("ascii")
     except (ValueError, TypeError, RecursionError) as error:
         raise SandboxError("Strategy input must be JSON serializable") from error
@@ -165,7 +176,7 @@ def _exchange_job(
                         _check_deadline(cancel, deadline)
 
                     write_frame(conn, payload, check)
-                    output = read_frame(conn, len(bars) + 1, check)
+                    output = read_frame(conn, limit, check)
             finally:
                 if bound:
                     socket_path.unlink()
@@ -173,9 +184,48 @@ def _exchange_job(
         raise SandboxError("Strategy runner unavailable or returned an invalid response") from error
     if output == b"T":
         raise SandboxError("Strategy exceeded its wall-clock budget")
-    if output == b"E":
-        raise SandboxError("Strategy failed before returning valid signals")
     return output
+
+
+def evaluate_compound(
+    source: str,
+    plan_json: bytes,
+    snapshot_id: str,
+    decision_id: str,
+    params: Json,
+    *,
+    cancel: Event,
+    socket_path: Path = Path(SOCKET_PATH),
+    lock_path: Path = _LISTENER_LOCK,
+) -> str:
+    """Evaluate against a host-pinned plan and return Rust-validated intents as JSON."""
+    from glitch._native import validate_compound_decision
+
+    if cancel.is_set():
+        raise SandboxCancelled("Strategy run cancelled")
+    job = {
+        "version": COMPOUND_VERSION,
+        "source": source,
+        "snapshot_id": snapshot_id,
+        "decision_id": decision_id,
+        "params": params,
+    }
+    try:
+        compound_job(job)
+    except ValueError as error:
+        raise SandboxError(str(error)) from error
+    output = _exchange_frame(job, MAX_DECISION_BYTES + len(COMPOUND_TAG), cancel, socket_path, lock_path)
+    if output == b"E":
+        raise SandboxError("Strategy failed before returning valid compound output")
+    if not output.startswith(COMPOUND_TAG):
+        raise SandboxError("Strategy returned malformed compound output")
+    try:
+        intents = validate_compound_decision(output[len(COMPOUND_TAG) :], plan_json, source, snapshot_id, decision_id)
+    except ValueError as error:
+        raise SandboxError(str(error)) from error
+    if cancel.is_set():
+        raise SandboxCancelled("Strategy run cancelled")
+    return intents
 
 
 def _run(
