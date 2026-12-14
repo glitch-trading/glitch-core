@@ -27,6 +27,7 @@ fn archive(feed: &Feed) -> Result<Option<Archive>> {
         path,
         instrument: feed.instrument.clone(),
         spot,
+        venue: feed.venue.clone(),
     }))
 }
 
@@ -156,4 +157,39 @@ pub(crate) fn catalog(api: &Api) -> Result<Response> {
         key(b).cmp(&key(a)).then_with(|| a.id.cmp(b.id))
     });
     Ok((200, json!({"archives": archives})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coverage::Registry;
+
+    #[test]
+    fn archive_carries_the_feed_venue() -> Result<()> {
+        let registry = Registry::parse(include_str!("../../../../config/data-feeds.toml"))?;
+        let mut perpetual = 0;
+        for feed in registry.0.values() {
+            if let Some(archive) = archive(feed)? {
+                assert!(!archive.spot);
+                assert_eq!(archive.venue, "hyperliquid");
+                perpetual += 1;
+            }
+        }
+        assert!(perpetual > 0);
+        let spot = Feed::managed(
+            "user-spot".into(),
+            "BTCUSDT".into(),
+            HOUR,
+            "2025-01-01".into(),
+            FetcherName::BinanceKlines,
+        );
+        let archive = archive(&spot)?.ok_or("missing spot archive")?;
+        assert!(archive.spot);
+        assert_eq!(archive.venue, "binance");
+        assert_eq!(
+            serde_json::to_value(&archive)?.get("venue"),
+            Some(&json!("binance"))
+        );
+        Ok(())
+    }
 }
