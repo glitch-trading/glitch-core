@@ -1,6 +1,7 @@
+use glitch_engine::position_plan::{PlanError, PositionPlanV2};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json, value::RawValue};
 
 use crate::{
     Result, backtests,
@@ -13,6 +14,7 @@ pub(crate) const SOURCE_HASH_MISMATCH: &str = "source: SHA-256 does not match ve
 const MAX_SOURCE_BYTES: usize = 8 * 1024;
 const MAX_STRATEGIES: i64 = 128;
 const MAX_VERSIONS: i64 = 64;
+const INVALID_PLAN: &str = "position_plan: stored plan failed validation or digest verification";
 
 pub fn initialize(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
@@ -32,6 +34,14 @@ pub fn initialize(db: &mut Connection) -> Result<()> {
             strategy_id TEXT NOT NULL REFERENCES strategies(id),
             sha256 TEXT NOT NULL REFERENCES strategy_sources(sha256),
             PRIMARY KEY (strategy_id, sha256)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS strategy_position_plans (
+            strategy_id TEXT NOT NULL,
+            source_sha256 TEXT NOT NULL,
+            canonical_json TEXT NOT NULL,
+            plan_sha256 TEXT NOT NULL,
+            PRIMARY KEY (strategy_id, source_sha256),
+            FOREIGN KEY (strategy_id, source_sha256) REFERENCES strategy_versions(strategy_id, sha256)
          ) STRICT;",
     )?;
     for (id, name, source) in [
@@ -91,6 +101,7 @@ fn link_version(db: &Connection, id: &str, version: &str) -> Result<()> {
 struct Create {
     name: String,
     source: String,
+    position_plan: Option<Box<RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +109,91 @@ struct Create {
 struct Edit {
     source: String,
     expected_version: Option<String>,
+    position_plan: Option<Box<RawValue>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct StoredPlan {
+    canonical_json: String,
+    sha256: String,
+}
+
+impl StoredPlan {
+    fn decode(raw: Option<&RawValue>) -> std::result::Result<Option<Self>, PlanError> {
+        raw.map(|raw| {
+            let canonical_json =
+                PositionPlanV2::from_json(raw.get().as_bytes())?.to_canonical_json()?;
+            let sha256 = sha256(canonical_json.as_bytes());
+            Ok(Self {
+                canonical_json,
+                sha256,
+            })
+        })
+        .transpose()
+    }
+
+    fn save(&self, db: &Connection, id: &str, version: &str) -> Result<()> {
+        db.execute(
+            "INSERT INTO strategy_position_plans VALUES (?1, ?2, ?3, ?4)",
+            params![id, version, self.canonical_json, self.sha256],
+        )?;
+        Ok(())
+    }
+}
+
+fn stored_plan(db: &Connection, id: &str, version: &str) -> Result<Option<StoredPlan>> {
+    Ok(db
+        .query_row(
+            "SELECT canonical_json, plan_sha256 FROM strategy_position_plans
+         WHERE strategy_id=?1 AND source_sha256=?2",
+            params![id, version],
+            |row| {
+                Ok(StoredPlan {
+                    canonical_json: row.get(0)?,
+                    sha256: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn plan_metadata(stored: Option<&StoredPlan>) -> std::result::Result<Value, &'static str> {
+    let Some(stored) = stored else {
+        return Ok(json!({
+            "format_version": 1, "readiness": "requires_binding", "legs": [],
+            "warnings": ["An explicit market binding is required for a position plan."]
+        }));
+    };
+    if sha256(stored.canonical_json.as_bytes()) != stored.sha256 {
+        return Err(INVALID_PLAN);
+    }
+    let plan =
+        PositionPlanV2::from_json(stored.canonical_json.as_bytes()).map_err(|_| INVALID_PLAN)?;
+    let legs: Vec<_> = plan
+        .groups()
+        .iter()
+        .flat_map(|group| {
+            group.legs.iter().map(|leg| {
+                json!({
+                    "group_key": group.key, "key": leg.key, "instrument": leg.instrument.id,
+                    "entry": leg.entry, "allocation_bps": leg.allocation_bps,
+                })
+            })
+        })
+        .collect();
+    Ok(json!({
+        "format_version": 2, "readiness": "requires_compound_runner", "legs": legs,
+        "sha256": stored.sha256,
+        "warnings": ["This revision requires a compound position runner."]
+    }))
+}
+
+pub(crate) fn has_position_plan(db: &Connection, id: &str, version: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM strategy_position_plans WHERE strategy_id=?1 AND source_sha256=?2)",
+        params![id, version],
+        |row| row.get(0),
+    )?)
 }
 
 fn valid_source(source: &str) -> bool {
@@ -182,14 +278,22 @@ fn list(db: &Connection) -> Result<Response> {
     let mut stmt = db.prepare(
         "SELECT id, name, version, read_only FROM strategies WHERE deleted=0 ORDER BY read_only DESC, name, id",
     )?;
-    let entries = stmt
-        .query_map([], |row| {
-            Ok(json!({
-                "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
-                "version": row.get::<_, String>(2)?, "read_only": row.get::<_, bool>(3)?,
-            }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = stmt.query([])?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let version: String = row.get(2)?;
+        let stored = stored_plan(db, &id, &version)?;
+        let metadata = plan_metadata(stored.as_ref()).unwrap_or_else(|message| {
+            json!({
+                "readiness": "invalid", "warnings": [message], "legs": [],
+            })
+        });
+        entries.push(json!({
+            "id": id, "name": row.get::<_, String>(1)?, "version": version,
+            "read_only": row.get::<_, bool>(3)?, "plan_metadata": metadata,
+        }));
+    }
     Ok((200, json!({"strategies": entries})))
 }
 
@@ -215,6 +319,14 @@ fn detail(db: &Connection, id: &str, code: u16) -> Result<Response> {
     if sha256(source.as_bytes()) != version {
         return Ok(error(409, SOURCE_HASH_MISMATCH));
     }
+    let stored = stored_plan(db, id, &version)?;
+    let metadata = match plan_metadata(stored.as_ref()) {
+        Ok(metadata) => metadata,
+        Err(message) => return Ok(error(409, message)),
+    };
+    let position_plan = stored
+        .map(|stored| serde_json::from_str::<Value>(&stored.canonical_json))
+        .transpose()?;
     let mut stmt = db
         .prepare("SELECT sha256 FROM strategy_versions WHERE strategy_id=?1 ORDER BY rowid DESC")?;
     let versions = stmt
@@ -225,6 +337,7 @@ fn detail(db: &Connection, id: &str, code: u16) -> Result<Response> {
         json!({
             "id": id, "name": name, "version": version, "read_only": read_only,
             "source": source, "versions": versions,
+            "plan_metadata": metadata, "position_plan": position_plan,
         }),
     ))
 }
@@ -241,6 +354,10 @@ fn create(api: &Api, body: &[u8]) -> Result<Response> {
     {
         return Ok(error(400, "invalid strategy name or source"));
     }
+    let plan = match StoredPlan::decode(input.position_plan.as_deref()) {
+        Ok(plan) => plan,
+        Err(reason) => return Ok(error(400, &format!("position_plan: {reason}"))),
+    };
     let mut db = api.queue.db()?;
     let tx = db.transaction()?;
     let count: i64 = tx.query_row(
@@ -262,6 +379,9 @@ fn create(api: &Api, body: &[u8]) -> Result<Response> {
         params![id, name, version],
     )?;
     link_version(&tx, &id, &version)?;
+    if let Some(plan) = plan {
+        plan.save(&tx, &id, &version)?;
+    }
     let result = detail(&tx, &id, 201)?;
     if result.0 == 201 {
         tx.commit()?;
@@ -286,7 +406,10 @@ fn editable(db: &Connection, id: &str) -> Result<Option<Response>> {
 
 fn edit(db: &mut Connection, id: &str, body: &[u8]) -> Result<Response> {
     let Ok(input) = serde_json::from_slice::<Edit>(body) else {
-        return Ok(error(400, "expected source and optional expected_version"));
+        return Ok(error(
+            400,
+            "expected source and optional expected_version and position_plan",
+        ));
     };
     if !valid_source(&input.source) {
         return Ok(error(400, "invalid strategy source"));
@@ -301,35 +424,61 @@ fn edit(db: &mut Connection, id: &str, body: &[u8]) -> Result<Response> {
             "expected_version: expected a lowercase SHA-256 digest",
         ));
     }
+    let plan = match StoredPlan::decode(input.position_plan.as_deref()) {
+        Ok(plan) => plan,
+        Err(reason) => return Ok(error(400, &format!("position_plan: {reason}"))),
+    };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(response) = editable(&tx, id)? {
         return Ok(response);
     }
-    if let Some(expected) = &input.expected_version {
-        let matches: bool = tx.query_row(
-            "SELECT version=?2 FROM strategies WHERE id=?1",
-            params![id, expected],
-            |row| row.get(0),
-        )?;
-        if !matches {
-            return Ok(error(
-                409,
-                "expected_version: strategy changed, reload before saving",
-            ));
-        }
+    let current: String =
+        tx.query_row("SELECT version FROM strategies WHERE id=?1", [id], |row| {
+            row.get(0)
+        })?;
+    if input
+        .expected_version
+        .as_ref()
+        .is_some_and(|expected| expected != &current)
+    {
+        return Ok(error(
+            409,
+            "expected_version: strategy changed, reload before saving",
+        ));
+    }
+    if plan.is_none() && has_position_plan(&tx, id, &current)? {
+        return Ok(error(
+            409,
+            "position_plan: required when editing a planned revision",
+        ));
+    }
+    if plan.is_some() && input.expected_version.is_none() {
+        return Ok(error(
+            409,
+            "expected_version: required when saving a position plan",
+        ));
     }
     let version = sha256(input.source.as_bytes());
-    let full: bool = tx.query_row(
-        "SELECT count(*)>=?3 AND count(CASE WHEN sha256=?2 THEN 1 END)=0
+    let (full, already_linked): (bool, bool) = tx.query_row(
+        "SELECT count(*)>=?3, count(CASE WHEN sha256=?2 THEN 1 END)>0
          FROM strategy_versions WHERE strategy_id=?1",
         params![id, version, MAX_VERSIONS],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if full {
+    if full && !already_linked {
         return Ok(error(409, "strategy version capacity reached"));
+    }
+    if already_linked && stored_plan(&tx, id, &version)? != plan {
+        return Ok(error(
+            409,
+            "position_plan: cannot change the plan attached to an existing source revision",
+        ));
     }
     let version = save_source(&tx, &input.source)?;
     link_version(&tx, id, &version)?;
+    if let Some(plan) = plan.filter(|_| !already_linked) {
+        plan.save(&tx, id, &version)?;
+    }
     tx.execute(
         "UPDATE strategies SET version=?2 WHERE id=?1",
         params![id, version],
