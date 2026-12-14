@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 use dec::{Context, Rounding};
-use glitch_polymarket::{Book, Decimal, Market, QuoteTime, Side, validate_book};
+use glitch_polymarket::{
+    Book, Decimal, Market, MarketLifecycle, MarketObservation, QuoteTime, Side, validate_book,
+};
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,8 @@ pub enum PrepareError {
     Timing,
     FeeCeiling,
     Outcome,
+    Unavailable,
+    Inventory,
     Book(glitch_polymarket::Error),
     Precision,
     ShareCap,
@@ -48,7 +52,11 @@ impl std::fmt::Display for PrepareError {
             Self::Limits => "invalid order limits",
             Self::Timing => "outside the permitted execution window",
             Self::FeeCeiling => "market fee exceeds the ceiling",
-            Self::Outcome => "book token differs from the requested outcome",
+            Self::Outcome => "market, network, or token differs from the pinned outcome",
+            Self::Unavailable => "outcome market evidence is unavailable",
+            Self::Inventory => {
+                "expected fresh, sufficient inventory for the pinned account and outcome"
+            }
             Self::Book(error) => return write!(f, "invalid order book: {error}"),
             Self::Precision => "invalid order size, tick, or cash precision",
             Self::ShareCap => "buy shares exceed the total position share cap",
@@ -241,6 +249,98 @@ pub fn prepare_order<'a>(
         cash_reserve: if buy { notional } else { Decimal::from(0u8) },
         fee_reserve,
     })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OutcomeBinding<'a> {
+    pub market: &'a Market,
+    pub network: &'a str,
+    pub account: &'a str,
+    pub token: &'a str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ConfirmedInventory<'a> {
+    pub account: &'a str,
+    pub network: &'a str,
+    pub condition: &'a str,
+    pub token: &'a str,
+    pub source_ms: u64,
+    pub held: Decimal,
+    pub sellable: Decimal,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OutcomeSnapshot<'a> {
+    pub market: &'a Market,
+    pub network: &'a str,
+    pub observation: MarketObservation<'a>,
+    pub book: &'a Book,
+    pub inventory: ConfirmedInventory<'a>,
+}
+
+pub fn prepare_outcome<'a>(
+    binding: OutcomeBinding<'a>,
+    snapshot: Option<OutcomeSnapshot<'_>>,
+    order: Order<'a>,
+    limits: Limits,
+    now_ms: u64,
+) -> Result<PreparedFok<'a>, PrepareError> {
+    let snapshot = snapshot.ok_or(PrepareError::Unavailable)?;
+    let spec = binding.market.spec();
+    if binding.network.is_empty()
+        || binding.network != snapshot.network
+        || spec != snapshot.market.spec()
+        || binding.token != binding.market.token_for(order.outcome)
+    {
+        return Err(PrepareError::Outcome);
+    }
+    let lifecycle = binding
+        .market
+        .lifecycle(snapshot.observation, now_ms)
+        .map_err(PrepareError::Book)?;
+    if lifecycle != MarketLifecycle::Open {
+        return Err(PrepareError::Book(glitch_polymarket::Error::EntryClosed(
+            lifecycle,
+        )));
+    }
+    if !matches!(
+        now_ms.checked_sub(snapshot.observation.source_ms),
+        Some(age) if age <= limits.max_age_ms
+    ) {
+        return Err(PrepareError::Timing);
+    }
+    let prepared = prepare_order(binding.market, snapshot.book, order, limits, now_ms)?;
+    let inventory = snapshot.inventory;
+    if binding.account.is_empty()
+        || inventory.account != binding.account
+        || inventory.network != binding.network
+        || inventory.condition != spec.condition_id
+        || inventory.token != binding.token
+        || !matches!(now_ms.checked_sub(inventory.source_ms), Some(age) if age <= limits.max_age_ms)
+        || !nonnegative_inventory(inventory.held)
+        || !nonnegative_inventory(inventory.sellable)
+        || inventory.sellable > inventory.held
+        || (order.direction == Direction::Sell && order.shares > inventory.sellable)
+    {
+        return Err(PrepareError::Inventory);
+    }
+    if order.direction == Direction::Buy {
+        let mut available = limits.max_total_position_shares;
+        let mut arithmetic = Context::default();
+        arithmetic
+            .set_precision(60)
+            .map_err(|_| PrepareError::Precision)?;
+        arithmetic.sub(&mut available, &inventory.held);
+        if order.shares > available {
+            return Err(PrepareError::ShareCap);
+        }
+    }
+    Ok(prepared)
+}
+
+fn nonnegative_inventory(amount: Decimal) -> bool {
+    amount.is_finite() && (amount.is_zero() || positive_decimal(amount, DECIMALS.maximum))
 }
 
 #[cfg(test)]
