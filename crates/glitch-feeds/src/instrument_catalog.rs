@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use glitch_engine::position_plan::Instrument as PlanInstrument;
 pub use glitch_engine::position_plan::{InstrumentId, Product};
 use serde::Serialize;
 
@@ -88,6 +89,8 @@ pub enum AdmissionError {
     Unsupported(Operation),
     #[error("instrument is not active for execution")]
     Inactive,
+    #[error("instrument quote unit differs from the plan")]
+    QuoteMismatch,
 }
 
 impl Catalog {
@@ -142,6 +145,28 @@ impl Catalog {
         id: &InstrumentId,
         required: &[Operation],
     ) -> Result<(), AdmissionError> {
+        self.admit(preview_revision, id, required).map(|_| ())
+    }
+
+    pub fn revalidate_binding(
+        &self,
+        preview_revision: &str,
+        binding: &PlanInstrument,
+        required: Operation,
+    ) -> Result<(), AdmissionError> {
+        let instrument = self.admit(preview_revision, &binding.id, &[required])?;
+        if instrument.quote != binding.quote_unit {
+            return Err(AdmissionError::QuoteMismatch);
+        }
+        Ok(())
+    }
+
+    fn admit(
+        &self,
+        preview_revision: &str,
+        id: &InstrumentId,
+        required: &[Operation],
+    ) -> Result<&Instrument, AdmissionError> {
         if self.revision != preview_revision {
             return Err(AdmissionError::RevisionChanged);
         }
@@ -161,6 +186,6 @@ impl Catalog {
                 return Err(AdmissionError::Inactive);
             }
         }
-        Ok(())
+        Ok(instrument)
     }
 }

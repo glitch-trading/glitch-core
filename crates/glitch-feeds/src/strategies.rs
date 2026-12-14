@@ -139,6 +139,15 @@ impl StoredPlan {
         )?;
         Ok(())
     }
+
+    fn verified(&self) -> std::result::Result<(PositionPlanV2, &str), &'static str> {
+        if sha256(self.canonical_json.as_bytes()) != self.sha256 {
+            return Err(INVALID_PLAN);
+        }
+        let plan =
+            PositionPlanV2::from_json(self.canonical_json.as_bytes()).map_err(|_| INVALID_PLAN)?;
+        Ok((plan, &self.sha256))
+    }
 }
 
 fn stored_plan(db: &Connection, id: &str, version: &str) -> Result<Option<StoredPlan>> {
@@ -157,18 +166,13 @@ fn stored_plan(db: &Connection, id: &str, version: &str) -> Result<Option<Stored
         .optional()?)
 }
 
-fn plan_metadata(stored: Option<&StoredPlan>) -> std::result::Result<Value, &'static str> {
-    let Some(stored) = stored else {
-        return Ok(json!({
+fn plan_metadata(verified: Option<&(PositionPlanV2, &str)>) -> Value {
+    let Some((plan, digest)) = verified else {
+        return json!({
             "format_version": 1, "readiness": "requires_binding", "legs": [],
             "warnings": ["An explicit market binding is required for a position plan."]
-        }));
+        });
     };
-    if sha256(stored.canonical_json.as_bytes()) != stored.sha256 {
-        return Err(INVALID_PLAN);
-    }
-    let plan =
-        PositionPlanV2::from_json(stored.canonical_json.as_bytes()).map_err(|_| INVALID_PLAN)?;
     let legs: Vec<_> = plan
         .groups()
         .iter()
@@ -181,11 +185,11 @@ fn plan_metadata(stored: Option<&StoredPlan>) -> std::result::Result<Value, &'st
             })
         })
         .collect();
-    Ok(json!({
+    json!({
         "format_version": 2, "readiness": "requires_compound_runner", "legs": legs,
-        "sha256": stored.sha256,
+        "sha256": digest,
         "warnings": ["This revision requires a compound position runner."]
-    }))
+    })
 }
 
 pub(crate) fn has_position_plan(db: &Connection, id: &str, version: &str) -> Result<bool> {
@@ -270,14 +274,14 @@ pub fn route(api: &Api, method: &str, path: &str, query: &str, body: &[u8]) -> R
             return Ok(error(400, "version: expected a lowercase SHA-256 digest"));
         }
         let db = api.queue.db()?;
-        return detail(&db, id, Some(version), 200);
+        return detail(&db, id, Some(version), 200, None);
     }
     if !valid_id(tail) {
         return Ok(error(404, "unknown strategy"));
     }
     let mut db = api.queue.db()?;
     match method {
-        "GET" => detail(&db, tail, None, 200),
+        "GET" => detail(&db, tail, None, 200, Some(api)),
         "PUT" => edit(&mut db, tail, body),
         "DELETE" => remove(&db, tail),
         _ => Ok(error(405, "method not allowed")),
@@ -294,11 +298,12 @@ fn list(db: &Connection) -> Result<Response> {
         let id: String = row.get(0)?;
         let version: String = row.get(2)?;
         let stored = stored_plan(db, &id, &version)?;
-        let metadata = plan_metadata(stored.as_ref()).unwrap_or_else(|message| {
-            json!({
+        let metadata = match stored.as_ref().map(StoredPlan::verified).transpose() {
+            Ok(verified) => plan_metadata(verified.as_ref()),
+            Err(message) => json!({
                 "readiness": "invalid", "warnings": [message], "legs": [],
-            })
-        });
+            }),
+        };
         entries.push(json!({
             "id": id, "name": row.get::<_, String>(1)?, "version": version,
             "read_only": row.get::<_, bool>(3)?, "plan_metadata": metadata,
@@ -307,7 +312,13 @@ fn list(db: &Connection) -> Result<Response> {
     Ok((200, json!({"strategies": entries})))
 }
 
-fn detail(db: &Connection, id: &str, version: Option<&str>, code: u16) -> Result<Response> {
+fn detail(
+    db: &Connection,
+    id: &str,
+    version: Option<&str>,
+    code: u16,
+    preview_api: Option<&Api>,
+) -> Result<Response> {
     let entry = db
         .query_row(
             "SELECT s.name, v.sha256, s.read_only, src.source FROM strategies s
@@ -331,9 +342,17 @@ fn detail(db: &Connection, id: &str, version: Option<&str>, code: u16) -> Result
         return Ok(error(409, SOURCE_HASH_MISMATCH));
     }
     let stored = stored_plan(db, id, &version)?;
-    let metadata = match plan_metadata(stored.as_ref()) {
-        Ok(metadata) => metadata,
+    let verified = match stored.as_ref().map(StoredPlan::verified).transpose() {
+        Ok(verified) => verified,
         Err(message) => return Ok(error(409, message)),
+    };
+    let metadata = plan_metadata(verified.as_ref());
+    let catalog_preview = match (preview_api, verified.as_ref()) {
+        (Some(api), Some((plan, _))) => Some(crate::markets::instruments::plan_preview(
+            api.markets.as_ref(),
+            plan,
+        )?),
+        _ => None,
     };
     let position_plan = stored
         .map(|stored| serde_json::from_str::<Value>(&stored.canonical_json))
@@ -343,14 +362,20 @@ fn detail(db: &Connection, id: &str, version: Option<&str>, code: u16) -> Result
     let versions = stmt
         .query_map([id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok((
-        code,
-        json!({
-            "id": id, "name": name, "version": version, "read_only": read_only,
-            "source": source, "versions": versions,
-            "plan_metadata": metadata, "position_plan": position_plan,
-        }),
-    ))
+    let mut entry = json!({
+        "id": id, "name": name, "version": version, "read_only": read_only,
+        "source": source, "versions": versions,
+        "plan_metadata": metadata, "position_plan": position_plan,
+    });
+    if let Some(preview) = catalog_preview {
+        drop(
+            entry
+                .as_object_mut()
+                .ok_or("expected strategy detail object")?
+                .insert("catalog_preview".into(), preview),
+        );
+    }
+    Ok((code, entry))
 }
 
 fn create(api: &Api, body: &[u8]) -> Result<Response> {
@@ -393,7 +418,7 @@ fn create(api: &Api, body: &[u8]) -> Result<Response> {
     if let Some(plan) = plan {
         plan.save(&tx, &id, &version)?;
     }
-    let result = detail(&tx, &id, None, 201)?;
+    let result = detail(&tx, &id, None, 201, None)?;
     if result.0 == 201 {
         tx.commit()?;
     }
@@ -494,7 +519,7 @@ fn edit(db: &mut Connection, id: &str, body: &[u8]) -> Result<Response> {
         "UPDATE strategies SET version=?2 WHERE id=?1",
         params![id, version],
     )?;
-    let result = detail(&tx, id, None, 200)?;
+    let result = detail(&tx, id, None, 200, None)?;
     if result.0 == 200 {
         tx.commit()?;
     }

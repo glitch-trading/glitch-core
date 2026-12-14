@@ -829,6 +829,22 @@ mod tests {
         );
         let id = entry["id"].as_str().ok_or("missing id")?;
         let path = format!("/api/strategies/{id}");
+        assert_eq!(send(&api, "GET", &path, None, false).0, 403);
+        let (status, detail) = send(&api, "GET", &path, None, true);
+        assert_eq!(status, 200);
+        assert_eq!(detail["version"], entry["version"]);
+        assert_eq!(
+            detail["plan_metadata"]["readiness"],
+            "requires_compound_runner"
+        );
+        assert_eq!(
+            detail["catalog_preview"]["subscriptions"][0]["reason"],
+            "instrument is unavailable"
+        );
+        assert_eq!(
+            detail["catalog_preview"]["legs"][0]["reason"],
+            "instrument is unavailable"
+        );
         let (_, list) = send(&api, "GET", "/api/strategies", None, true);
         assert!(
             list["strategies"]
@@ -855,7 +871,7 @@ mod tests {
         );
         assert_eq!(status, 409);
         assert!(rejection.to_string().contains("position_plan"));
-        assert_eq!(send(&api, "GET", &path, None, true), (200, entry));
+        assert_eq!(send(&api, "GET", &path, None, true), (200, detail));
         Ok(())
     }
 
@@ -896,7 +912,13 @@ mod tests {
         assert_eq!(recovered["version"], sha256(source.as_bytes()));
         assert_eq!(recovered["position_plan"], original["position_plan"]);
         assert_eq!(recovered["plan_metadata"], original["plan_metadata"]);
-        assert_eq!(send(&api, "GET", &path, None, true), (200, current));
+        let (status, mut fetched) = send(&api, "GET", &path, None, true);
+        assert_eq!(status, 200);
+        let preview = fetched
+            .as_object_mut()
+            .and_then(|o| o.remove("catalog_preview"));
+        assert!(preview.is_some());
+        assert_eq!(fetched, current);
 
         let foreign = format!("/api/strategies/breakout/versions/{version}");
         assert_eq!(send(&api, "GET", &foreign, None, true).0, 404);
@@ -993,6 +1015,10 @@ mod tests {
             .execute_batch("DROP TRIGGER reject_plan")?;
         let (status, planned) = edit("# planned", &legacy["version"], plan);
         assert_eq!(status, 200, "{planned}");
+        let (status, before) = send(&first, "GET", &path, None, true);
+        assert_eq!(status, 200);
+        assert_eq!(before["position_plan"], planned["position_plan"]);
+        assert_eq!(before["version"], planned["version"]);
         assert_eq!(edit("# stale", &legacy["version"], plan).0, 409);
         drop(first);
 
@@ -1000,7 +1026,7 @@ mod tests {
             let reopened = open()?;
             assert_eq!(
                 send(&reopened, "GET", &path, None, true),
-                (200, planned.clone())
+                (200, before.clone())
             );
             let db = reopened.queue.db()?;
             let count: i64 = db.query_row(
