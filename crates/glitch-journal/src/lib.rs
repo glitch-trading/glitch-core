@@ -6,6 +6,8 @@ use std::cmp::Ordering;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
+pub mod compound;
+
 #[cfg(test)]
 mod tests;
 
@@ -363,6 +365,7 @@ impl Journal {
             }
             _ => return Err(Error::Format),
         }
+        tx.execute_batch(include_str!("compound.sql"))?;
         tx.commit()?;
         Ok(Self {
             db,

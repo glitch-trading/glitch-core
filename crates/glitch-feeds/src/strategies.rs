@@ -8,6 +8,10 @@ use crate::{
     http::{Api, Response, error},
 };
 
+mod migration;
+#[cfg(test)]
+mod migration_test;
+
 pub(crate) const SOURCE_HASH_MISMATCH: &str = "source: SHA-256 does not match version";
 
 const MAX_SOURCE_BYTES: usize = 8 * 1024;
@@ -34,6 +38,7 @@ pub fn initialize(db: &mut Connection) -> Result<()> {
             PRIMARY KEY (strategy_id, sha256)
          ) STRICT;",
     )?;
+    migration::initialize(&tx)?;
     for (id, name, source) in [
         (
             "breakout",
@@ -75,6 +80,7 @@ fn save_source(db: &Connection, source: &str) -> Result<String> {
         "INSERT INTO strategy_sources VALUES (?1, ?2) ON CONFLICT DO NOTHING",
         params![version, source],
     )?;
+    migration::store(db, &version, source)?;
     Ok(version)
 }
 
@@ -98,6 +104,7 @@ struct Create {
 struct Edit {
     source: String,
     expected_version: Option<String>,
+    format_version: Option<u16>,
 }
 
 fn valid_source(source: &str) -> bool {
@@ -182,7 +189,7 @@ fn list(db: &Connection) -> Result<Response> {
     let mut stmt = db.prepare(
         "SELECT id, name, version, read_only FROM strategies WHERE deleted=0 ORDER BY read_only DESC, name, id",
     )?;
-    let entries = stmt
+    let mut entries = stmt
         .query_map([], |row| {
             Ok(json!({
                 "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
@@ -190,7 +197,22 @@ fn list(db: &Connection) -> Result<Response> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok((200, json!({"strategies": entries})))
+    for entry in &mut entries {
+        let version = entry
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing version")?;
+        let mut position = migration::load(db, version)?;
+        if let Some(fields) = position.as_object_mut() {
+            drop(fields.remove("plans"));
+        }
+        let fields = entry.as_object_mut().ok_or("invalid strategy metadata")?;
+        drop(fields.insert("position".into(), position));
+    }
+    Ok((
+        200,
+        json!({"strategies": entries,"runner_review":migration::runner_review(db)?}),
+    ))
 }
 
 fn detail(db: &Connection, id: &str, code: u16) -> Result<Response> {
@@ -224,7 +246,7 @@ fn detail(db: &Connection, id: &str, code: u16) -> Result<Response> {
         code,
         json!({
             "id": id, "name": name, "version": version, "read_only": read_only,
-            "source": source, "versions": versions,
+            "source": source, "versions": versions, "position":migration::load(db,&version)?,
         }),
     ))
 }
@@ -305,18 +327,32 @@ fn edit(db: &mut Connection, id: &str, body: &[u8]) -> Result<Response> {
     if let Some(response) = editable(&tx, id)? {
         return Ok(response);
     }
-    if let Some(expected) = &input.expected_version {
-        let matches: bool = tx.query_row(
-            "SELECT version=?2 FROM strategies WHERE id=?1",
-            params![id, expected],
-            |row| row.get(0),
-        )?;
-        if !matches {
-            return Ok(error(
-                409,
-                "expected_version: strategy changed, reload before saving",
-            ));
-        }
+    let current: String =
+        tx.query_row("SELECT version FROM strategies WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    if input
+        .expected_version
+        .as_ref()
+        .is_some_and(|expected| *expected != current)
+    {
+        return Ok(error(
+            409,
+            "expected_version: strategy changed, reload before saving",
+        ));
+    }
+    let old = migration::load(&tx, &current)?;
+    let paired = old
+        .get("legs")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|legs| legs.len() > 1);
+    if input.format_version.is_some_and(|v| v != 2)
+        || (paired && (input.format_version != Some(2) || input.expected_version.is_none()))
+    {
+        return Ok(error(
+            409,
+            "Use an editor that supports position format 2 and sends expected_version.",
+        ));
     }
     let version = sha256(input.source.as_bytes());
     let full: bool = tx.query_row(

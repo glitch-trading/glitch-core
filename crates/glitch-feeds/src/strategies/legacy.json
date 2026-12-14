@@ -1,0 +1,12 @@
+[
+ {"source":"target = 1","ready":false,"warning":"orders.binding"},
+ {"source":"trigger()\n# orders: hyperliquid mainnet BTC follow","ready":true,"targets":[[-1],[0],[1]]},
+ {"source":"trigger()\n# orders: hyperliquid testnet ETH long","ready":true,"targets":[[0],[0],[1]]},
+ {"source":"trigger()\n# orders: hyperliquid mainnet BTC short","ready":true,"targets":[[0],[0],[-1]]},
+ {"source":"trigger()\n# orders: hyperliquid mainnet BTC short | polymarket YES 35 eth-up","ready":false,"warning":"orders.prediction.token","targets":[[0,0],[0,0],[-1,1]]},
+ {"source":"trigger()\n# orders: hyperliquid mainnet SOL long | polymarket NO 50 sol-up","ready":false,"warning":"orders.prediction.token","targets":[[0,0],[0,0],[1,1]]},
+ {"source":"trigger()\n# orders: hyperliquid mainnet BTC short | polymarket YES 35 replace-market-slug","ready":false,"warning":"orders.prediction.slug"},
+ {"source":"trigger()\n# orders: hyperliquid mainnet BTC short | polymarket YES 100 eth-up","ready":false,"warning":"orders.prediction.percent"},
+ {"source":"trigger()\n# orders: hyperliquid mainnet BTC short\n# orders: x","ready":false,"warning":"orders.directive"},
+ {"source":"trigger()\n# orders: v3","ready":false,"warning":"orders.perpetual"}
+]
