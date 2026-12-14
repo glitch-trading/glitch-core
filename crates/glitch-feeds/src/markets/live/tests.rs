@@ -114,12 +114,33 @@ fn routes_use_retained_books_and_keep_quote_gaps() -> Result<()> {
 }
 
 #[test]
+fn rejects_submillisecond_book_regression() -> Result<()> {
+    let mut history = History::default();
+    let received = START + 1_000;
+    let mut value = fixture();
+    history.record(observation(&value, received)?)?;
+    value["sequence"] = json!(901);
+    value["time"] = json!("2025-01-01T00:00:00.123455999Z");
+    assert!(history.record(observation(&value, received)?).is_err());
+    assert_eq!(
+        history.latest(received).map(|book| book.sequence),
+        Some(900)
+    );
+    value["time"] = json!("2025-01-01T00:00:00.123456001Z");
+    history.record(observation(&value, received)?)?;
+    assert_eq!(
+        history.latest(received).map(|book| book.sequence),
+        Some(901)
+    );
+    Ok(())
+}
+
+#[test]
 fn retention_caps_snapshots_and_rejects_regressions() -> Result<()> {
     let mut history = History::default();
     for minute in 0..=1_440 {
         let received = START + minute * MINUTE;
         let mut item = observation(&fixture(), received + 1_000)?;
-        item.book.source_time_ms = received;
         item.sequence += u64::try_from(minute)?;
         history.record(item)?;
     }
