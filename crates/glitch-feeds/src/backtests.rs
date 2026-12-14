@@ -12,7 +12,7 @@ use crate::{
     Queue, Result,
     coverage::valid_id,
     http::{Response, error, now_ms},
-    strategies::valid_sha256,
+    strategies::{SOURCE_HASH_MISMATCH, sha256 as source_sha256, valid_sha256},
 };
 
 const HOUR_MS: i64 = 3_600_000;
@@ -194,14 +194,19 @@ pub fn enqueue(
         return Ok(error(404, "unknown hourly candle archive"));
     };
     let db = queue.db()?;
-    let available: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM strategies JOIN strategy_versions ON id=strategy_id
-         WHERE id=?1 AND deleted=0 AND sha256=?2)",
-        params![strategy_id, request.version],
-        |row| row.get(0),
-    )?;
-    if !available {
+    let source: Option<String> = db
+        .query_row(
+            "SELECT source FROM strategies JOIN strategy_versions ON id=strategy_id
+         JOIN strategy_sources USING (sha256) WHERE id=?1 AND deleted=0 AND sha256=?2",
+            params![strategy_id, request.version],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(source) = source else {
         return Ok(error(404, "unknown strategy or version"));
+    };
+    if source_sha256(source.as_bytes()) != request.version {
+        return Ok(error(409, SOURCE_HASH_MISMATCH));
     }
     let full: bool = db.query_row(
         "SELECT (SELECT count(*) FROM backtests WHERE state IN ('queued','running')) >= ?1
@@ -250,12 +255,12 @@ pub fn work_one(queue: &Queue, root: &Path, runner: &impl Runner) -> Result<bool
     let claimed = db.query_row(
         "UPDATE backtests SET state='running'
          WHERE id=?1 AND state='queued'
-         RETURNING id, request, archive, (SELECT source FROM strategy_sources WHERE sha256=strategy_sha256)",
+         RETURNING id, request, archive, strategy_sha256, (SELECT source FROM strategy_sources WHERE sha256=strategy_sha256)",
         [next],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?)),
     ).optional()?;
     drop(db);
-    let Some((id, request, archive, source)) = claimed else {
+    let Some((id, request, archive, version, source)) = claimed else {
         return Ok(true);
     };
     let check_cancel = || {
@@ -266,16 +271,26 @@ pub fn work_one(queue: &Queue, root: &Path, runner: &impl Runner) -> Result<bool
         )?)
     };
     let outcome = match (
-        serde_json::from_str(&request),
+        serde_json::from_str::<Request>(&request),
         serde_json::from_str(&archive),
+        source,
     ) {
-        (Ok(request), Ok(archive)) => runner.run(Work {
-            archive_root: root,
-            request,
-            archive,
-            source,
-            check_cancel: &check_cancel,
-        }),
+        (Ok(request), Ok(archive), Some(source))
+            if version == request.version && source_sha256(source.as_bytes()) == version =>
+        {
+            runner.run(Work {
+                archive_root: root,
+                request,
+                archive,
+                source,
+                check_cancel: &check_cancel,
+            })
+        }
+        (Ok(_), Ok(_), _) => Outcome {
+            data_sha256: None,
+            log: String::new(),
+            result: Err(SOURCE_HASH_MISMATCH.into()),
+        },
         _ => Outcome {
             data_sha256: None,
             log: String::new(),
@@ -781,6 +796,154 @@ mod tests {
                 }),
             }
         }
+    }
+
+    #[test]
+    fn stale_strategy_edit_leaves_history_intact() -> Result<()> {
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let (status, original) = send(
+            &api,
+            "POST",
+            "/api/strategies",
+            Some(json!({"name": "Example", "source": "# original\r\n"})),
+            true,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(original["version"], sha256(b"# original\r\n"));
+        let path = format!(
+            "/api/strategies/{}",
+            original["id"].as_str().ok_or("missing id")?
+        );
+        let save = |source| {
+            send(
+                &api,
+                "PUT",
+                &path,
+                Some(json!({"source": source, "expected_version": original["version"]})),
+                true,
+            )
+        };
+        assert_eq!(
+            send(
+                &api,
+                "PUT",
+                &path,
+                Some(json!({"source": "# invalid", "expected_version": "unknown"})),
+                true
+            )
+            .0,
+            400,
+        );
+        let (status, current) = save("# saved");
+        assert_eq!(status, 200);
+        let (status, _) = save("# stale");
+        assert_eq!(status, 409);
+        assert_eq!(send(&api, "GET", &path, None, true), (200, current));
+        let stale_rows: i64 = api.queue.db()?.query_row(
+            "SELECT count(*) FROM strategy_sources WHERE sha256=?1",
+            [sha256(b"# stale")],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stale_rows, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_strategy_edit_preserves_source_and_queued_reference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let jobs = dir.path().join("jobs.sqlite3");
+        let open = || api(Queue::new(Connection::open(&jobs)?)?);
+        let first = open()?;
+        let source = "# original\r\n";
+        let (status, draft) = send(
+            &first,
+            "POST",
+            "/api/strategies",
+            Some(json!({"name": "Example", "source": source})),
+            true,
+        );
+        assert_eq!(status, 201);
+        let id = draft["id"].as_str().ok_or("missing id")?;
+        let path = format!("/api/strategies/{id}");
+        let run = queue_trial(&first, id, &draft["version"])?;
+        first.queue.db()?.execute_batch(
+            "CREATE TRIGGER interrupt_edit BEFORE UPDATE OF version ON strategies
+             WHEN OLD.read_only=0 BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END;",
+        )?;
+        let (status, _) = send(
+            &first,
+            "PUT",
+            &path,
+            Some(json!({"source": "# interrupted", "expected_version": draft["version"]})),
+            true,
+        );
+        assert_eq!(status, 500);
+        drop(first);
+
+        for _ in 0..2 {
+            let reopened = open()?;
+            assert_eq!(
+                send(&reopened, "GET", &path, None, true),
+                (200, draft.clone())
+            );
+            let db = reopened.queue.db()?;
+            let sources: i64 =
+                db.query_row("SELECT count(*) FROM strategy_sources", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(sources, 3);
+            let reference: (String, String) = db.query_row(
+                "SELECT strategy_sha256, state FROM backtests WHERE id=?1",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(reference, (sha256(source.as_bytes()), "queued".into()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_strategy_source_cannot_run() -> Result<()> {
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let (_, draft) = send(
+            &api,
+            "POST",
+            "/api/strategies",
+            Some(json!({"name": "Example", "source": "# original"})),
+            true,
+        );
+        let strategy = draft["id"].as_str().ok_or("missing id")?;
+        let run = queue_trial(&api, strategy, &draft["version"])?;
+        api.queue.db()?.execute(
+            "UPDATE strategy_sources SET source='# changed' WHERE sha256=?1",
+            [sha256(b"# original")],
+        )?;
+        let path = format!("/api/strategies/{strategy}");
+        assert_eq!(send(&api, "GET", &path, None, true).0, 409);
+        let input = request(&draft["version"], "hl-btc-1h");
+        assert_eq!(
+            send(
+                &api,
+                "POST",
+                &format!("{path}/backtests"),
+                Some(input),
+                true
+            )
+            .0,
+            409
+        );
+        assert!(work_one(
+            &api.queue,
+            Path::new("fixture-archive"),
+            &FixtureRunner {
+                queue: &api.queue,
+                cancel: None
+            },
+        )?);
+        let (_, result) = send(&api, "GET", &format!("/api/backtests/{run}"), None, true);
+        assert_eq!(result["state"], "failed");
+        assert_eq!(result["error"], SOURCE_HASH_MISMATCH);
+        Ok(())
     }
 
     #[test]
