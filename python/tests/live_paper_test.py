@@ -197,11 +197,12 @@ def test_funding_stream_rejects_price_events() -> None:
         session.observe(stream, fake)
 
 
-def test_missing_candle_restarts_only_dependent_warmup() -> None:
+@pytest.mark.parametrize(("freshness", "missing"), [(0, "stale"), (HOUR, "gap")])
+def test_missing_candle_restarts_only_dependent_warmup(freshness: int, missing: str) -> None:
     secondary = Stream("venue-b/BTC-USD", "candle")
     session = Synchronizer(
         (
-            group(Input("secondary", secondary, 3 * HOUR, 2, 0)),
+            group(Input("secondary", secondary, 3 * HOUR, 2, freshness)),
             group(name="independent"),
         )
     )
@@ -223,4 +224,28 @@ def test_missing_candle_restarts_only_dependent_warmup() -> None:
             assert decision.snapshot.inputs[1].observations == (candle(hour - 1), candle(hour))
         else:
             assert decision.decision_id is None
-            assert decision.snapshot.inputs[1].missing == ("stale" if hour == 3 else "warmup")
+            assert decision.snapshot.inputs[1].missing == (missing if hour == 3 else "warmup")
+
+
+def test_optional_candle_from_previous_hour_is_not_carried_forward() -> None:
+    secondary = Stream("venue-b/BTC-USD", "candle")
+    session = Synchronizer((group(Input("secondary", secondary, HOUR, 1, HOUR, required=False)),))
+    assert session.observe(secondary, candle(1))
+    assert session.observe(SIGNAL, candle(2))
+
+    decision = session.evaluate("strategy", 2 * HOUR, 2 * HOUR)
+    assert decision.decision_id is not None
+    assert decision.snapshot.inputs[1].missing == "gap"
+    assert decision.snapshot.inputs[1].observations == ()
+
+
+def test_delayed_evaluation_uses_secondary_candles_through_the_trigger_hour() -> None:
+    secondary = Stream("venue-b/BTC-USD", "candle")
+    session = Synchronizer((group(Input("secondary", secondary, 2 * HOUR, 1, HOUR)),))
+    assert session.observe(SIGNAL, candle(1))
+    assert session.observe(secondary, candle(1))
+    assert session.observe(secondary, candle(2))
+
+    decision = session.evaluate("strategy", HOUR, 2 * HOUR)
+    assert decision.decision_id is not None
+    assert decision.snapshot.inputs[1].observations == (candle(1),)

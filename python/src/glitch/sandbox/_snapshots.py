@@ -132,10 +132,13 @@ class _Buffer:
     gap_ns: int | None = None
     evicted_ns: int | None = None
 
-    def window(self, spec: Input, hour: int, cutoff: int) -> InputWindow:
+    def window(self, spec: Input, hour: int, cutoff: int, *, trigger: bool) -> InputWindow:
         start = cutoff - spec.window_ns
+        synchronized_candle = spec.stream.kind == "candle" and not trigger
         # keep: Match the hourly worker's strict close boundary for settled funding.
         end = hour if spec.stream.kind == "funding" else cutoff + 1
+        if synchronized_candle:
+            end = hour + 1
         latest = next((row for row in reversed(self.observations) if row.event.time_ns < end), None)
         if self.evicted_ns is not None and self.evicted_ns >= start:
             missing: Missing = "retention"
@@ -143,6 +146,8 @@ class _Buffer:
             missing = "gap" if not self.observations and self.gap_ns is not None else "missing"
         elif cutoff - latest.event.time_ns > spec.freshness_ns:
             missing = "stale"
+        elif synchronized_candle and latest.event.time_ns != hour:
+            missing = "gap"
         else:
             rows = tuple(row for row in self.observations if start <= row.event.time_ns < end)
             if len(rows) >= spec.warmup:
@@ -238,7 +243,10 @@ class Synchronizer:
             return Evaluation(previous, reason="duplicate_trigger")
 
         group = self._groups[group_name]
-        windows = tuple(self._buffers[spec.stream].window(spec, hour_ns, cutoff_ns) for spec in group.inputs)
+        windows = tuple(
+            self._buffers[spec.stream].window(spec, hour_ns, cutoff_ns, trigger=spec.name == group.trigger)
+            for spec in group.inputs
+        )
         latest = max(
             (
                 window.observations[-1].event.time_ns
