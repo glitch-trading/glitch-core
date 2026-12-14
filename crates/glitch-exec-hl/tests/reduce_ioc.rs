@@ -176,6 +176,12 @@ fn timeout_survives_restart_and_can_only_be_reconciled_by_client_id() {
 
     let mut journal = fixture.journal();
     assert!(matches!(
+        submit(&mut journal, ID, |_| panic!(
+            "timeout retry reached dispatch"
+        )),
+        Err(ReduceIocError::Journal(glitch_journal::Error::Duplicate))
+    ));
+    assert!(matches!(
         submit(&mut journal, NEXT, |_| panic!("unresolved order")),
         Err(ReduceIocError::Journal(glitch_journal::Error::Unresolved))
     ));
