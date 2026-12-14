@@ -57,6 +57,7 @@ fn handle(
     host: &str,
     proxy: Option<&Proxy<'_>>,
 ) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
     let deadline = Instant::now() + TIMEOUT;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let mut buffer = [0; LIMIT];
@@ -279,3 +280,7 @@ impl<W: Write> Response<W> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/viewer_http/slow_reader.rs"]
+mod tests;
