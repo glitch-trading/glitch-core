@@ -262,12 +262,22 @@ pub fn route(api: &Api, method: &str, path: &str, query: &str, body: &[u8]) -> R
             glitch_lab::evidence::dashboard::strategy_evidence(&evidence, id, kind == "evidence")?,
         ));
     }
+    if let Some((id, version)) = tail.split_once("/versions/").filter(|(id, _)| valid_id(id)) {
+        if method != "GET" {
+            return Ok(error(405, "method not allowed"));
+        }
+        if !valid_sha256(version) {
+            return Ok(error(400, "version: expected a lowercase SHA-256 digest"));
+        }
+        let db = api.queue.db()?;
+        return detail(&db, id, Some(version), 200);
+    }
     if !valid_id(tail) {
         return Ok(error(404, "unknown strategy"));
     }
     let mut db = api.queue.db()?;
     match method {
-        "GET" => detail(&db, tail, 200),
+        "GET" => detail(&db, tail, None, 200),
         "PUT" => edit(&mut db, tail, body),
         "DELETE" => remove(&db, tail),
         _ => Ok(error(405, "method not allowed")),
@@ -297,12 +307,13 @@ fn list(db: &Connection) -> Result<Response> {
     Ok((200, json!({"strategies": entries})))
 }
 
-fn detail(db: &Connection, id: &str, code: u16) -> Result<Response> {
+fn detail(db: &Connection, id: &str, version: Option<&str>, code: u16) -> Result<Response> {
     let entry = db
         .query_row(
-            "SELECT name, version, read_only, source FROM strategies
-         JOIN strategy_sources ON sha256=version WHERE id=?1 AND deleted=0",
-            [id],
+            "SELECT s.name, v.sha256, s.read_only, src.source FROM strategies s
+         JOIN strategy_versions v ON v.strategy_id=s.id AND v.sha256=coalesce(?2, s.version)
+         JOIN strategy_sources src ON src.sha256=v.sha256 WHERE s.id=?1 AND s.deleted=0",
+            params![id, version],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -382,7 +393,7 @@ fn create(api: &Api, body: &[u8]) -> Result<Response> {
     if let Some(plan) = plan {
         plan.save(&tx, &id, &version)?;
     }
-    let result = detail(&tx, &id, 201)?;
+    let result = detail(&tx, &id, None, 201)?;
     if result.0 == 201 {
         tx.commit()?;
     }
@@ -483,7 +494,7 @@ fn edit(db: &mut Connection, id: &str, body: &[u8]) -> Result<Response> {
         "UPDATE strategies SET version=?2 WHERE id=?1",
         params![id, version],
     )?;
-    let result = detail(&tx, id, 200)?;
+    let result = detail(&tx, id, None, 200)?;
     if result.0 == 200 {
         tx.commit()?;
     }
