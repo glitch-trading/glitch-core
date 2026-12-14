@@ -1,0 +1,293 @@
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+use std::sync::Mutex;
+
+use glitch_num::{Dec, NumError};
+
+use crate::position_plan::InstrumentId;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Account,
+    Venue {
+        venue: String,
+        network: String,
+    },
+    Instrument(InstrumentId),
+    Strategy(String),
+    Group {
+        strategy: String,
+        group: String,
+    },
+    Leg {
+        strategy: String,
+        group: String,
+        leg: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Metric {
+    Gross,
+    Net,
+    Margin,
+    CommittedCash,
+    PendingGross,
+}
+
+#[derive(Clone, Debug)]
+pub struct Limit {
+    pub scope: Scope,
+    pub metric: Metric,
+    pub maximum: Dec,
+}
+
+#[derive(Clone, Debug)]
+pub struct Exposure {
+    pub instrument: InstrumentId,
+    pub strategy: String,
+    pub group: String,
+    pub leg: String,
+    pub quantity: Dec,
+    pub margin: Dec,
+    pub committed_cash: Dec,
+}
+
+#[derive(Clone, Debug)]
+pub struct Valuation {
+    pub quote_price: Dec,
+    pub quote_to_account_fx: Option<Dec>,
+    pub observed_ms: u64,
+}
+
+#[derive(Debug)]
+pub struct LimitBreach {
+    pub limit: Limit,
+    pub current: Dec,
+    pub delta: Dec,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Rejection {
+    #[error("expected a valid observation window and nonnegative limits including account gross")]
+    InvalidPolicy,
+    #[error("expected attributed exposure with nonnegative margin and committed cash")]
+    InvalidExposure,
+    #[error("account observation window expired or has not started")]
+    StaleAccount,
+    #[error("missing quote for {0:?}")]
+    MissingQuote(Box<InstrumentId>),
+    #[error("missing FX conversion for {0:?}")]
+    MissingFx(Box<InstrumentId>),
+    #[error("stale or invalid valuation for {0:?}")]
+    InvalidValuation(Box<InstrumentId>),
+    #[error("account reservation state is unavailable")]
+    Unavailable,
+    #[error("proposed exposure exceeds {:?}", .0.limit)]
+    LimitExceeded(Box<LimitBreach>),
+    #[error(transparent)]
+    Decimal(#[from] NumError),
+}
+
+// keep: Two books for the same custody account can admit conflicting reservations.
+pub struct AccountBook {
+    window: RangeInclusive<u64>,
+    valuations: BTreeMap<InstrumentId, Valuation>,
+    confirmed: Vec<Exposure>,
+    pending: Mutex<Vec<Exposure>>,
+    limits: Vec<Limit>,
+}
+
+impl AccountBook {
+    pub fn new(
+        window: RangeInclusive<u64>,
+        valuations: BTreeMap<InstrumentId, Valuation>,
+        confirmed: Vec<Exposure>,
+        open_orders: Vec<Exposure>,
+        limits: Vec<Limit>,
+    ) -> Result<Self, Rejection> {
+        let zero = Dec::parse("0")?;
+        if window.is_empty()
+            || limits
+                .iter()
+                .any(|limit| limit.maximum.compare(&zero).is_lt())
+            || !limits
+                .iter()
+                .any(|limit| limit.scope == Scope::Account && limit.metric == Metric::Gross)
+        {
+            return Err(Rejection::InvalidPolicy);
+        }
+        Ok(Self {
+            window,
+            valuations,
+            confirmed,
+            pending: Mutex::new(open_orders),
+            limits,
+        })
+    }
+
+    pub fn reserve(&self, now_ms: u64, proposed: Vec<Exposure>) -> Result<(), Rejection> {
+        let mut pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
+        if !self.window.contains(&now_ms) {
+            return Err(Rejection::StaleAccount);
+        }
+        if proposed.is_empty() {
+            return Err(Rejection::InvalidExposure);
+        }
+        let zero = Dec::parse("0")?;
+        let confirmed = self.price(&self.confirmed, now_ms, zero)?;
+        let existing = self.price(&pending, now_ms, zero)?;
+        let additions = self.price(&proposed, now_ms, zero)?;
+        for limit in &self.limits {
+            let current = usage(limit, &confirmed, existing.iter(), zero)?;
+            let projected = usage(limit, &confirmed, existing.iter().chain(&additions), zero)?;
+            if projected.compare(&limit.maximum).is_gt() {
+                return Err(Rejection::LimitExceeded(Box::new(LimitBreach {
+                    limit: limit.clone(),
+                    current,
+                    delta: projected.checked_sub(&current)?,
+                })));
+            }
+        }
+        pending.extend(proposed);
+        Ok(())
+    }
+
+    fn price<'a>(
+        &self,
+        exposures: &'a [Exposure],
+        now_ms: u64,
+        zero: Dec,
+    ) -> Result<Vec<Priced<'a>>, Rejection> {
+        exposures
+            .iter()
+            .map(|exposure| {
+                if exposure.strategy.is_empty()
+                    || exposure.group.is_empty()
+                    || exposure.leg.is_empty()
+                    || exposure.margin.compare(&zero).is_lt()
+                    || exposure.committed_cash.compare(&zero).is_lt()
+                {
+                    return Err(Rejection::InvalidExposure);
+                }
+                let id = &exposure.instrument;
+                let quote = self
+                    .valuations
+                    .get(id)
+                    .ok_or_else(|| Rejection::MissingQuote(Box::new(id.clone())))?;
+                let fx = quote
+                    .quote_to_account_fx
+                    .ok_or_else(|| Rejection::MissingFx(Box::new(id.clone())))?;
+                if !self.window.contains(&quote.observed_ms)
+                    || quote.observed_ms > now_ms
+                    || quote.quote_price.compare(&zero).is_le()
+                    || fx.compare(&zero).is_le()
+                {
+                    return Err(Rejection::InvalidValuation(Box::new(id.clone())));
+                }
+                let signed = exposure
+                    .quantity
+                    .checked_mul(&quote.quote_price)?
+                    .checked_mul(&fx)?;
+                Ok(Priced {
+                    exposure,
+                    signed,
+                    gross: absolute(signed, zero)?,
+                })
+            })
+            .collect()
+    }
+}
+
+struct Priced<'a> {
+    exposure: &'a Exposure,
+    signed: Dec,
+    gross: Dec,
+}
+
+fn usage<'a>(
+    limit: &Limit,
+    confirmed: &'a [Priced<'a>],
+    pending: impl Iterator<Item = &'a Priced<'a>>,
+    zero: Dec,
+) -> Result<Dec, NumError> {
+    let confirmed = confirmed
+        .iter()
+        .filter(|row| matches_scope(&limit.scope, row.exposure));
+    let pending = pending.filter(|row| matches_scope(&limit.scope, row.exposure));
+    if limit.metric == Metric::PendingGross {
+        return pending
+            .map(|row| row.gross)
+            .try_fold(zero, |sum, value| sum.checked_add(&value));
+    }
+    if limit.metric == Metric::Net {
+        return worst_case_net(confirmed, pending, zero);
+    }
+    confirmed.chain(pending).try_fold(zero, |sum, row| {
+        let value = match limit.metric {
+            Metric::Gross | Metric::Net | Metric::PendingGross => row.gross,
+            Metric::Margin => row.exposure.margin,
+            Metric::CommittedCash => row.exposure.committed_cash,
+        };
+        sum.checked_add(&value)
+    })
+}
+
+fn worst_case_net<'a>(
+    confirmed: impl Iterator<Item = &'a Priced<'a>>,
+    pending: impl Iterator<Item = &'a Priced<'a>>,
+    zero: Dec,
+) -> Result<Dec, NumError> {
+    let mut ranges = BTreeMap::new();
+    for row in confirmed {
+        let (low, high) = ranges
+            .entry(&row.exposure.instrument)
+            .or_insert((zero, zero));
+        *low = low.checked_add(&row.signed)?;
+        *high = high.checked_add(&row.signed)?;
+    }
+    for row in pending {
+        let (low, high) = ranges
+            .entry(&row.exposure.instrument)
+            .or_insert((zero, zero));
+        let bound = if row.signed.compare(&zero).is_lt() {
+            low
+        } else {
+            high
+        };
+        *bound = bound.checked_add(&row.signed)?;
+    }
+    ranges.into_values().try_fold(zero, |sum, (low, high)| {
+        let low = absolute(low, zero)?;
+        let high = absolute(high, zero)?;
+        sum.checked_add(if low.compare(&high).is_gt() {
+            &low
+        } else {
+            &high
+        })
+    })
+}
+
+fn absolute(value: Dec, zero: Dec) -> Result<Dec, NumError> {
+    if value.compare(&zero).is_lt() {
+        return zero.checked_sub(&value);
+    }
+    Ok(value)
+}
+
+fn matches_scope(scope: &Scope, row: &Exposure) -> bool {
+    match scope {
+        Scope::Account => true,
+        Scope::Venue { venue, network } => {
+            row.instrument.venue == *venue && row.instrument.network == *network
+        }
+        Scope::Instrument(id) => row.instrument == *id,
+        Scope::Strategy(strategy) => row.strategy == *strategy,
+        Scope::Group { strategy, group } => row.strategy == *strategy && row.group == *group,
+        Scope::Leg {
+            strategy,
+            group,
+            leg,
+        } => row.strategy == *strategy && row.group == *group && row.leg == *leg,
+    }
+}
