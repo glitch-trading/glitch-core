@@ -149,6 +149,7 @@ def _main(path: Path) -> None:
             funding,
             request["params"],
             cancel=cancel,
+            market=(job["archive"]["instrument"].upper(), "hyperliquid"),
             initial_cash="10000",
             exposure="0.25",
             min_notional="10",

@@ -88,3 +88,38 @@ def test_runner_rejects_writable_queue_mount(runner_paths: tuple[Path, Path, Pat
     runner_paths[2].mkdir()
     with pytest.raises(RuntimeError, match="read-only /dev/mqueue"):
         _verify_runtime(*runner_paths)
+
+
+def test_hung_worker_returns_wall_clock_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections.abc import Callable
+
+    from glitch.sandbox import _container
+
+    def blocked_worker(payload: bytes, count: int, check: Callable[[], None]) -> bytes:
+        with subprocess.Popen(
+            [sys.executable, "-I", "-c", "import time; time.sleep(3)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as child:
+            try:
+                return _exchange(child, payload, count + 1, check)
+            finally:
+                child.kill()
+
+    monkeypatch.setattr(_container, "WALL_SECONDS", 0.45)
+    monkeypatch.setattr(_container, "_evaluate", blocked_worker)
+    client, runner = socket.socketpair()
+    with client, runner:
+        body = b'["draft", [1], [], null]'
+        client.sendall(struct.pack("!I", len(body)) + body)
+        _job(runner)
+        client.settimeout(1)
+        assert client.recv(5) == struct.pack("!I", 1) + b"T"
+
+
+@pytest.mark.parametrize("extra", [[[]], [["BTC"]], [["", "venue"]], [["BTC", 1]], [["BTC", "venue"], {}]])
+def test_reject_invalid_market_identity(extra: list[object]) -> None:
+    from glitch.sandbox._protocol import market_identity
+
+    with pytest.raises(ValueError, match="asset and venue"):
+        market_identity(extra)

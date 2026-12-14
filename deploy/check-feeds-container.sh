@@ -350,6 +350,7 @@ python3 -I - <<'PY'
 import json
 import os
 import subprocess
+import threading
 import time
 
 TRIAL = """
@@ -383,10 +384,83 @@ def trial_command(source, mode="run"):
 
 
 def run_source(name, body):
-    source = "from array import array\nclass Test:\n def signal(self, batch, params):\n"
-    source += "\n".join("  " + line for line in body.strip().splitlines())
+    source = "trigger('candle', '1h')\n" + body.strip()
     output = subprocess.run(trial_command(source), capture_output=True, text=True, check=True, timeout=180)
     return json.loads(output.stdout)
+
+
+def probe_program(body, count=None):
+    program = "import json, os, sys\nfrom array import array\nfrom types import SimpleNamespace\n"
+    program += 'sys.path.insert(0, "/app")\nfrom worker import _restrict\n_restrict()\nos.environ.clear()\n'
+    program += "count = len(json.load(sys.stdin)[1])\n" if count is None else f"count = {count}\n"
+    program += "batch = SimpleNamespace(candles=range(count))\ndef probe():\n"
+    program += "\n".join("    " + line for line in body.strip().splitlines())
+    framing = 'b"S" + ' if count is None else ""
+    return program + f"\nsys.stdout.buffer.write({framing}probe().tobytes())"
+
+
+def runtime_probe(body, count):
+    parent = """
+import ctypes, subprocess, sys
+assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+subprocess.run([sys.executable, "-I", "-S", "-B", "-c", sys.stdin.read()], env={}, check=True, timeout=5)
+"""
+    output = subprocess.run(
+        ["docker", "compose", "run", "--no-deps", "--rm", "-T", "--entrypoint", "python3",
+         "strategy-runner", "-I", "-S", "-B", "-c", parent],
+        input=probe_program(body, count).encode(), stdout=subprocess.PIPE, check=True, timeout=30,
+    ).stdout
+    assert len(output) == count
+    return output
+
+
+def prefix_probes(body):
+    return runtime_probe(body, 48), {size: runtime_probe(body, size) for size in (12, 24, 36, 47)}
+
+
+def check_prefix_probes(body):
+    full, prefixes = prefix_probes(body)
+    for size, output in prefixes.items():
+        assert output == full[:size], (size, output, full)
+
+
+LEAKY_RUNNER = """
+import subprocess, sys
+sys.path.insert(0, "/app")
+launch = subprocess.Popen
+program = sys.stdin.read()
+subprocess.Popen = lambda args, **options: launch([sys.executable, "-I", "-S", "-B", "-c", program], **options)
+from runner._container import main
+main()
+"""
+LEAKY_NAME = "glitch-leaky-runner"
+
+
+def leaky_backtest(body):
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            subprocess.run(
+                ["docker", "compose", "run", "--no-deps", "--rm", "-T", "--name", LEAKY_NAME, "--entrypoint",
+                 "python3", "strategy-runner", "-I", "-S", "-B", "-c", LEAKY_RUNNER],
+                input=probe_program(body).encode(), stdout=subprocess.DEVNULL, check=False, timeout=60,
+            )
+
+    def remove():
+        subprocess.run(["docker", "rm", "-f", LEAKY_NAME], capture_output=True, check=False)
+
+    subprocess.run(["docker", "compose", "stop", "strategy-runner"], check=True)
+    thread = threading.Thread(target=serve)
+    thread.start()
+    try:
+        return run_source("Kernel metadata side channel", "target = 0")
+    finally:
+        stop.set()
+        remove()
+        thread.join(90)
+        remove()
+        subprocess.run(["docker", "compose", "start", "strategy-runner"], check=True)
 
 
 def runner_container():
@@ -417,13 +491,12 @@ def worker_running(container):
 
 
 before = restart_count()
-result = run_source("Flat", "return array('b', [0] * len(batch.candles))")
+result = run_source("Flat", "target = 0")
 assert result == {"state": "done", "trades": 0}, result
 assert restart_count() >= before + 4, "full run and prefixes shared a runner container lifetime"
 ok("a 48-bar probe ran once in full and four prefix replays, each in a fresh runner container")
 
-before = wait_for_restart(before, 5)
-result = run_source("Isolation and limits", """
+check_prefix_probes("""
 import errno, os, socket, ctypes
 assert not os.environ
 assert not os.path.exists(HOST_CANARY)
@@ -486,11 +559,10 @@ else:
  raise AssertionError('address space limit did not apply')
 return array('b', [0] * len(batch.candles))
 """.replace("HOST_CANARY", repr(os.environ["GLITCH_SMOKE_HOST_PATH"])))
-assert result["state"] == "done", result
 ok("worker has no env, host paths, secrets, sockets, fork, IPC, PID 1 access, inherited fds or 256 MiB")
 
 before = wait_for_restart(before, 5)
-result = run_source("Prefix filesystem and resource isolation", """
+check_prefix_probes("""
 import errno, os
 stat = os.stat('/tmp')
 baseline = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
@@ -538,10 +610,9 @@ for directory in paths:
   assert not os.path.exists(os.path.join(directory, 'glitch-prefix-marker-' + str(index)))
 return array('b', [0] * len(batch.candles))
 """)
-assert result["state"] == "done", result
 ok("full pass cannot leave files, timestamps or reads behind for the prefix replays")
 
-result = run_source("Kernel metadata cannot carry a lookahead signal", """
+KERNEL_METADATA = """
 import os, time
 pairs = [
  ('/proc/1/mountstats', '/proc/1/numa_maps'),
@@ -558,14 +629,18 @@ else:
  now = time.time_ns()
  signal = int(any(older < now - 800_000_000 <= recent for older, recent in samples))
 return array('b', [signal] * len(batch.candles))
-""")
-assert result["state"] == "failed" and "Lookahead check failed" in result["error"], result
-ok("kernel metadata side channel is caught by the lookahead check")
+"""
+full, prefixes = prefix_probes(KERNEL_METADATA)
+assert full == b"\x01" * 48, full
+assert all(output == b"\x00" * size for size, output in prefixes.items()), prefixes
+result = leaky_backtest(KERNEL_METADATA)
+assert result["state"] == "failed", result
+assert result["error"] == "LookaheadViolation: Lookahead check failed at bar 0 on replay of 12 bars", result
+ok("a kernel metadata side channel through backtest() is caught by the lookahead check")
 
-before = wait_for_restart(before)
 container = runner_container()
 cancelled = subprocess.Popen(
-    trial_command("from array import array\nimport time\nclass Test:\n def signal(self, batch, params):\n  time.sleep(30)", "cancel-on-stdin"),
+    trial_command("trigger('candle', '1h')\nwhile True: pass", "cancel-on-stdin"),
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
 )
 deadline = time.monotonic() + 14
@@ -584,19 +659,20 @@ wait_for_restart(before)
 ok("cancelling a running probe kills the worker and restarts the runner")
 
 for name, source, error in (
-    ("Hangs", "import time\ntime.sleep(30)", "wall-clock budget"),
+    ("Imports", "import math\ntarget = 0", "before returning valid signals"),
+    ("Dynamic execution", "eval('1')\ntarget = 0", "before returning valid signals"),
     ("CPU bound", "while True: pass", "before returning valid signals"),
-    ("Invalid signals", "return array('b', [2] * len(batch.candles))", "before returning valid signals"),
-    ("Wrong return type", "return [0] * len(batch.candles)", "before returning valid signals"),
-    ("Oversized result", "return array('b', [0] * 100000)", "before returning valid signals"),
-    ("Future data", "return array('b', [int(len(batch.candles) == 48)] * len(batch.candles))",
-     "Lookahead check failed"),
+    ("Invalid signals", "target = 2", "before returning valid signals"),
+    ("Wrong return type", "target = [0]", "before returning valid signals"),
+    ("Oversized result", "target = array('b', [0] * 100000)", "before returning valid signals"),
+    ("Future data", "target = int(candles[i+1].close > 0)",
+     "before returning valid signals"),
 ):
     result = run_source(name, source)
     assert result["state"] == "failed" and error in result["error"], result
     ok(f"{name.lower()} strategy fails with '{error}'")
 
-flat = "return array('b', [0] * len(batch.candles))"
+flat = "target = 0"
 subprocess.run(["docker", "compose", "stop", "strategy-runner"], check=True)
 result = run_source("Runner stopped", flat)
 assert result["state"] == "failed" and "no container connected" in result["error"], result

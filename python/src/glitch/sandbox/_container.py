@@ -15,7 +15,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from types import FrameType
 
-from ._protocol import MAX_BARS, MAX_INPUT, SOCKET_PATH, WALL_SECONDS, read_frame, write_frame
+from ._protocol import MAX_BARS, MAX_INPUT, SOCKET_PATH, WALL_SECONDS, market_identity, read_frame, write_frame
 
 PR_SET_DUMPABLE = 4
 
@@ -45,7 +45,7 @@ def _evaluate(payload: bytes, count: int, check: Callable[[], None]) -> bytes:
                 process.kill()
         if process.returncode != 0:
             raise InvalidSignals
-    if len(output) != count + 1 or output[:1] != b"S" or any(value not in (0, 1, 255) for value in output[1:]):
+    if len(output) != count + 1 or output[:1] != b"S" or any(value not in (0, 1, 2, 255) for value in output[1:]):
         raise InvalidSignals
     return output
 
@@ -96,7 +96,8 @@ def _job(conn: socket.socket) -> None:
 
     try:
         payload = read_frame(conn, MAX_INPUT, check_time)
-        source, bars, funding, _ = json.loads(payload)
+        source, bars, funding, _, *extra = json.loads(payload)
+        market_identity(extra)
         count = len(bars)
         if not 1 <= count <= MAX_BARS or len(funding) > MAX_BARS or len(source) > 65536:
             raise ValueError("job input exceeds its budget")
