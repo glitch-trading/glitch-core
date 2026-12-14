@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 glitch-canon = { version = "0.1.0", path = "../glitch-canon" }
 glitch-collect = { version = "0.1.0", path = "../glitch-collect" }
+glitch-engine = { version = "0.1.0", path = "../glitch-engine" }
 glitch-lab = { version = "0.1.0", path = "../glitch-lab" }
 glitch-store = { version = "0.1.0", path = "../glitch-store" }
 glitch-num = { version = "0.1.0", path = "../glitch-num" }

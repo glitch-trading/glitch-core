@@ -615,6 +615,7 @@ dependencies = [
  "futures-util",
  "glitch-canon",
  "glitch-collect",
+ "glitch-engine",
  "glitch-lab",
  "glitch-num",
  "glitch-store",

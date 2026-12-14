@@ -662,3 +662,21 @@ fn candle_poll_retries_until_the_newest_bucket_is_recorded() -> Result<()> {
     assert_eq!(accepted_end, window.end);
     Ok(())
 }
+
+#[test]
+fn spot_catalog_lists_configured_inputs_without_asserting_trading_state() -> Result<()> {
+    use glitch_feeds::instrument_catalog::{Catalog, Operation, Product, TradingState};
+
+    let markets = LiveMarkets::new(parse_fee("10")?, "BTC-USD")?;
+    let catalog = Catalog::discover(&[&markets])?;
+    let listing = catalog.instruments().next().ok_or("missing listing")?;
+    assert_eq!(listing.id.native_id, "BTC-USD");
+    assert_eq!(listing.id.product, Product::Spot {});
+    assert_eq!(listing.trading_state, TradingState::Unknown);
+    assert_eq!(listing.quote, "USD");
+    assert_eq!(
+        catalog.revalidate(catalog.revision(), &listing.id, &[Operation::Quotes]),
+        Ok(())
+    );
+    Ok(())
+}

@@ -57,6 +57,30 @@ impl ReplaySource {
     }
 }
 
+impl glitch_feeds::instrument_catalog::CatalogAdapter for ReplaySource {
+    fn instruments(&self) -> Result<Vec<glitch_feeds::instrument_catalog::Instrument>> {
+        use glitch_feeds::instrument_catalog::{Instrument, InstrumentId, Product};
+
+        Ok(self
+            .snapshot()?
+            .pools()
+            .map(|pool| {
+                Instrument::data_listing(
+                    InstrumentId {
+                        venue: pool.venue.into(),
+                        network: "mainnet".into(),
+                        native_id: pool.contract.into(),
+                        product: Product::Spot {},
+                    },
+                    "WETH".into(),
+                    "USDC".into(),
+                    crate::markets::instruments::PUBLIC_MARKET_OPERATIONS.to_vec(),
+                )
+            })
+            .collect())
+    }
+}
+
 fn refresh(
     current: &RwLock<Arc<Replay>>,
     accepted: &mut File,

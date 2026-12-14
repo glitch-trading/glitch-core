@@ -229,6 +229,30 @@ impl LiveMarkets {
     }
 }
 
+impl glitch_feeds::instrument_catalog::CatalogAdapter for LiveMarkets {
+    fn instruments(&self) -> Result<Vec<glitch_feeds::instrument_catalog::Instrument>> {
+        use glitch_feeds::instrument_catalog::{Instrument, InstrumentId, Product};
+
+        Ok(self
+            .0
+            .values()
+            .map(|market| {
+                Instrument::data_listing(
+                    InstrumentId {
+                        venue: ID.into(),
+                        network: "mainnet".into(),
+                        native_id: market.product.id().into(),
+                        product: Product::Spot {},
+                    },
+                    market.product.base().into(),
+                    "USD".into(),
+                    instruments::PUBLIC_MARKET_OPERATIONS.to_vec(),
+                )
+            })
+            .collect())
+    }
+}
+
 struct LiveMarket {
     product: Product,
     fee: Dec,

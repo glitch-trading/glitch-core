@@ -12,6 +12,7 @@ use crate::{
 
 mod amm;
 mod coinbase_stats;
+pub(crate) mod instruments;
 mod live;
 pub(crate) mod recordings;
 pub(crate) mod replay;
