@@ -71,6 +71,21 @@ pub struct Valuation {
     pub observed_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnhedgedState {
+    Hedged,
+    Since(u64),
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnhedgedLimit {
+    pub strategy: String,
+    pub group: String,
+    pub maximum_ms: u64,
+    pub state: UnhedgedState,
+}
+
 #[derive(Debug)]
 pub struct LimitBreach {
     pub limit: Limit,
@@ -96,6 +111,19 @@ pub enum Rejection {
     InvalidValuation(Box<InstrumentId>),
     #[error("expected a positive pending fill price ceiling for {0:?}")]
     InvalidFillPrice(Box<InstrumentId>),
+    #[error("expected a named group, positive duration, and start no later than the snapshot")]
+    InvalidUnhedgedPolicy,
+    #[error("unknown hedge state for strategy {strategy:?}, group {group:?}")]
+    UnknownHedgeState { strategy: String, group: String },
+    #[error(
+        "unhedged for {elapsed_ms} ms (limit {maximum_ms} ms) for strategy {strategy:?}, group {group:?}"
+    )]
+    UnhedgedDuration {
+        strategy: String,
+        group: String,
+        maximum_ms: u64,
+        elapsed_ms: u64,
+    },
     #[error("account reservation state is unavailable")]
     Unavailable,
     #[error("proposed exposure exceeds {:?}", .0.limit)]
@@ -111,6 +139,7 @@ pub struct AccountBook {
     confirmed: Vec<Exposure>,
     pending: Mutex<Vec<PendingExposure>>,
     limits: Vec<Limit>,
+    unhedged_limits: Vec<UnhedgedLimit>,
 }
 
 impl AccountBook {
@@ -140,14 +169,56 @@ impl AccountBook {
             confirmed,
             pending: Mutex::new(open_orders),
             limits,
+            unhedged_limits: Vec::new(),
         })
+    }
+
+    // keep: Timing evidence must belong to this snapshot and preserve the original onset across snapshots.
+    pub fn with_unhedged_limits(mut self, limits: Vec<UnhedgedLimit>) -> Result<Self, Rejection> {
+        if limits.iter().any(|limit| {
+            limit.strategy.trim().is_empty()
+                || limit.group.trim().is_empty()
+                || limit.maximum_ms == 0
+                || matches!(limit.state, UnhedgedState::Since(start) if start > *self.window.start())
+        }) {
+            return Err(Rejection::InvalidUnhedgedPolicy);
+        }
+        self.unhedged_limits.extend(limits);
+        Ok(self)
+    }
+
+    pub fn check_unhedged(&self, now_ms: u64) -> Result<(), Rejection> {
+        if !self.window.contains(&now_ms) {
+            return Err(Rejection::StaleAccount);
+        }
+        for limit in &self.unhedged_limits {
+            match limit.state {
+                UnhedgedState::Hedged => {}
+                UnhedgedState::Unknown => {
+                    return Err(Rejection::UnknownHedgeState {
+                        strategy: limit.strategy.clone(),
+                        group: limit.group.clone(),
+                    });
+                }
+                UnhedgedState::Since(start) => {
+                    let elapsed_ms = now_ms - start;
+                    if elapsed_ms >= limit.maximum_ms {
+                        return Err(Rejection::UnhedgedDuration {
+                            strategy: limit.strategy.clone(),
+                            group: limit.group.clone(),
+                            maximum_ms: limit.maximum_ms,
+                            elapsed_ms,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn reserve(&self, now_ms: u64, proposed: Vec<PendingExposure>) -> Result<(), Rejection> {
         let mut pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
-        if !self.window.contains(&now_ms) {
-            return Err(Rejection::StaleAccount);
-        }
+        self.check_unhedged(now_ms)?;
         if proposed.is_empty() {
             return Err(Rejection::InvalidExposure);
         }

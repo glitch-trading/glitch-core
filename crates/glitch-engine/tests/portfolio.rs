@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Barrier};
 
 use glitch_engine::portfolio::{
-    AccountBook, Exposure, Limit, Metric, PendingExposure, Rejection, Scope, Valuation,
+    AccountBook, Exposure, Limit, Metric, PendingExposure, Rejection, Scope, UnhedgedLimit,
+    UnhedgedState, Valuation,
 };
 use glitch_engine::position_plan::{InstrumentId, Product};
 use glitch_num::Dec;
@@ -324,4 +325,81 @@ fn rejects_nonpositive_pending_fill_bound_without_reserving() {
         Err(Rejection::InvalidFillPrice(_))
     ));
     book.reserve(15, vec![pending("first", "1", "1")]).unwrap();
+}
+
+fn timed_book(duration: UnhedgedLimit) -> Result<AccountBook, Rejection> {
+    AccountBook::new(
+        10..=20,
+        BTreeMap::from([valuation(Product::Perpetual {})]),
+        vec![],
+        vec![],
+        vec![limit(Scope::Account, Metric::Gross, "10")],
+    )?
+    .with_unhedged_limits(vec![duration])
+}
+
+fn duration_limit(state: UnhedgedState) -> UnhedgedLimit {
+    UnhedgedLimit {
+        strategy: "first".into(),
+        group: "group".into(),
+        maximum_ms: 5,
+        state,
+    }
+}
+
+#[test]
+fn unhedged_deadline_blocks_shared_growth_at_equality() {
+    let book = timed_book(duration_limit(UnhedgedState::Since(9))).unwrap();
+    book.reserve(13, vec![pending("second", "1", "1")]).unwrap();
+    for (result, expected_elapsed_ms) in [
+        (book.check_unhedged(14), 5),
+        (book.reserve(14, vec![pending("second", "1", "1")]), 5),
+        (book.check_unhedged(15), 6),
+    ] {
+        assert!(matches!(
+            result,
+            Err(Rejection::UnhedgedDuration { strategy, group, maximum_ms: 5, elapsed_ms })
+                if strategy == "first" && group == "group" && elapsed_ms == expected_elapsed_ms
+        ));
+    }
+}
+
+#[test]
+fn unhedged_state_fails_closed_when_unknown_or_future_dated() {
+    let unknown = timed_book(duration_limit(UnhedgedState::Unknown)).unwrap();
+    assert!(matches!(
+        unknown.reserve(13, vec![pending("second", "1", "1")]),
+        Err(Rejection::UnknownHedgeState { strategy, group })
+            if strategy == "first" && group == "group"
+    ));
+    assert!(matches!(
+        timed_book(duration_limit(UnhedgedState::Since(11))),
+        Err(Rejection::InvalidUnhedgedPolicy)
+    ));
+}
+
+#[test]
+fn confirmed_hedge_still_requires_a_current_account_snapshot() {
+    let book = timed_book(duration_limit(UnhedgedState::Hedged)).unwrap();
+    book.check_unhedged(20).unwrap();
+    assert!(matches!(
+        book.check_unhedged(21),
+        Err(Rejection::StaleAccount)
+    ));
+}
+
+#[test]
+fn duration_policy_requires_positive_duration_and_named_scope() {
+    let mut policy = duration_limit(UnhedgedState::Hedged);
+    policy.maximum_ms = 0;
+    assert!(matches!(
+        timed_book(policy),
+        Err(Rejection::InvalidUnhedgedPolicy)
+    ));
+    let mut policy = duration_limit(UnhedgedState::Hedged);
+    policy.group = " ".into();
+    assert!(matches!(
+        timed_book(policy),
+        Err(Rejection::InvalidUnhedgedPolicy)
+    ));
 }
