@@ -115,6 +115,8 @@ pub(crate) struct Archive {
     pub instrument: String,
     #[serde(default)]
     pub spot: bool,
+    #[serde(default)]
+    pub venue: String,
 }
 
 pub(crate) trait ArchiveSelector {

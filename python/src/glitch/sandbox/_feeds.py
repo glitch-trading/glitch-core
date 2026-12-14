@@ -54,6 +54,13 @@ def _spot_bars(root: Path, directory: Path, instrument: str, start: int, end: in
     return bars
 
 
+def _venue(archive: dict[str, Any]) -> str:
+    expected = "binance" if archive.get("spot", False) else "hyperliquid"
+    if archive.get("venue") != expected:
+        raise SandboxError("Hourly archive venue does not match its source")
+    return expected
+
+
 def _load(root: Path, archive: dict[str, Any], start: int, end: int) -> tuple[list[Bar], list[Funding]]:
     if end - start < 2 * HOUR_MS:
         raise SandboxError("Hourly archive requires at least two hours")
@@ -142,6 +149,7 @@ def _main(path: Path) -> None:
         job = json.loads(path.read_bytes())
         request = job["request"]
         bars, funding = _load(Path(job["root"]), job["archive"], request["start"], request["end"])
+        venue = _venue(job["archive"])
         digest = sha256(json.dumps([bars, funding], separators=(",", ":")).encode("ascii")).hexdigest()
         payload = backtest(
             job["source"],
@@ -149,7 +157,7 @@ def _main(path: Path) -> None:
             funding,
             request["params"],
             cancel=cancel,
-            market=(job["archive"]["instrument"].upper(), "hyperliquid"),
+            market=(job["archive"]["instrument"].upper(), venue),
             initial_cash="10000",
             exposure="0.25",
             min_notional="10",
