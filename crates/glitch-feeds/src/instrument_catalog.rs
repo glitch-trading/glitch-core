@@ -30,6 +30,13 @@ pub enum TradingState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PredictionMetadata {
+    pub slug: String,
+    pub question: String,
+    pub outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Instrument {
     pub id: InstrumentId,
     pub base: String,
@@ -43,6 +50,8 @@ pub struct Instrument {
     pub expiry_ms: Option<u64>,
     pub trading_state: TradingState,
     pub operations: Vec<Operation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prediction: Option<PredictionMetadata>,
 }
 
 impl Instrument {
@@ -65,6 +74,7 @@ impl Instrument {
             expiry_ms: None,
             trading_state: TradingState::Unknown,
             operations,
+            prediction: None,
         }
     }
 }
