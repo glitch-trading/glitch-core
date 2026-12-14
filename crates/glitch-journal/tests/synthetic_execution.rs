@@ -161,3 +161,147 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
     assert!(Control::open(&path, &config).is_err());
     Ok(())
 }
+
+#[test]
+fn rejects_permission_changes_without_a_revision_and_revokes_stale_handles()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("control.db");
+    let binding = Binding::new(Market::Hyperliquid, "synthetic", "fixture-account")?;
+    let config = Config {
+        alias: "fixture",
+        binding: &binding,
+        review: Review {
+            source: [1; 32],
+            plan: [2; 32],
+            limits: [3; 32],
+            revision: 1,
+        },
+        permissions: &[
+            Permission {
+                operator: "alice",
+                capability: Capability::Increase,
+            },
+            Permission {
+                operator: "bob",
+                capability: Capability::View,
+            },
+        ],
+    };
+    let malformed = Config {
+        permissions: &[Permission {
+            operator: "alice\tview",
+            capability: Capability::Increase,
+        }],
+        ..config
+    };
+    assert!(matches!(
+        Control::open(&path, &malformed),
+        Err(Denied::Scope)
+    ));
+    let mut stale = Control::open(&path, &config)?;
+    let reordered = Config {
+        permissions: &[
+            Permission {
+                operator: "bob",
+                capability: Capability::View,
+            },
+            Permission {
+                operator: "alice",
+                capability: Capability::Increase,
+            },
+        ],
+        ..config
+    };
+    Control::open(&path, &reordered)?;
+    stale.enable()?;
+    let action = Action {
+        id: [4; 32],
+        alias: config.alias,
+        binding: &binding,
+        operator: "alice",
+        review: config.review,
+        capability: Capability::Increase,
+        payload: [5; 32],
+    };
+    let grant = stale.authorize(&action, 10, 20)?;
+    let risk = RiskApproval {
+        action: &action,
+        expires_at: 20,
+    };
+    stale.record(&action, &grant, Some(&risk), 10)?;
+
+    let mut revoked = Config {
+        permissions: &[Permission {
+            operator: "carol",
+            capability: Capability::View,
+        }],
+        ..config
+    };
+    assert!(matches!(Control::open(&path, &revoked), Err(Denied::Scope)));
+    assert!(stale.recorded("bob", config.alias, action.id)?);
+
+    revoked.review.revision += 1;
+    let mut reloaded = Control::open(&path, &revoked)?;
+    assert_eq!(
+        stale.recorded("bob", config.alias, action.id),
+        Err(Denied::Scope)
+    );
+    assert_eq!(
+        stale.record(&action, &grant, Some(&risk), 10),
+        Err(Denied::Scope)
+    );
+    assert!(reloaded.recorded("carol", config.alias, action.id)?);
+    let revised_action = Action {
+        review: revoked.review,
+        ..action
+    };
+    assert!(matches!(
+        reloaded.authorize(&revised_action, 10, 20),
+        Err(Denied::Disabled)
+    ));
+    reloaded.enable()?;
+    assert!(matches!(
+        reloaded.authorize(&revised_action, 10, 20),
+        Err(Denied::Scope)
+    ));
+    Ok(())
+}
+
+#[test]
+fn legacy_journal_requires_a_new_policy_revision_and_keeps_receipts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("control.db");
+    let binding = Binding::new(Market::Hyperliquid, "synthetic", "fixture-account")?;
+    let mut config = Config {
+        alias: "fixture",
+        binding: &binding,
+        review: Review {
+            source: [1; 32],
+            plan: [2; 32],
+            limits: [3; 32],
+            revision: 1,
+        },
+        permissions: &[Permission {
+            operator: "alice",
+            capability: Capability::View,
+        }],
+    };
+    drop(Control::open(&path, &config)?);
+    let id = [4_u8; 32];
+    let legacy = rusqlite::Connection::open(&path)?;
+    legacy.execute_batch(
+        "ALTER TABLE synthetic_control DROP COLUMN permissions; PRAGMA user_version = 1;",
+    )?;
+    legacy.execute("INSERT INTO synthetic_actions VALUES (?1)", [id.as_slice()])?;
+    drop(legacy);
+
+    assert!(matches!(Control::open(&path, &config), Err(Denied::Scope)));
+    config.review.revision += 1;
+    let migrated = Control::open(&path, &config)?;
+    assert!(migrated.recorded("alice", config.alias, id)?);
+    drop(migrated);
+    assert!(Control::open(&path, &config)?.recorded("alice", config.alias, id)?);
+    Ok(())
+}
