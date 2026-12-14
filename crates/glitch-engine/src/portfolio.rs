@@ -58,6 +58,13 @@ pub struct Exposure {
 }
 
 #[derive(Clone, Debug)]
+pub struct PendingExposure {
+    pub exposure: Exposure,
+    // keep: A sell limit is a lower bound and can understate pending notional.
+    pub fill_price_ceiling: Dec,
+}
+
+#[derive(Clone, Debug)]
 pub struct Valuation {
     pub quote_price: Dec,
     pub quote_to_account_fx: Option<Dec>,
@@ -87,6 +94,8 @@ pub enum Rejection {
     MissingFx(Box<InstrumentId>),
     #[error("stale or invalid valuation for {0:?}")]
     InvalidValuation(Box<InstrumentId>),
+    #[error("expected a positive pending fill price ceiling for {0:?}")]
+    InvalidFillPrice(Box<InstrumentId>),
     #[error("account reservation state is unavailable")]
     Unavailable,
     #[error("proposed exposure exceeds {:?}", .0.limit)]
@@ -100,7 +109,7 @@ pub struct AccountBook {
     window: RangeInclusive<u64>,
     valuations: BTreeMap<InstrumentId, Valuation>,
     confirmed: Vec<Exposure>,
-    pending: Mutex<Vec<Exposure>>,
+    pending: Mutex<Vec<PendingExposure>>,
     limits: Vec<Limit>,
 }
 
@@ -109,7 +118,7 @@ impl AccountBook {
         window: RangeInclusive<u64>,
         valuations: BTreeMap<InstrumentId, Valuation>,
         confirmed: Vec<Exposure>,
-        open_orders: Vec<Exposure>,
+        open_orders: Vec<PendingExposure>,
         limits: Vec<Limit>,
     ) -> Result<Self, Rejection> {
         let zero = Dec::parse("0")?;
@@ -134,7 +143,7 @@ impl AccountBook {
         })
     }
 
-    pub fn reserve(&self, now_ms: u64, proposed: Vec<Exposure>) -> Result<(), Rejection> {
+    pub fn reserve(&self, now_ms: u64, proposed: Vec<PendingExposure>) -> Result<(), Rejection> {
         let mut pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
         if !self.window.contains(&now_ms) {
             return Err(Rejection::StaleAccount);
@@ -143,9 +152,9 @@ impl AccountBook {
             return Err(Rejection::InvalidExposure);
         }
         let zero = Dec::parse("0")?;
-        let confirmed = self.price(&self.confirmed, now_ms, zero)?;
-        let existing = self.price(&pending, now_ms, zero)?;
-        let additions = self.price(&proposed, now_ms, zero)?;
+        let confirmed = self.price(self.confirmed.iter().map(|row| (row, None)), now_ms, zero)?;
+        let existing = self.price(pending.iter().map(pending_price), now_ms, zero)?;
+        let additions = self.price(proposed.iter().map(pending_price), now_ms, zero)?;
         for limit in &self.limits {
             let current = usage(limit, &confirmed, existing.iter(), zero)?;
             let projected = usage(limit, &confirmed, existing.iter().chain(&additions), zero)?;
@@ -163,13 +172,12 @@ impl AccountBook {
 
     fn price<'a>(
         &self,
-        exposures: &'a [Exposure],
+        exposures: impl Iterator<Item = (&'a Exposure, Option<Dec>)>,
         now_ms: u64,
         zero: Dec,
     ) -> Result<Vec<Priced<'a>>, Rejection> {
         exposures
-            .iter()
-            .map(|exposure| {
+            .map(|(exposure, fill_price_ceiling)| {
                 if exposure.strategy.is_empty()
                     || exposure.group.is_empty()
                     || exposure.leg.is_empty()
@@ -193,10 +201,14 @@ impl AccountBook {
                 {
                     return Err(Rejection::InvalidValuation(Box::new(id.clone())));
                 }
-                let signed = exposure
-                    .quantity
-                    .checked_mul(&quote.quote_price)?
-                    .checked_mul(&fx)?;
+                let price = match fill_price_ceiling {
+                    Some(ceiling) if ceiling.compare(&zero).is_le() => {
+                        return Err(Rejection::InvalidFillPrice(Box::new(id.clone())));
+                    }
+                    Some(ceiling) if ceiling.compare(&quote.quote_price).is_gt() => ceiling,
+                    _ => quote.quote_price,
+                };
+                let signed = exposure.quantity.checked_mul(&price)?.checked_mul(&fx)?;
                 Ok(Priced {
                     exposure,
                     signed,
@@ -205,6 +217,10 @@ impl AccountBook {
             })
             .collect()
     }
+}
+
+fn pending_price(row: &PendingExposure) -> (&Exposure, Option<Dec>) {
+    (&row.exposure, Some(row.fill_price_ceiling))
 }
 
 struct Priced<'a> {
