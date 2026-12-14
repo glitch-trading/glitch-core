@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Barrier};
 
-use glitch_engine::portfolio::{AccountBook, Exposure, Limit, Metric, Rejection, Scope, Valuation};
+use glitch_engine::portfolio::{
+    AccountBook, Exposure, Limit, Metric, PendingExposure, Rejection, Scope, Valuation,
+};
 use glitch_engine::position_plan::{InstrumentId, Product};
 use glitch_num::Dec;
 
@@ -29,6 +31,13 @@ fn exposure(strategy: &str, quantity: &str) -> Exposure {
         quantity: dec(quantity),
         margin: dec("1"),
         committed_cash: dec("0"),
+    }
+}
+
+fn pending(strategy: &str, quantity: &str, ceiling: &str) -> PendingExposure {
+    PendingExposure {
+        exposure: exposure(strategy, quantity),
+        fill_price_ceiling: dec(ceiling),
     }
 }
 
@@ -72,7 +81,7 @@ fn conflicting_strategies_share_one_account_reservation_budget() {
             let book = &book;
             threads.spawn(move || {
                 start.wait();
-                book.reserve(15, vec![exposure(strategy, "6")])
+                book.reserve(15, vec![pending(strategy, "6", "1")])
             })
         };
         let results = [run("first"), run("second")].map(|worker| worker.join().unwrap());
@@ -93,16 +102,16 @@ fn net_and_gross_include_pending_fills_without_assuming_they_offset() {
         10..=20,
         BTreeMap::from([valuation(Product::Perpetual {})]),
         vec![exposure("first", "10"), exposure("second", "-8")],
-        vec![exposure("first", "-5")],
+        vec![pending("first", "-5", "1")],
         vec![
             limit(Scope::Account, Metric::Net, "4"),
             limit(Scope::Account, Metric::Gross, "24"),
         ],
     )
     .unwrap();
-    book.reserve(15, vec![exposure("third", "1")]).unwrap();
+    book.reserve(15, vec![pending("third", "1", "1")]).unwrap();
     assert!(matches!(
-        book.reserve(15, vec![exposure("third", "1")]),
+        book.reserve(15, vec![pending("third", "1", "1")]),
         Err(Rejection::LimitExceeded(breach)) if breach.limit.metric == Metric::Gross
     ));
 }
@@ -126,7 +135,7 @@ fn same_native_name_across_products_never_offsets_net() {
     )
     .unwrap();
     assert!(matches!(
-        book.reserve(15, vec![exposure("third", "1")]),
+        book.reserve(15, vec![pending("third", "1", "1")]),
         Err(Rejection::LimitExceeded(breach)) if breach.limit.metric == Metric::Net
     ));
 }
@@ -161,7 +170,7 @@ fn stale_and_unpriced_books_fail_closed() {
         )
         .unwrap();
         let rejection = book
-            .reserve(time, vec![exposure("first", "1")])
+            .reserve(time, vec![pending("first", "1", "1")])
             .unwrap_err();
         assert_eq!(
             std::mem::discriminant(&rejection),
@@ -188,10 +197,10 @@ fn narrow_leg_cash_limit_rejects_the_whole_group() {
         ],
     )
     .unwrap();
-    let mut over_cash = exposure("first", "3");
-    over_cash.committed_cash = dec("3");
+    let mut over_cash = pending("first", "3", "1");
+    over_cash.exposure.committed_cash = dec("3");
     let rejection = book
-        .reserve(15, vec![exposure("second", "6"), over_cash])
+        .reserve(15, vec![pending("second", "6", "1"), over_cash])
         .unwrap_err();
     let Rejection::LimitExceeded(breach) = rejection else {
         unreachable!("expected leg cap rejection");
@@ -200,7 +209,8 @@ fn narrow_leg_cash_limit_rejects_the_whole_group() {
     assert_eq!(breach.limit.metric, Metric::CommittedCash);
     assert!(breach.current.compare(&dec("0")).is_eq());
     assert!(breach.delta.compare(&dec("3")).is_eq());
-    book.reserve(15, vec![exposure("second", "10")]).unwrap();
+    book.reserve(15, vec![pending("second", "10", "1")])
+        .unwrap();
 }
 
 #[test]
@@ -227,7 +237,7 @@ fn asset_gross_cap_counts_opposing_products_and_pending_fills() {
         10..=20,
         quotes,
         vec![spot, unrelated],
-        vec![exposure("second", "-2")],
+        vec![pending("second", "-2", "1")],
         vec![
             limit(Scope::Account, Metric::Gross, "100"),
             limit(asset.clone(), Metric::Gross, "8"),
@@ -236,7 +246,7 @@ fn asset_gross_cap_counts_opposing_products_and_pending_fills() {
     .unwrap();
 
     let rejection = book
-        .reserve(15, vec![exposure("second", "-3")])
+        .reserve(15, vec![pending("second", "-3", "1")])
         .unwrap_err();
     let Rejection::LimitExceeded(breach) = rejection else {
         unreachable!("expected asset gross cap rejection");
@@ -245,7 +255,8 @@ fn asset_gross_cap_counts_opposing_products_and_pending_fills() {
     assert_eq!(breach.limit.metric, Metric::Gross);
     assert!(breach.current.compare(&dec("6")).is_eq());
     assert!(breach.delta.compare(&dec("3")).is_eq());
-    book.reserve(15, vec![exposure("second", "-2")]).unwrap();
+    book.reserve(15, vec![pending("second", "-2", "1")])
+        .unwrap();
 }
 
 #[test]
@@ -268,4 +279,49 @@ fn rejects_empty_asset_scope() {
         ],
     );
     assert!(matches!(result, Err(Rejection::InvalidPolicy)));
+}
+
+#[test]
+fn pending_orders_and_proposals_use_the_higher_of_mark_and_fill_bound() {
+    let book = AccountBook::new(
+        10..=20,
+        BTreeMap::from([valuation(Product::Perpetual {})]),
+        vec![exposure("first", "1")],
+        vec![pending("first", "-2", "3")],
+        vec![limit(Scope::Account, Metric::Gross, "10")],
+    )
+    .unwrap();
+
+    let rejection = book
+        .reserve(15, vec![pending("second", "2", "2")])
+        .unwrap_err();
+    let Rejection::LimitExceeded(breach) = rejection else {
+        unreachable!("expected account cap rejection");
+    };
+    assert!(breach.current.compare(&dec("7")).is_eq());
+    assert!(breach.delta.compare(&dec("4")).is_eq());
+    book.reserve(15, vec![pending("second", "3", "0.5")])
+        .unwrap();
+    assert!(matches!(
+        book.reserve(15, vec![pending("third", "1", "1")]),
+        Err(Rejection::LimitExceeded(breach)) if breach.current.compare(&dec("10")).is_eq()
+    ));
+}
+
+#[test]
+fn rejects_nonpositive_pending_fill_bound_without_reserving() {
+    let book = AccountBook::new(
+        10..=20,
+        BTreeMap::from([valuation(Product::Perpetual {})]),
+        vec![],
+        vec![],
+        vec![limit(Scope::Account, Metric::Gross, "1")],
+    )
+    .unwrap();
+
+    assert!(matches!(
+        book.reserve(15, vec![pending("first", "1", "0")]),
+        Err(Rejection::InvalidFillPrice(_))
+    ));
+    book.reserve(15, vec![pending("first", "1", "1")]).unwrap();
 }
