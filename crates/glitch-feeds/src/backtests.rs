@@ -190,9 +190,6 @@ pub fn enqueue(
             "invalid version, UTC range (2 to 512 whole hours), fee or params",
         ));
     }
-    let Some(archive) = selector.select(&request)? else {
-        return Ok(error(404, "unknown hourly candle archive"));
-    };
     let db = queue.db()?;
     let source: Option<String> = db
         .query_row(
@@ -214,6 +211,11 @@ pub fn enqueue(
             "position_plan: requires a compound position runner",
         ));
     }
+    drop(db);
+    let Some(archive) = selector.select(&request)? else {
+        return Ok(error(404, "unknown hourly candle archive"));
+    };
+    let db = queue.db()?;
     let full: bool = db.query_row(
         "SELECT (SELECT count(*) FROM backtests WHERE state IN ('queued','running')) >= ?1
              OR (SELECT count(*) FROM backtests) >= ?2",
@@ -226,14 +228,18 @@ pub fn enqueue(
             "backtest queue or trial storage capacity reached",
         ));
     }
-    let id: i64 = db.query_row(
+    let id: Option<i64> = db.query_row(
         "INSERT INTO backtests (strategy_id, strategy_sha256, trial_number, request, archive, state, attempt_nonce)
-         VALUES (?1, ?2, (SELECT coalesce(max(id),0)+1 FROM backtests),
-                 ?3, ?4, 'queued', lower(hex(randomblob(16)))) RETURNING id",
+         SELECT ?1, ?2, (SELECT coalesce(max(id),0)+1 FROM backtests),
+                ?3, ?4, 'queued', lower(hex(randomblob(16)))
+         FROM strategies WHERE id=?1 AND deleted=0 RETURNING id",
         params![strategy_id, request.version, serde_json::to_string(&request)?,
             serde_json::to_string(&archive)?],
         |row| row.get(0),
-    )?;
+    ).optional()?;
+    let Some(id) = id else {
+        return Ok(error(404, "unknown strategy or version"));
+    };
     if let Err(error) = queue.sync_evidence(&db) {
         eprintln!("backtest evidence pending: {error}");
     }
@@ -862,16 +868,72 @@ mod tests {
         );
         assert_eq!(status, 409);
         assert!(rejection.to_string().contains("position_plan"));
-        let (status, rejection) = send(
+        let backtests = format!("{path}/backtests");
+        for feed_id in ["hl-btc-1h", "missing-feed"] {
+            let (status, rejection) = send(
+                &api,
+                "POST",
+                &backtests,
+                Some(request(&detail["version"], feed_id)),
+                true,
+            );
+            assert_eq!(status, 409, "{rejection}");
+            assert!(rejection.to_string().contains("position_plan"));
+        }
+        let (_, scalar) = send(&api, "GET", "/api/strategies/breakout", None, true);
+        assert_eq!(
+            send(
+                &api,
+                "POST",
+                "/api/strategies/breakout/backtests",
+                Some(request(&scalar["version"], "missing-feed")),
+                true,
+            )
+            .0,
+            404
+        );
+        let queued: i64 =
+            api.queue
+                .db()?
+                .query_row("SELECT count(*) FROM backtests", [], |row| row.get(0))?;
+        assert_eq!(queued, 0);
+        assert_eq!(send(&api, "GET", &path, None, true), (200, detail));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_selection_cannot_enqueue_a_removed_strategy() -> Result<()> {
+        struct RemoveOnSelect<'a> {
+            api: &'a Api,
+            path: &'a str,
+        }
+
+        impl ArchiveSelector for RemoveOnSelect<'_> {
+            fn select(&self, request: &Request) -> Result<Option<Archive>> {
+                let archive = self.api.select(request)?.ok_or("missing fixture archive")?;
+                assert_eq!(send(self.api, "DELETE", self.path, None, true).0, 200);
+                Ok(Some(archive))
+            }
+        }
+
+        let api = api(Queue::new(Connection::open_in_memory()?)?)?;
+        let (status, strategy) = send(
             &api,
             "POST",
-            &format!("{path}/backtests"),
-            Some(request(&entry["version"], "hl-btc-1h")),
+            "/api/strategies",
+            Some(json!({"name": "Example", "source": "# original"})),
             true,
         );
-        assert_eq!(status, 409);
-        assert!(rejection.to_string().contains("position_plan"));
-        assert_eq!(send(&api, "GET", &path, None, true), (200, detail));
+        assert_eq!(status, 201);
+        let id = strategy["id"].as_str().ok_or("missing id")?;
+        let selector = RemoveOnSelect {
+            api: &api,
+            path: &format!("/api/strategies/{id}"),
+        };
+        let body = request(&strategy["version"], "hl-btc-1h").to_string();
+        let (status, _) = enqueue(&api.queue, id, body.as_bytes(), &selector)?;
+        assert_eq!(status, 404);
+        assert_eq!(send(&api, "GET", selector.path, None, true).0, 404);
         Ok(())
     }
 
