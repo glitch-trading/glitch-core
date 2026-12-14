@@ -10,4 +10,5 @@ pub mod ibs;
 pub mod inventory;
 pub mod maker_competition;
 pub mod pit;
+pub mod position_plan;
 pub mod solana_paper;

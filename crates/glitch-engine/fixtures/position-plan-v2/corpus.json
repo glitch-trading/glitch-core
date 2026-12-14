@@ -1,0 +1,692 @@
+{
+  "valid": {
+    "basket": {
+      "plan": {
+        "schema_version": 2,
+        "subscriptions": [
+          {
+            "key": "btc_reference",
+            "instrument": {
+              "id": {
+                "venue": "venue_c",
+                "network": "paper",
+                "native_id": "BTC/USD",
+                "product": {
+                  "kind": "spot"
+                }
+              },
+              "quote_unit": "USD",
+              "settlement_unit": "USD",
+              "multiplier": "1"
+            },
+            "stream": "candle_close"
+          }
+        ],
+        "groups": [
+          {
+            "key": "basket",
+            "display_name": "Reference basket",
+            "trigger": {
+              "subscription_key": "btc_reference"
+            },
+            "execution_policy": "sequential_paper",
+            "sizing_policy": {
+              "basis": "group_capital_absolute_notional",
+              "idle_cash": "retain",
+              "valuation_currency": "USD"
+            },
+            "legs": [
+              {
+                "key": "btc_perp",
+                "display_name": "BTC perpetual",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_a",
+                    "network": "paper",
+                    "native_id": "BTC",
+                    "product": {
+                      "kind": "perpetual"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "open_short",
+                "allocation_bps": 3000
+              },
+              {
+                "key": "eth_perp",
+                "display_name": "ETH perpetual",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_a",
+                    "network": "paper",
+                    "native_id": "ETH",
+                    "product": {
+                      "kind": "perpetual"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "open_long",
+                "allocation_bps": 2000
+              },
+              {
+                "key": "sol_spot",
+                "display_name": "SOL spot",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_b",
+                    "network": "paper",
+                    "native_id": "SOL/USD",
+                    "product": {
+                      "kind": "spot"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "cash_purchase",
+                "allocation_bps": 2500
+              },
+              {
+                "key": "eth_spot",
+                "display_name": "ETH spot",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_c",
+                    "network": "paper",
+                    "native_id": "ETH/USD",
+                    "product": {
+                      "kind": "spot"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "cash_purchase",
+                "allocation_bps": 2500
+              }
+            ]
+          }
+        ]
+      },
+      "canonical_json": "{\"groups\":[{\"display_name\":\"Reference basket\",\"execution_policy\":\"sequential_paper\",\"key\":\"basket\",\"legs\":[{\"allocation_bps\":3000,\"display_name\":\"BTC perpetual\",\"entry\":\"open_short\",\"instrument\":{\"id\":{\"native_id\":\"BTC\",\"network\":\"paper\",\"product\":{\"kind\":\"perpetual\"},\"venue\":\"venue_a\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"btc_perp\"},{\"allocation_bps\":2000,\"display_name\":\"ETH perpetual\",\"entry\":\"open_long\",\"instrument\":{\"id\":{\"native_id\":\"ETH\",\"network\":\"paper\",\"product\":{\"kind\":\"perpetual\"},\"venue\":\"venue_a\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"eth_perp\"},{\"allocation_bps\":2500,\"display_name\":\"SOL spot\",\"entry\":\"cash_purchase\",\"instrument\":{\"id\":{\"native_id\":\"SOL/USD\",\"network\":\"paper\",\"product\":{\"kind\":\"spot\"},\"venue\":\"venue_b\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"sol_spot\"},{\"allocation_bps\":2500,\"display_name\":\"ETH spot\",\"entry\":\"cash_purchase\",\"instrument\":{\"id\":{\"native_id\":\"ETH/USD\",\"network\":\"paper\",\"product\":{\"kind\":\"spot\"},\"venue\":\"venue_c\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"eth_spot\"}],\"sizing_policy\":{\"basis\":\"group_capital_absolute_notional\",\"idle_cash\":\"retain\",\"valuation_currency\":\"USD\"},\"trigger\":{\"subscription_key\":\"btc_reference\"}}],\"schema_version\":2,\"subscriptions\":[{\"instrument\":{\"id\":{\"native_id\":\"BTC/USD\",\"network\":\"paper\",\"product\":{\"kind\":\"spot\"},\"venue\":\"venue_c\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"btc_reference\",\"stream\":\"candle_close\"}]}",
+      "canonical_bytes": 1549,
+      "executable_sha256": "e371a1430630c29f12230068711b023c46d2d45411f8cc8fc5b8f7bb60a62d61"
+    },
+    "one_leg": {
+      "plan": {
+        "schema_version": 2,
+        "subscriptions": [
+          {
+            "key": "btc_reference",
+            "instrument": {
+              "id": {
+                "venue": "venue_c",
+                "network": "paper",
+                "native_id": "BTC/USD",
+                "product": {
+                  "kind": "spot"
+                }
+              },
+              "quote_unit": "USD",
+              "settlement_unit": "USD",
+              "multiplier": "1"
+            },
+            "stream": "candle_close"
+          }
+        ],
+        "groups": [
+          {
+            "key": "basket",
+            "display_name": "Reference basket",
+            "trigger": {
+              "subscription_key": "btc_reference"
+            },
+            "execution_policy": "sequential_paper",
+            "sizing_policy": {
+              "basis": "group_capital_absolute_notional",
+              "idle_cash": "retain",
+              "valuation_currency": "USD"
+            },
+            "legs": [
+              {
+                "key": "btc_perp",
+                "display_name": "BTC perpetual",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_a",
+                    "network": "paper",
+                    "native_id": "BTC",
+                    "product": {
+                      "kind": "perpetual"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "open_short",
+                "allocation_bps": 3000
+              }
+            ]
+          }
+        ]
+      },
+      "canonical_json": "{\"groups\":[{\"display_name\":\"Reference basket\",\"execution_policy\":\"sequential_paper\",\"key\":\"basket\",\"legs\":[{\"allocation_bps\":3000,\"display_name\":\"BTC perpetual\",\"entry\":\"open_short\",\"instrument\":{\"id\":{\"native_id\":\"BTC\",\"network\":\"paper\",\"product\":{\"kind\":\"perpetual\"},\"venue\":\"venue_a\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"btc_perp\"}],\"sizing_policy\":{\"basis\":\"group_capital_absolute_notional\",\"idle_cash\":\"retain\",\"valuation_currency\":\"USD\"},\"trigger\":{\"subscription_key\":\"btc_reference\"}}],\"schema_version\":2,\"subscriptions\":[{\"instrument\":{\"id\":{\"native_id\":\"BTC/USD\",\"network\":\"paper\",\"product\":{\"kind\":\"spot\"},\"venue\":\"venue_c\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"btc_reference\",\"stream\":\"candle_close\"}]}",
+      "canonical_bytes": 776,
+      "executable_sha256": "1ebe9ebd08f61d8ad9330bb38c5d9a7ee58338fbe68d2ede311914c7ebdc0c1f"
+    },
+    "identities": {
+      "plan": {
+        "schema_version": 2,
+        "subscriptions": [
+          {
+            "key": "btc_reference",
+            "instrument": {
+              "id": {
+                "venue": "venue_c",
+                "network": "paper",
+                "native_id": "BTC/USD",
+                "product": {
+                  "kind": "spot"
+                }
+              },
+              "quote_unit": "USD",
+              "settlement_unit": "USD",
+              "multiplier": "1"
+            },
+            "stream": "candle_close"
+          }
+        ],
+        "groups": [
+          {
+            "key": "basket",
+            "display_name": "Reference basket",
+            "trigger": {
+              "subscription_key": "btc_reference"
+            },
+            "execution_policy": "sequential_paper",
+            "sizing_policy": {
+              "basis": "group_capital_absolute_notional",
+              "idle_cash": "retain",
+              "valuation_currency": "USD"
+            },
+            "legs": [
+              {
+                "key": "btc_a",
+                "display_name": "BTC A",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_a",
+                    "network": "paper",
+                    "native_id": "BTC/USD",
+                    "product": {
+                      "kind": "spot"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "cash_purchase",
+                "allocation_bps": 2000
+              },
+              {
+                "key": "eth_a",
+                "display_name": "ETH A",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_a",
+                    "network": "paper",
+                    "native_id": "ETH/USD",
+                    "product": {
+                      "kind": "spot"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "cash_purchase",
+                "allocation_bps": 2000
+              },
+              {
+                "key": "btc_b",
+                "display_name": "BTC B",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_b",
+                    "network": "paper",
+                    "native_id": "BTC/USD",
+                    "product": {
+                      "kind": "spot"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "cash_purchase",
+                "allocation_bps": 2000
+              },
+              {
+                "key": "up",
+                "display_name": "Up",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_c",
+                    "network": "paper",
+                    "native_id": "BTC-hourly",
+                    "product": {
+                      "kind": "binary",
+                      "condition_id": "condition-1",
+                      "outcome_token": "outcome-1"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "cash_purchase",
+                "allocation_bps": 2000
+              },
+              {
+                "key": "down",
+                "display_name": "Down",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_c",
+                    "network": "paper",
+                    "native_id": "BTC-hourly",
+                    "product": {
+                      "kind": "binary",
+                      "condition_id": "condition-1",
+                      "outcome_token": "outcome-2"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "cash_purchase",
+                "allocation_bps": 2000
+              }
+            ]
+          },
+          {
+            "key": "isolated",
+            "display_name": "Reference basket",
+            "trigger": {
+              "subscription_key": "btc_reference"
+            },
+            "execution_policy": "sequential_paper",
+            "sizing_policy": {
+              "basis": "group_capital_absolute_notional",
+              "idle_cash": "retain",
+              "valuation_currency": "USD"
+            },
+            "legs": [
+              {
+                "key": "btc_a",
+                "display_name": "BTC A",
+                "instrument": {
+                  "id": {
+                    "venue": "venue_a",
+                    "network": "paper",
+                    "native_id": "BTC/USD",
+                    "product": {
+                      "kind": "spot"
+                    }
+                  },
+                  "quote_unit": "USD",
+                  "settlement_unit": "USD",
+                  "multiplier": "1"
+                },
+                "entry": "cash_purchase",
+                "allocation_bps": 2000
+              }
+            ]
+          }
+        ]
+      },
+      "canonical_json": "{\"groups\":[{\"display_name\":\"Reference basket\",\"execution_policy\":\"sequential_paper\",\"key\":\"basket\",\"legs\":[{\"allocation_bps\":2000,\"display_name\":\"BTC A\",\"entry\":\"cash_purchase\",\"instrument\":{\"id\":{\"native_id\":\"BTC/USD\",\"network\":\"paper\",\"product\":{\"kind\":\"spot\"},\"venue\":\"venue_a\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"btc_a\"},{\"allocation_bps\":2000,\"display_name\":\"ETH A\",\"entry\":\"cash_purchase\",\"instrument\":{\"id\":{\"native_id\":\"ETH/USD\",\"network\":\"paper\",\"product\":{\"kind\":\"spot\"},\"venue\":\"venue_a\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"eth_a\"},{\"allocation_bps\":2000,\"display_name\":\"BTC B\",\"entry\":\"cash_purchase\",\"instrument\":{\"id\":{\"native_id\":\"BTC/USD\",\"network\":\"paper\",\"product\":{\"kind\":\"spot\"},\"venue\":\"venue_b\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"btc_b\"},{\"allocation_bps\":2000,\"display_name\":\"Up\",\"entry\":\"cash_purchase\",\"instrument\":{\"id\":{\"native_id\":\"BTC-hourly\",\"network\":\"paper\",\"product\":{\"condition_id\":\"condition-1\",\"kind\":\"binary\",\"outcome_token\":\"outcome-1\"},\"venue\":\"venue_c\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"up\"},{\"allocation_bps\":2000,\"display_name\":\"Down\",\"entry\":\"cash_purchase\",\"instrument\":{\"id\":{\"native_id\":\"BTC-hourly\",\"network\":\"paper\",\"product\":{\"condition_id\":\"condition-1\",\"kind\":\"binary\",\"outcome_token\":\"outcome-2\"},\"venue\":\"venue_c\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"down\"}],\"sizing_policy\":{\"basis\":\"group_capital_absolute_notional\",\"idle_cash\":\"retain\",\"valuation_currency\":\"USD\"},\"trigger\":{\"subscription_key\":\"btc_reference\"}},{\"display_name\":\"Reference basket\",\"execution_policy\":\"sequential_paper\",\"key\":\"isolated\",\"legs\":[{\"allocation_bps\":2000,\"display_name\":\"BTC A\",\"entry\":\"cash_purchase\",\"instrument\":{\"id\":{\"native_id\":\"BTC/USD\",\"network\":\"paper\",\"product\":{\"kind\":\"spot\"},\"venue\":\"venue_a\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"btc_a\"}],\"sizing_policy\":{\"basis\":\"group_capital_absolute_notional\",\"idle_cash\":\"retain\",\"valuation_currency\":\"USD\"},\"trigger\":{\"subscription_key\":\"btc_reference\"}}],\"schema_version\":2,\"subscriptions\":[{\"instrument\":{\"id\":{\"native_id\":\"BTC/USD\",\"network\":\"paper\",\"product\":{\"kind\":\"spot\"},\"venue\":\"venue_c\"},\"multiplier\":\"1\",\"quote_unit\":\"USD\",\"settlement_unit\":\"USD\"},\"key\":\"btc_reference\",\"stream\":\"candle_close\"}]}",
+      "canonical_bytes": 2393,
+      "executable_sha256": "d6d84c20a97c99a1ddce2c3cff49210526488f28b259fb7e653246fc32cd3e8b"
+    }
+  },
+  "invalid": [
+    {
+      "base": "basket",
+      "replace": "/schema_version",
+      "value": 3,
+      "field": "schema_version"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups",
+      "value": [],
+      "field": "groups"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs",
+      "value": [],
+      "field": "groups[0].legs"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/trigger",
+      "value": {
+        "subscription_key": "btc_reference",
+        "extra": 0
+      },
+      "field": "unknown field `extra`"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups",
+      "value": [
+        {
+          "key": "basket",
+          "display_name": "Reference basket",
+          "trigger": {
+            "subscription_key": "btc_reference"
+          },
+          "execution_policy": "sequential_paper",
+          "sizing_policy": {
+            "basis": "group_capital_absolute_notional",
+            "idle_cash": "retain",
+            "valuation_currency": "USD"
+          },
+          "legs": [
+            {
+              "key": "btc_perp",
+              "display_name": "BTC perpetual",
+              "instrument": {
+                "id": {
+                  "venue": "venue_a",
+                  "network": "paper",
+                  "native_id": "BTC",
+                  "product": {
+                    "kind": "perpetual"
+                  }
+                },
+                "quote_unit": "USD",
+                "settlement_unit": "USD",
+                "multiplier": "1"
+              },
+              "entry": "open_short",
+              "allocation_bps": 3000
+            },
+            {
+              "key": "eth_perp",
+              "display_name": "ETH perpetual",
+              "instrument": {
+                "id": {
+                  "venue": "venue_a",
+                  "network": "paper",
+                  "native_id": "ETH",
+                  "product": {
+                    "kind": "perpetual"
+                  }
+                },
+                "quote_unit": "USD",
+                "settlement_unit": "USD",
+                "multiplier": "1"
+              },
+              "entry": "open_long",
+              "allocation_bps": 2000
+            },
+            {
+              "key": "sol_spot",
+              "display_name": "SOL spot",
+              "instrument": {
+                "id": {
+                  "venue": "venue_b",
+                  "network": "paper",
+                  "native_id": "SOL/USD",
+                  "product": {
+                    "kind": "spot"
+                  }
+                },
+                "quote_unit": "USD",
+                "settlement_unit": "USD",
+                "multiplier": "1"
+              },
+              "entry": "cash_purchase",
+              "allocation_bps": 2500
+            },
+            {
+              "key": "eth_spot",
+              "display_name": "ETH spot",
+              "instrument": {
+                "id": {
+                  "venue": "venue_c",
+                  "network": "paper",
+                  "native_id": "ETH/USD",
+                  "product": {
+                    "kind": "spot"
+                  }
+                },
+                "quote_unit": "USD",
+                "settlement_unit": "USD",
+                "multiplier": "1"
+              },
+              "entry": "cash_purchase",
+              "allocation_bps": 2500
+            }
+          ]
+        },
+        {
+          "key": "basket",
+          "display_name": "Reference basket",
+          "trigger": {
+            "subscription_key": "btc_reference"
+          },
+          "execution_policy": "sequential_paper",
+          "sizing_policy": {
+            "basis": "group_capital_absolute_notional",
+            "idle_cash": "retain",
+            "valuation_currency": "USD"
+          },
+          "legs": [
+            {
+              "key": "btc_perp",
+              "display_name": "BTC perpetual",
+              "instrument": {
+                "id": {
+                  "venue": "venue_a",
+                  "network": "paper",
+                  "native_id": "BTC",
+                  "product": {
+                    "kind": "perpetual"
+                  }
+                },
+                "quote_unit": "USD",
+                "settlement_unit": "USD",
+                "multiplier": "1"
+              },
+              "entry": "open_short",
+              "allocation_bps": 3000
+            },
+            {
+              "key": "eth_perp",
+              "display_name": "ETH perpetual",
+              "instrument": {
+                "id": {
+                  "venue": "venue_a",
+                  "network": "paper",
+                  "native_id": "ETH",
+                  "product": {
+                    "kind": "perpetual"
+                  }
+                },
+                "quote_unit": "USD",
+                "settlement_unit": "USD",
+                "multiplier": "1"
+              },
+              "entry": "open_long",
+              "allocation_bps": 2000
+            },
+            {
+              "key": "sol_spot",
+              "display_name": "SOL spot",
+              "instrument": {
+                "id": {
+                  "venue": "venue_b",
+                  "network": "paper",
+                  "native_id": "SOL/USD",
+                  "product": {
+                    "kind": "spot"
+                  }
+                },
+                "quote_unit": "USD",
+                "settlement_unit": "USD",
+                "multiplier": "1"
+              },
+              "entry": "cash_purchase",
+              "allocation_bps": 2500
+            },
+            {
+              "key": "eth_spot",
+              "display_name": "ETH spot",
+              "instrument": {
+                "id": {
+                  "venue": "venue_c",
+                  "network": "paper",
+                  "native_id": "ETH/USD",
+                  "product": {
+                    "kind": "spot"
+                  }
+                },
+                "quote_unit": "USD",
+                "settlement_unit": "USD",
+                "multiplier": "1"
+              },
+              "entry": "cash_purchase",
+              "allocation_bps": 2500
+            }
+          ]
+        }
+      ],
+      "field": "groups[1].key"
+    },
+    {
+      "base": "basket",
+      "replace": "/subscriptions",
+      "value": [
+        {
+          "key": "btc_reference",
+          "instrument": {
+            "id": {
+              "venue": "venue_c",
+              "network": "paper",
+              "native_id": "BTC/USD",
+              "product": {
+                "kind": "spot"
+              }
+            },
+            "quote_unit": "USD",
+            "settlement_unit": "USD",
+            "multiplier": "1"
+          },
+          "stream": "candle_close"
+        },
+        {
+          "key": "btc_reference",
+          "instrument": {
+            "id": {
+              "venue": "venue_c",
+              "network": "paper",
+              "native_id": "BTC/USD",
+              "product": {
+                "kind": "spot"
+              }
+            },
+            "quote_unit": "USD",
+            "settlement_unit": "USD",
+            "multiplier": "1"
+          },
+          "stream": "candle_close"
+        }
+      ],
+      "field": "subscriptions[1].key"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/key",
+      "value": "eth_perp",
+      "field": "groups[0].legs[1].key"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/2/entry",
+      "value": "open_short",
+      "field": "groups[0].legs[2].entry"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/instrument/multiplier",
+      "value": "1e0",
+      "field": "groups[0].legs[0].instrument.multiplier"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/instrument/multiplier",
+      "value": "0.00",
+      "field": "groups[0].legs[0].instrument.multiplier"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/instrument/multiplier",
+      "value": "1.0000000000000000001",
+      "field": "groups[0].legs[0].instrument.multiplier"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/allocation_bps",
+      "value": 3001,
+      "field": "groups[0].legs[3].allocation_bps"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/allocation_bps",
+      "value": 0,
+      "field": "groups[0].legs[0].allocation_bps"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/trigger/subscription_key",
+      "value": "unknown",
+      "field": "groups[0].trigger.subscription_key"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/instrument/id/product",
+      "value": {
+        "kind": "spot",
+        "extra": 0
+      },
+      "field": "unknown field `extra`"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/instrument/multiplier",
+      "value": 1,
+      "field": "multiplier"
+    }
+  ],
+  "boundaries": {
+    "max_json_bytes": 65536,
+    "max_groups": 8,
+    "max_legs_per_group": 8,
+    "max_subscriptions": 32
+  }
+}
