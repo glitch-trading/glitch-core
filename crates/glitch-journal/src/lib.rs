@@ -513,6 +513,9 @@ impl Journal {
             let observation = lookup(&self.binding, &id).ok_or(Error::Unresolved)?;
             self.reconcile(&id, observation)?;
         }
+        if !self.unresolved()?.is_empty() {
+            return Err(Error::Unresolved);
+        }
         match snapshot(&self.binding) {
             Some((binding, state)) if binding == self.binding && &state == expected => Ok(()),
             _ => self.mismatch("venue snapshot differs from expected state or is unavailable"),
