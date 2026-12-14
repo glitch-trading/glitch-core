@@ -1560,6 +1560,17 @@ fn live_and_archive_routes_keep_following_and_backfills_independent() -> Result<
     let labeled = get("/api/datasets/base?period=2024-02");
     assert_eq!(labeled.1.get("label"), Some(&json!("February source")));
     assert_eq!(labeled.1.get("dataset_id"), Some(&json!("base")));
+    let (status, datasets) = get("/api/datasets?period=2024-02");
+    assert_eq!(status, 200);
+    let base = datasets
+        .get("datasets")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row.get("dataset_id") == labeled.1.get("dataset_id"))
+        })
+        .ok_or("missing base dataset")?;
+    assert_eq!(base.get("label"), labeled.1.get("label"));
     let jobs = get("/api/jobs");
     let windows = api.queue.windows("base")?.len();
     assert_eq!(write("DELETE", dataset, "http://other", b"").0, 403);
