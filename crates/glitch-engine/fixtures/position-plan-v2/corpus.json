@@ -663,6 +663,24 @@
     },
     {
       "base": "basket",
+      "replace": "/groups/0/legs/0/allocation_bps",
+      "value": 65536,
+      "field": "allocation_bps"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/allocation_bps",
+      "value": -1,
+      "field": "allocation_bps"
+    },
+    {
+      "base": "basket",
+      "replace": "/groups/0/legs/0/allocation_bps",
+      "value": 0.5,
+      "field": "allocation_bps"
+    },
+    {
+      "base": "basket",
       "replace": "/groups/0/trigger/subscription_key",
       "value": "unknown",
       "field": "groups[0].trigger.subscription_key"

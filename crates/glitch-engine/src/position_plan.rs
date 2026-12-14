@@ -88,6 +88,7 @@ pub struct Leg {
     pub display_name: Option<String>,
     pub instrument: Instrument,
     pub entry: Entry,
+    #[serde(deserialize_with = "decode_allocation_bps")]
     pub allocation_bps: u16,
 }
 
@@ -143,16 +144,25 @@ pub struct GroupAction {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Open {},
-    Reduce { leg_key: String, fraction_bps: u16 },
-    CloseLeg { leg_key: String },
+    Reduce {
+        leg_key: String,
+        #[serde(deserialize_with = "decode_fraction_bps")]
+        fraction_bps: u16,
+    },
+    CloseLeg {
+        leg_key: String,
+    },
     CloseGroup {},
-    Rebalance { targets: Vec<LegTarget> },
+    Rebalance {
+        targets: Vec<LegTarget>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LegTarget {
     pub leg_key: String,
+    #[serde(deserialize_with = "decode_allocation_bps")]
     pub allocation_bps: u16,
 }
 
@@ -386,8 +396,24 @@ impl Instrument {
 }
 
 fn decode_multiplier<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
-    String::deserialize(decoder)
-        .map_err(|error| serde::de::Error::custom(format_args!("multiplier: {error}")))
+    decode_field(decoder, "multiplier")
+}
+
+fn decode_allocation_bps<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<u16, D::Error> {
+    decode_field(decoder, "allocation_bps")
+}
+
+fn decode_fraction_bps<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<u16, D::Error> {
+    decode_field(decoder, "fraction_bps")
+}
+
+fn decode_field<'de, T, D>(decoder: D, field: &str) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(decoder)
+        .map_err(|error| serde::de::Error::custom(format_args!("{field}: {error}")))
 }
 
 fn normalize_multiplier(text: &str) -> Option<String> {
