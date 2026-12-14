@@ -94,6 +94,15 @@ FIXTURES = (
         "journal maintainer",
     ),
     Fixture(
+        "glitch-journal",
+        "compound_recovery",
+        "stopped_journal_can_be_inventoried_from_a_read_only_copy",
+        "journal / offline / perpetual intent",
+        "inspect stopped journal copy and restart halted original",
+        "read-only write rejection and unresolved acknowledgement at rollback",
+        "journal maintainer",
+    ),
+    Fixture(
         "glitch-risk",
         "paper_reservations",
         "releases_only_unused_funds_after_complete_terminal_accounting",
@@ -151,7 +160,7 @@ GAPS = (
         "offline integration",
         "perpetual and up-down",
         "disable, upgrade, restart and roll back",
-        "global control, previous build, UI reset and complete obligation reconciliation untested",
+        "global control, previous build, configuration upgrade, UI reset and venue obligation reconciliation untested",
         "operator",
     ),
     (
