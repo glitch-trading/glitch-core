@@ -1,6 +1,8 @@
 trigger("candle", "1h")
 hour_ms = 3600000
 rates = batch.funding[-24:]
+if any(not row.rate.is_finite() for row in rates):
+    raise ValueError("funding rates must be finite")
 target = 0
 if len(rates) == 24 and rates[-1].time_ms // hour_ms == (candle.end_ms - 1) // hour_ms:
     if any(b.time_ms // hour_ms != a.time_ms // hour_ms + 1 for a, b in zip(rates, rates[1:])):
