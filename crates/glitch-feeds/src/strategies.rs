@@ -302,7 +302,7 @@ pub fn route(api: &Api, method: &str, path: &str, query: &str, body: &[u8]) -> R
 
 fn list(db: &Connection) -> Result<Response> {
     let mut stmt = db.prepare(
-        "SELECT id, name, version, read_only, source FROM strategies JOIN strategy_sources ON sha256=version WHERE deleted=0 ORDER BY read_only DESC, name, id",
+        "SELECT id, name, version, read_only, source FROM strategies LEFT JOIN strategy_sources ON sha256=version WHERE deleted=0 ORDER BY read_only DESC, name, id",
     )?;
     let mut rows = stmt.query([])?;
     let mut entries = Vec::new();
@@ -310,13 +310,18 @@ fn list(db: &Connection) -> Result<Response> {
         let id: String = row.get(0)?;
         let version: String = row.get(2)?;
         let stored = stored_plan(db, &id, &version)?;
-        let source: String = row.get(4)?;
-        let metadata = match stored.as_ref().map(StoredPlan::verified).transpose() {
-            Ok(verified) if sha256(source.as_bytes()) == version => {
+        let source: Option<String> = row.get(4)?;
+        let metadata = match (
+            source,
+            stored.as_ref().map(StoredPlan::verified).transpose(),
+        ) {
+            (Some(source), Ok(verified)) if sha256(source.as_bytes()) == version => {
                 plan_metadata(&source, verified.as_ref())
             }
-            Ok(_) => json!({"readiness":"invalid","warnings":[SOURCE_HASH_MISMATCH],"legs":[]}),
-            Err(message) => json!({
+            (_, Ok(_)) => {
+                json!({"readiness":"invalid","warnings":[SOURCE_HASH_MISMATCH],"legs":[]})
+            }
+            (_, Err(message)) => json!({
                 "readiness": "invalid", "warnings": [message], "legs": [],
             }),
         };

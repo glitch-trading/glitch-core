@@ -154,15 +154,19 @@ pub(super) fn runner_review(db: &Connection) -> Result<Option<&'static str>> {
     if !exists {
         return Ok(None);
     }
-    let profile: Option<String> = db
+    let malformed = Some("Review malformed runner settings before starting.");
+    let profile = db
         .query_row("SELECT profile FROM runner_settings WHERE id=1", [], |r| {
-            r.get(0)
+            r.get::<_, Option<String>>(0)
         })
-        .optional()?
-        .flatten();
-    let Some(raw) = profile else { return Ok(None) };
+        .optional();
+    let raw = match profile {
+        Ok(Some(Some(raw))) => raw,
+        Ok(_) => return Ok(None),
+        Err(_) => return Ok(malformed),
+    };
     let Ok(Value::Object(value)) = serde_json::from_str(&raw) else {
-        return Ok(Some("Review malformed runner settings before starting."));
+        return Ok(malformed);
     };
     Ok(
         (value.get("exchange").is_some() || value.get("coin").is_some())

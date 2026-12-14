@@ -219,9 +219,17 @@ impl Journal {
             let linked: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM position_attempts
                 WHERE client=?1 AND run=?2 AND version=?3 AND group_key=?4
-                AND instance=?5 AND leg=?6 AND decision<=?7)",
+                AND instance=?5 AND leg=?6 AND decision<=?7 AND decision_ms<=?8 AND attempt=?9-1)",
                 params![
-                    parent, a.run, a.version, a.group, a.instance, a.leg, a.decision
+                    parent,
+                    a.run,
+                    a.version,
+                    a.group,
+                    a.instance,
+                    a.leg,
+                    a.decision,
+                    a.decision_ms,
+                    a.attempt
                 ],
                 |r| r.get(0),
             )?;

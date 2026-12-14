@@ -8,5 +8,11 @@
  {"source":"trigger()\n# orders: hyperliquid mainnet BTC short | polymarket YES 35 replace-market-slug","warning":"orders.prediction.slug"},
  {"source":"trigger()\n# orders: hyperliquid mainnet BTC short | polymarket YES 100 eth-up","warning":"orders.prediction.percent"},
  {"source":"trigger()\n# orders: hyperliquid mainnet BTC short\n# orders: x","warning":"orders.directive"},
- {"source":"trigger()\n# orders: v3","warning":"orders.perpetual"}
+ {"source":"trigger()\n# orders: v3","warning":"orders.perpetual"},
+ {"source":"trigger()\n# orders: hyperliquid testnet BTC short | polymarket YES 35 eth-up","warning":"orders.prediction"},
+ {"source":"trigger()\n# orders: hyperliquid mainnet BTC short | polymarket YES 035 eth-up","warning":"orders.prediction.percent"},
+ {"source":"trigger()\n# orders: hyperliquid mainnet BTC short | polymarket YES 35 eth--up","warning":"orders.prediction.slug"},
+ {"source":"trigger()\n# orders: hyperliquid mainnet BTC short | polymarket YES 35 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","warning":"orders.prediction.slug"},
+ {"source":"trigger()\n\n# orders: hyperliquid mainnet BTC short | polymarket YES 35 eth-up","warning":"orders.directive"},
+ {"source":"trigger()\n# orders: hyperliquid mainnet BTC short | polymarket YES 35 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","warning":"orders.prediction.token","targets":[[0,0],[0,0],[-1,1]]}
 ]

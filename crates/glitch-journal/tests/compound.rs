@@ -174,6 +174,12 @@ fn legacy_binding_partial_and_overfill_rollback() -> Result<(), Error> {
     let mut first = filled(1)?;
     first.state = Status::Partial;
     assert!(j.observe(&b, "one", &first)?);
+    let other = intent("other", "2")?;
+    assert!(matches!(
+        j.attempt(&b, &attempt(2), &other),
+        Err(Error::Unresolved)
+    ));
+    assert!(matches!(j.record_intent(&other), Err(Error::Unresolved)));
     let mut second = filled(2)?;
     let f = second.fill.as_mut().ok_or(Error::Missing)?;
     f.execution = "trade-2";
@@ -231,7 +237,15 @@ fn client_id_and_unresolved_barrier_are_shared() -> Result<(), Error> {
     ));
     assert_eq!(j.unresolved()?, ["one"]);
     assert!(matches!(
-        j.recover(|_, _| None, &(), |_| Some((b.clone(), ()))),
+        j.recover(
+            |binding, id| Some(glitch_journal::Observation::new(
+                binding.clone(),
+                intent(id, "2").ok()?,
+                glitch_journal::VenueStatus::Canceled
+            )),
+            &(),
+            |_| Some((b.clone(), ()))
+        ),
         Err(Error::Unresolved)
     ));
     for seq in 1..=2 {
@@ -420,5 +434,222 @@ fn partial_arrives_after_terminal_fill() -> Result<(), Error> {
     assert_eq!(totals.state, Status::Filled);
     assert_eq!(totals.quantity.to_canonical_string(), "4");
     assert_eq!(totals.cash.to_canonical_string(), "40");
+    Ok(())
+}
+
+#[test]
+fn cause_requires_the_next_attempt_on_the_same_leg() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let b = binding()?;
+    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let parent = Attempt {
+        decision: 2,
+        ..attempt(1)
+    };
+    j.attempt(&b, &parent, &intent("one", "2")?)?;
+    j.observe(&b, "one", &event(1, Status::Canceled))?;
+    let child = Attempt {
+        decision: 2,
+        attempt: 2,
+        cause: Some(Cause::Replace("one")),
+        ..attempt(1)
+    };
+    let order = intent("two", "2")?;
+    for invalid in [
+        Attempt {
+            decision: 1,
+            ..child.clone()
+        },
+        Attempt {
+            leg: "eth",
+            ..child.clone()
+        },
+        Attempt {
+            decision_ms: 99,
+            ..child.clone()
+        },
+        Attempt {
+            attempt: 7,
+            ..child.clone()
+        },
+    ] {
+        assert!(matches!(
+            j.attempt(&b, &invalid, &order),
+            Err(Error::Mismatch)
+        ));
+    }
+    assert!(j.attempt(&b, &child, &order)?);
+    assert!(!j.attempt(&b, &child, &order)?);
+    for cause in [Cause::Replace("other"), Cause::Cancel("one")] {
+        assert!(matches!(
+            j.attempt(
+                &b,
+                &Attempt {
+                    cause: Some(cause),
+                    ..child.clone()
+                },
+                &order
+            ),
+            Err(Error::Mismatch)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_state_transitions() -> Result<(), Error> {
+    use Status::*;
+    for (start, invalid) in [
+        (Accepted, vec![Accepted, Rejected]),
+        (Canceled, vec![Accepted, Rejected, Unknown]),
+        (Filled, vec![Accepted, Rejected, Canceled, Unknown]),
+        (
+            Rejected,
+            vec![Accepted, Rejected, Canceled, Unknown, Partial, Filled],
+        ),
+    ] {
+        let dir = tempdir()?;
+        let b = binding()?;
+        let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+        j.attempt(&b, &attempt(1), &intent("one", "2")?)?;
+        let first = if start == Filled {
+            filled(1)?
+        } else {
+            event(1, start)
+        };
+        j.observe(&b, "one", &first)?;
+        for state in invalid {
+            let mut next = event(2, state);
+            if matches!(state, Partial | Filled) {
+                next.fill = filled(2)?.fill;
+                if state == Partial {
+                    next.fill.as_mut().ok_or(Error::Missing)?.quantity = Dec::parse("1")?;
+                }
+            }
+            assert!(
+                matches!(j.observe(&b, "one", &next), Err(Error::Transition)),
+                "{start:?} to {state:?}"
+            );
+            assert_eq!(j.confirmed("one")?.state, start);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_evidence_requires_identical_economics_and_owner() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let b = binding()?;
+    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    j.attempt(&b, &attempt(1), &intent("one", "2")?)?;
+    let original = filled(1)?;
+    j.observe(&b, "one", &original)?;
+    let fill = original.fill.clone().ok_or(Error::Missing)?;
+    for changed in [
+        Fill {
+            quantity: Dec::parse("1")?,
+            ..fill.clone()
+        },
+        Fill {
+            cash: Dec::parse("21")?,
+            ..fill.clone()
+        },
+        Fill {
+            fee_unit: "BTC",
+            ..fill.clone()
+        },
+        Fill {
+            fee: Dec::parse("0.2")?,
+            ..fill.clone()
+        },
+    ] {
+        let replay = Event {
+            fill: Some(changed),
+            ..original.clone()
+        };
+        assert!(matches!(
+            j.observe(&b, "one", &replay),
+            Err(Error::Mismatch)
+        ));
+    }
+    let replay = Event {
+        state: Status::Partial,
+        ..original
+    };
+    assert!(matches!(
+        j.observe(&b, "one", &replay),
+        Err(Error::Mismatch)
+    ));
+    j.attempt(&b, &attempt(2), &intent("two", "2")?)?;
+    let mut correction = filled(1)?;
+    correction.fill.as_mut().ok_or(Error::Missing)?.revision = 2;
+    assert!(matches!(
+        j.observe(&b, "two", &correction),
+        Err(Error::Mismatch)
+    ));
+    assert_eq!(j.confirmed("two")?.state, Status::Pending);
+    Ok(())
+}
+
+#[test]
+fn fill_state_matches_the_limit_on_arrival_and_replay() -> Result<(), Error> {
+    for (state, limit) in [(Status::Partial, "2"), (Status::Filled, "3")] {
+        for sequence in [1, 2] {
+            let dir = tempdir()?;
+            let b = binding()?;
+            let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+            j.attempt(&b, &attempt(1), &intent("one", limit)?)?;
+            let mut invalid = filled(sequence)?;
+            invalid.state = state;
+            if sequence == 2 {
+                j.observe(&b, "one", &invalid)?;
+                invalid = event(1, Status::Accepted);
+            }
+            assert!(matches!(
+                j.observe(&b, "one", &invalid),
+                Err(Error::Mismatch)
+            ));
+            assert_eq!(
+                j.confirmed("one")?.state,
+                if sequence == 1 {
+                    Status::Pending
+                } else {
+                    Status::Unknown
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn validates_identifiers_and_positive_fill_amounts() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let b = binding()?;
+    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let order = intent("one", "2")?;
+    let bad = Attempt {
+        leg: "bad leg",
+        ..attempt(1)
+    };
+    assert!(matches!(
+        j.attempt(&b, &bad, &order),
+        Err(Error::InvalidInput)
+    ));
+    j.attempt(&b, &attempt(1), &order)?;
+    assert!(matches!(
+        j.observe(&b, "bad id", &filled(1)?),
+        Err(Error::InvalidInput)
+    ));
+    for (quantity, cash) in [("0", "20"), ("-1", "20"), ("2", "0"), ("2", "-1")] {
+        let mut invalid = filled(1)?;
+        let fill = invalid.fill.as_mut().ok_or(Error::Missing)?;
+        fill.quantity = Dec::parse(quantity)?;
+        fill.cash = Dec::parse(cash)?;
+        assert!(matches!(
+            j.observe(&b, "one", &invalid),
+            Err(Error::InvalidInput)
+        ));
+    }
     Ok(())
 }

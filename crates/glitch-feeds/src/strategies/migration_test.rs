@@ -107,7 +107,8 @@ fn interrupted_backfill_and_corrupt_rows_are_isolated() -> Result<()> {
     seed(&db, "two", source)?;
     seed(&db, "bad", "original")?;
     db.execute_batch(
-        "UPDATE strategy_sources SET source='tampered' WHERE source='original';
+        "UPDATE strategy_sources SET source='tampered
+# orders: hyperliquid mainnet SOL short' WHERE source='original';
  CREATE TRIGGER interrupt BEFORE INSERT ON strategy_position_plans
  WHEN (SELECT count(*) FROM strategy_position_plans)=1 BEGIN SELECT RAISE(ABORT,'test'); END;",
     )?;
@@ -134,6 +135,8 @@ fn interrupted_backfill_and_corrupt_rows_are_isolated() -> Result<()> {
         "open_long"
     );
     assert_eq!(detail(&db, "bad", None, 200, None)?.0, 409);
+    assert_eq!(edit(&mut db, "bad", br#"{"source":"replacement"}"#)?.0, 409);
+    assert_eq!(remove(&mut db, "bad")?.0, 409);
     db.execute(
         "UPDATE strategy_position_plans SET plan_sha256='broken' WHERE strategy_id='two'",
         [],
@@ -172,5 +175,47 @@ fn migration_cases() -> Result<()> {
             "{source}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn incompatible_optional_settings_do_not_hide_strategies() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    initialize(&mut db)?;
+    seed(&db, "visible", "target = 1")?;
+    db.execute_batch("CREATE TABLE runner_settings(id INTEGER PRIMARY KEY); INSERT INTO runner_settings VALUES(1);")?;
+    for sql in [
+        "SELECT 1;",
+        "ALTER TABLE runner_settings ADD COLUMN profile BLOB; UPDATE runner_settings SET profile=x'ff';",
+    ] {
+        db.execute_batch(sql)?;
+        let result = list(&db)?.1;
+        assert!(result["runner_review"].is_string());
+        assert!(
+            result["strategies"]
+                .as_array()
+                .ok_or("list")?
+                .iter()
+                .any(|row| row["id"] == "visible")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_source_is_listed_as_invalid() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    initialize(&mut db)?;
+    let version = seed(&db, "missing", "orphaned")?;
+    db.execute_batch("PRAGMA foreign_keys=OFF")?;
+    db.execute("DELETE FROM strategy_sources WHERE sha256=?1", [version])?;
+    let entries = list(&db)?.1;
+    let row = entries["strategies"]
+        .as_array()
+        .ok_or("list")?
+        .iter()
+        .find(|row| row["id"] == "missing")
+        .ok_or("missing row")?;
+    assert_eq!(row["plan_metadata"]["readiness"], "invalid");
     Ok(())
 }
