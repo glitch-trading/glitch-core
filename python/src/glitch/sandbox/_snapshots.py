@@ -4,11 +4,12 @@ import hashlib
 import json
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
 from typing import Literal
 
 from glitch.sandbox._events import HOUR, Event
 
-Kind = Literal["candle", "quote"]
+Kind = Literal["candle", "quote", "funding"]
 Missing = Literal["missing", "gap", "warmup", "stale", "skew", "retention"]
 MAX_GROUPS = 16
 MAX_STREAMS = 32
@@ -23,8 +24,8 @@ class Stream:
     kind: Kind
 
     def __post_init__(self) -> None:
-        if not _valid_id(self.instrument) or self.kind not in ("candle", "quote"):
-            raise ValueError("Expected an instrument reference and candle or quote")
+        if not _valid_id(self.instrument) or self.kind not in ("candle", "quote", "funding"):
+            raise ValueError("Expected an instrument reference and candle, quote or funding")
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,8 +75,22 @@ class Group:
 
 
 @dataclass(frozen=True, slots=True)
+class SettledFunding:
+    time_ns: int
+    rate: Decimal
+    kind = "funding"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.rate, Decimal) or not self.rate.is_finite():
+            raise ValueError("Expected a finite decimal funding rate")
+        exponent = self.rate.as_tuple().exponent
+        if not isinstance(exponent, int) or exponent < -36 or self.rate.adjusted() > 35:
+            raise ValueError("Expected a funding rate with at most 36 digits on either side of the decimal")
+
+
+@dataclass(frozen=True, slots=True)
 class Observation:
-    event: Event
+    event: Event | SettledFunding
     received_ns: int
     sequence: int
 
@@ -117,16 +132,19 @@ class _Buffer:
     gap_ns: int | None = None
     evicted_ns: int | None = None
 
-    def window(self, spec: Input, cutoff: int) -> InputWindow:
+    def window(self, spec: Input, hour: int, cutoff: int) -> InputWindow:
         start = cutoff - spec.window_ns
-        if not self.observations:
-            missing: Missing = "gap" if self.gap_ns is not None else "missing"
-        elif self.evicted_ns is not None and self.evicted_ns >= start:
-            missing = "retention"
-        elif cutoff - self.observations[-1].event.time_ns > spec.freshness_ns:
+        # keep: Match the hourly worker's strict close boundary for settled funding.
+        end = hour if spec.stream.kind == "funding" else cutoff + 1
+        latest = next((row for row in reversed(self.observations) if row.event.time_ns < end), None)
+        if self.evicted_ns is not None and self.evicted_ns >= start:
+            missing: Missing = "retention"
+        elif latest is None:
+            missing = "gap" if not self.observations and self.gap_ns is not None else "missing"
+        elif cutoff - latest.event.time_ns > spec.freshness_ns:
             missing = "stale"
         else:
-            rows = tuple(row for row in self.observations if row.event.time_ns >= start)
+            rows = tuple(row for row in self.observations if start <= row.event.time_ns < end)
             if len(rows) >= spec.warmup:
                 return InputWindow(spec.name, spec.stream, rows)
             missing = "warmup"
@@ -171,10 +189,19 @@ class Synchronizer:
     def observe(self, stream: Stream, observation: Observation, *, snapshot: bool = False) -> bool:
         buffer = self._buffer(stream)
         event = observation.event
-        if event.kind != stream.kind or (
-            stream.kind == "candle" and (event.detail != "1h" or event.time_ns < HOUR or event.time_ns % HOUR)
+        if (
+            event.kind != stream.kind
+            or (stream.kind == "funding" and not isinstance(event, SettledFunding))
+            or (
+                event.kind == "candle"
+                and (
+                    not isinstance(event, Event) or event.detail != "1h" or event.time_ns < HOUR or event.time_ns % HOUR
+                )
+            )
         ):
-            raise ValueError("Expected a completed hourly candle or a quote matching its declared stream")
+            raise ValueError(
+                "Expected a completed hourly candle, a quote or settled funding matching its declared stream"
+            )
         self._advance(observation.received_ns)
         if buffer.gap_ns is not None:
             if event.time_ns < buffer.gap_ns or (not buffer.observations and not snapshot):
@@ -183,7 +210,7 @@ class Synchronizer:
             watermark = buffer.observations[-1]
             if observation.sequence <= watermark.sequence or event.time_ns < watermark.event.time_ns:
                 return False
-            if stream.kind == "candle" and event.time_ns == watermark.event.time_ns:
+            if stream.kind != "quote" and event.time_ns == watermark.event.time_ns:
                 return False
         if len(buffer.observations) == STREAM_CAPACITY:
             buffer.evicted_ns = buffer.observations.popleft().event.time_ns
@@ -208,7 +235,7 @@ class Synchronizer:
             return Evaluation(previous, reason="duplicate_trigger")
 
         group = self._groups[group_name]
-        windows = tuple(self._buffers[spec.stream].window(spec, cutoff_ns) for spec in group.inputs)
+        windows = tuple(self._buffers[spec.stream].window(spec, hour_ns, cutoff_ns) for spec in group.inputs)
         latest = max(
             (
                 window.observations[-1].event.time_ns
