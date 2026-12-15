@@ -320,15 +320,20 @@ fn book(row: &mut Listing, raw: &[u8], now: i64) -> Result<Value> {
 #[error("provider denied access")]
 struct Denied;
 
+#[derive(Debug, thiserror::Error)]
+#[error("prediction provider temporarily unavailable")]
+struct Transient;
+
 async fn get(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
-    let mut response = client.get(url).send().await?;
+    let mut response = client.get(url).send().await.map_err(|_| Transient)?;
     match response.status().as_u16() {
         200 => {}
         403 | 429 | 451 => return Err(Denied.into()),
+        500..=599 => return Err(Transient.into()),
         _ => return Err("prediction source unavailable".into()),
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| Transient)? {
         if bytes.len() + chunk.len() > 256 * 1024 {
             return Err("oversized prediction response".into());
         }
@@ -355,8 +360,12 @@ async fn poll(pins: &[Pin], fetch: impl AsyncFn(&str) -> Result<Vec<u8>>) {
                     deny_provider(pins);
                     return;
                 }
-                Err(_) => pin.publish(Snapshot {
-                    reason: Some("invalid_or_unavailable_market"),
+                Err(error) => pin.publish(Snapshot {
+                    reason: Some(if error.is::<Transient>() {
+                        "provider_temporarily_unavailable"
+                    } else {
+                        "invalid_or_unavailable_market"
+                    }),
                     ..Default::default()
                 }),
             }
@@ -541,24 +550,44 @@ mod tests {
 
     #[tokio::test]
     async fn denial_stops_polling_all_pins_but_transient_errors_do_not() {
-        for status in [403, 429, 451, 404, 500] {
+        for (status, retry_reason) in [
+            (Some(403), None),
+            (Some(429), None),
+            (Some(451), None),
+            (Some(404), Some("invalid_or_unavailable_market")),
+            (Some(500), Some("provider_temporarily_unavailable")),
+            (None, Some("provider_temporarily_unavailable")),
+        ] {
             let pins = [fixture().0, fixture().0];
             let calls = std::cell::Cell::new(0);
             let fetch = async |_: &str| {
                 calls.set(calls.get() + 1);
                 if calls.get() == 1 {
-                    return response(status, 0).await;
+                    if let Some(status) = status {
+                        return response(status, 0).await;
+                    }
+                    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                    let url = format!("http://{}/", stalled.local_addr()?);
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(Duration::from_millis(50))
+                        .build()?;
+                    return get(&client, &url).await;
                 }
-                assert_eq!(
-                    pins[0].snapshot().reason,
-                    Some("invalid_or_unavailable_market")
+                assert_eq!(pins[0].snapshot().reason, retry_reason);
+                assert!(
+                    pins[0]
+                        .listings(1000)
+                        .iter()
+                        .all(|(row, data)| row.operations == [Operation::Discovery]
+                            && data.is_empty())
                 );
                 response(451, 0).await
             };
             tokio::time::timeout(Duration::from_secs(3), poll(&pins, fetch))
                 .await
                 .unwrap();
-            assert_eq!(calls.get(), if matches!(status, 404 | 500) { 2 } else { 1 });
+            assert_eq!(calls.get(), if retry_reason.is_some() { 2 } else { 1 });
             for pin in pins {
                 assert!(
                     pin.listings(1000)
