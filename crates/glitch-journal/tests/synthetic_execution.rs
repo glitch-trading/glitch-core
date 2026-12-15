@@ -33,51 +33,34 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
             },
         ],
     };
-    let foreign = Binding::new(Market::Hyperliquid, "mainnet", "fixture-account")?;
-    let mut pending = None;
-    let pending_id = [6; 32];
-    let recorded_id = [4; 32];
-    exercise_increase(&dir, &config, &foreign, pending_id, &mut pending)?;
-    assert!(pending.is_some());
-    exercise_increase(&dir, &config, &foreign, recorded_id, &mut pending)?;
-    assert!(pending.is_none());
-    Ok(())
-}
-
-struct PendingIncrease<'a> {
-    issuer: Control<'a>,
-    action: Action<'a>,
-    grant: Grant<'a>,
-}
-
-fn exercise_increase<'a>(
-    dir: &tempfile::TempDir,
-    config: &'a Config<'a>,
-    foreign: &'a Binding,
-    id: [u8; 32],
-    pending: &mut Option<PendingIncrease<'a>>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let path = dir.path().join("control.db");
-    let review = config.review;
-    let mut control = Control::open(&path, config)?;
-    let mut other = Control::open(&path, config)?;
     let action = Action {
-        id,
+        id: [4; 32],
         alias: "fixture",
-        binding: config.binding,
+        binding: &binding,
         operator: "alice",
         review,
         capability: Capability::Increase,
         payload: [5; 32],
     };
-    let risk = RiskApproval {
-        action: &action,
-        expires_at: 20,
-    };
+    check_revocation(&dir, &config, action)
+}
+
+fn assert_disabled<'a>(control: &Control<'a>, action: Action<'a>) {
     assert!(matches!(
         control.authorize(&action, 10, 20),
         Err(Denied::Disabled)
     ));
+}
+
+fn grant_increase<'a>(
+    control: &mut Control<'a>,
+    other: &mut Control<'a>,
+    action: Action<'a>,
+) -> Result<Grant<'a>, Denied> {
+    let risk = RiskApproval {
+        action: &action,
+        expires_at: 20,
+    };
     control.enable()?;
     other.enable()?;
     let grant: Grant = control.authorize(&action, 10, 20)?;
@@ -85,14 +68,28 @@ fn exercise_increase<'a>(
         control.record(&action, &grant, None, 10),
         Err(Denied::Risk)
     ));
-    let Some(mut fresh) = pending.take() else {
-        *pending = Some(PendingIncrease {
-            issuer: control,
-            action,
-            grant,
-        });
-        return Ok(());
+    assert_eq!(
+        other.record(&action, &grant, Some(&risk), 10),
+        Err(Denied::Scope)
+    );
+    Ok(grant)
+}
+
+fn check_revocation<'a>(
+    dir: &tempfile::TempDir,
+    config: &'a Config<'a>,
+    action: Action<'a>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let review = config.review;
+    let path = dir.path().join("control.db");
+    let mut control = Control::open(&path, config)?;
+    let mut other = Control::open(&path, config)?;
+    let risk = RiskApproval {
+        action: &action,
+        expires_at: 20,
     };
+    assert_disabled(&control, action);
+    let grant = grant_increase(&mut control, &mut other, action)?;
     for changed in [
         Action {
             operator: "bob",
@@ -120,11 +117,12 @@ fn exercise_increase<'a>(
     ] {
         assert!(control.record(&changed, &grant, Some(&risk), 10).is_err());
     }
+    let foreign = Binding::new(Market::Hyperliquid, "mainnet", "fixture-account")?;
     assert!(
         control
             .record(
                 &Action {
-                    binding: foreign,
+                    binding: &foreign,
                     ..action
                 },
                 &grant,
@@ -145,7 +143,7 @@ fn exercise_increase<'a>(
     restarted.enable()?;
     let mut separate = Control::open(&dir.path().join("separate.db"), config)?;
     separate.enable()?;
-    for unrelated in [&mut restarted, &mut separate, &mut other] {
+    for unrelated in [&mut restarted, &mut separate] {
         assert!(matches!(
             unrelated.record(&action, &grant, Some(&risk), 10),
             Err(Denied::Scope)
@@ -161,23 +159,27 @@ fn exercise_increase<'a>(
     assert!(control.recorded("alice", "fixture", action.id)?);
     assert!(control.recorded("bob", "fixture", action.id).is_err());
     assert!(control.recorded("alice", "other", action.id).is_err());
-    let recorded_id = action.id;
-    let action = fresh.action;
-    let risk = RiskApproval {
-        action: &action,
+    let pending = Action {
+        id: [6; 32],
+        ..action
+    };
+    let pending_grant = grant_increase(&mut other, &mut control, pending)?;
+    let pending_risk = RiskApproval {
+        action: &pending,
         expires_at: 20,
     };
-    assert!(!fresh.issuer.recorded("alice", "fixture", action.id)?);
+    assert!(!other.recorded("alice", "fixture", pending.id)?);
     control.disable()?;
+    assert_disabled(&control, action);
     assert_eq!(
-        fresh.issuer.record(&action, &fresh.grant, Some(&risk), 10),
+        other.record(&pending, &pending_grant, Some(&pending_risk), 10),
         Err(Denied::Disabled)
     );
-    assert!(fresh.issuer.recorded("alice", "fixture", recorded_id)?);
-    assert!(!fresh.issuer.recorded("alice", "fixture", action.id)?);
-    fresh.issuer.enable()?;
+    assert!(other.recorded("alice", "fixture", action.id)?);
+    assert!(!other.recorded("alice", "fixture", pending.id)?);
+    other.enable()?;
     assert_eq!(
-        fresh.issuer.record(&action, &fresh.grant, Some(&risk), 10),
+        other.record(&pending, &pending_grant, Some(&pending_risk), 10),
         Err(Denied::Scope)
     );
     let restarted = Control::open(&path, config)?;
@@ -185,13 +187,13 @@ fn exercise_increase<'a>(
         restarted.authorize(&action, 10, 20),
         Err(Denied::Disabled)
     ));
-    assert!(restarted.recorded("alice", "fixture", recorded_id)?);
-    assert!(!restarted.recorded("alice", "fixture", action.id)?);
+    assert!(restarted.recorded("alice", "fixture", action.id)?);
+    assert!(!restarted.recorded("alice", "fixture", pending.id)?);
     assert!(
         Control::open(
             &path,
             &Config {
-                binding: foreign,
+                binding: &foreign,
                 ..*config
             }
         )
@@ -214,11 +216,12 @@ fn exercise_increase<'a>(
         Err(Denied::Disabled)
     ));
     assert!(matches!(other.enable(), Err(Denied::Scope)));
-    assert_eq!(fresh.issuer.enable(), Err(Denied::Scope));
-    assert!(other.recorded("alice", "fixture", recorded_id).is_err());
-    assert!(reloaded.recorded("alice", "fixture", recorded_id)?);
+    assert_disabled(&control, action);
+    assert_eq!(control.enable(), Err(Denied::Scope));
+    assert!(other.recorded("alice", "fixture", action.id).is_err());
+    assert!(reloaded.recorded("alice", "fixture", action.id)?);
+    assert!(!reloaded.recorded("alice", "fixture", pending.id)?);
     assert!(Control::open(&path, config).is_err());
-    assert!(!reloaded.recorded("alice", "fixture", action.id)?);
     Ok(())
 }
 
