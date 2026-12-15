@@ -24,6 +24,16 @@ const ID: &str = "0x00000000000000000000000000000001";
 const NEXT: &str = "0x00000000000000000000000000000002";
 const FILL: &[u8] = br#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"filled":{"oid":1,"totalSz":"0.02","avgPx":"40000"}}]}}}"#;
 
+const OUT_OF_PRECISION: &[(&str, &str)] = &[
+    ("12345.6", "0.02"),
+    ("0.15", "0.02"),
+    ("40000.1", "0.02"),
+    ("100000.5", "0.02"),
+    ("100.001", "0.02"),
+    ("40000", "0.000001"),
+    ("40000", "0.020001"),
+];
+
 struct Fixture {
     dir: PathBuf,
     binding: Binding,
@@ -104,9 +114,6 @@ fn rejects_bad_inputs_before_recording_or_dispatching() {
     for (snapshot, id, side, qty, price) in [
         (account, ID, Side::Buy, "0.02", "40000"),
         (account, ID, Side::Sell, "0.04001", "40000"),
-        (account, ID, Side::Sell, "0.020001", "40000"),
-        (account, ID, Side::Sell, "0.02", "40000.1"),
-        (account, ID, Side::Sell, "0.02", "100.001"),
         (account, "invalid", Side::Sell, "0.02", "40000"),
         (&stale, ID, Side::Sell, "0.02", "40000"),
         (&other, ID, Side::Sell, "0.02", "40000"),
@@ -114,7 +121,13 @@ fn rejects_bad_inputs_before_recording_or_dispatching() {
         (&flat, ID, Side::Sell, "0.02", "40000"),
         (&no_btc, ID, Side::Sell, "0.02", "40000"),
         (&xyz, ID, Side::Sell, "0.02", "40000"),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        OUT_OF_PRECISION
+            .iter()
+            .map(|&(price, qty)| (account, ID, Side::Sell, qty, price)),
+    ) {
         let mut journal = fixture.journal();
         let result = submit_reduce_ioc(
             &mut journal,
@@ -164,12 +177,56 @@ fn reconciliation_refuses_unsupported_journaled_orders_before_lookup() {
 }
 
 #[test]
-fn reconciliation_refuses_out_of_precision_intents_before_lookup() {
-    for (price, quantity) in [
-        ("40000.1", "0.02"),
-        ("100.001", "0.02"),
-        ("40000", "0.020001"),
+fn exact_btc_prices_and_sizes_survive_submission_and_reconciliation() {
+    for (price, size, wire_price, wire_size) in [
+        ("9999.5", "0.020", "9999.5", "0.02"),
+        ("0.5", "0.00001", "0.5", "0.00001"),
+        ("40000.0", "0.020", "40000", "0.02"),
+        ("123456", "0.02", "123456", "0.02"),
     ] {
+        let fixture = Fixture::new();
+        let mut journal = fixture.journal();
+        let order = ReduceIoc {
+            client_id: ID,
+            side: Side::Sell,
+            quantity: Qty::new(dec(size)).unwrap(),
+            limit: Price::new(dec(price)).unwrap(),
+        };
+        let result = submit_reduce_ioc(
+            &mut journal,
+            &fixture.account,
+            fixture.account.clock.received,
+            order,
+            |wire| {
+                assert_eq!(wire["p"], wire_price);
+                assert_eq!(wire["s"], wire_size);
+                None
+            },
+        );
+        assert!(matches!(result, Err(ReduceIocError::Unknown)));
+        drop(journal);
+
+        let mut journal = fixture.journal();
+        let intent = journal.intent(ID).unwrap();
+        reconcile_reduce_ioc(&mut journal, ID, |binding, id| {
+            assert_eq!(id, ID);
+            Some(Observation::new(
+                binding.clone(),
+                intent,
+                VenueStatus::Canceled,
+            ))
+        })
+        .unwrap();
+        assert_eq!(
+            journal.state(ID).unwrap(),
+            State::Reconciled(VenueStatus::Canceled)
+        );
+    }
+}
+
+#[test]
+fn reconciliation_refuses_out_of_precision_intents_before_lookup() {
+    for &(price, quantity) in OUT_OF_PRECISION {
         let fixture = Fixture::new();
         let mut journal = fixture.journal();
         let intent = Intent::new(
@@ -189,7 +246,7 @@ fn reconciliation_refuses_out_of_precision_intents_before_lookup() {
             reconcile_reduce_ioc(&mut journal, ID, |_, _| panic!(
                 "out-of-precision intent reached lookup"
             )),
-            Err(ReduceIocError::Preflight)
+            Err(ReduceIocError::JournalPrecision)
         ));
         assert_eq!(journal.history(ID).unwrap(), [State::Pending]);
         assert_eq!(journal.unresolved().unwrap(), [ID]);

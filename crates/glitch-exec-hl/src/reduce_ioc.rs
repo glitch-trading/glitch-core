@@ -1,7 +1,7 @@
 use std::fmt;
 
 use glitch_journal::{Binding, Intent, Journal, Market, Observation, Outcome, SendPermit};
-use glitch_num::{Dec, Lots, Price, Qty, RoundingMode, Ticks};
+use glitch_num::{Dec, Instrument, Lots, Price, Qty, RoundingMode, Ticks};
 use glitch_risk::{
     account::{AccountSnapshot, ClockSample, Network, Side, Venue},
     reduce_only,
@@ -20,6 +20,7 @@ pub struct ReduceIoc<'a> {
 #[derive(Debug)]
 pub enum ReduceIocError {
     Preflight,
+    JournalPrecision,
     Journal(glitch_journal::Error),
     Rejected,
     Unknown,
@@ -35,6 +36,7 @@ impl fmt::Display for ReduceIocError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Preflight => "BTC reduce-only IOC preflight failed",
+            Self::JournalPrecision => "journaled BTC price or size exceeds the allowed precision",
             Self::Journal(_) => "exit journal refused the operation; inspect journal state",
             Self::Rejected => "exchange rejected the exit",
             Self::Unknown => "exit outcome unknown; reconcile by client order ID",
@@ -131,7 +133,7 @@ pub fn reconcile_reduce_ioc(
     }
     let limit = Price::new(intent.price()).map_err(|_| ReduceIocError::Preflight)?;
     let quantity = Qty::new(intent.quantity()).map_err(|_| ReduceIocError::Preflight)?;
-    btc_wire_values(limit, quantity)?;
+    btc_wire_values(limit, quantity).map_err(|_| ReduceIocError::JournalPrecision)?;
 
     let observation = mock_lookup(journal.binding(), client_id).ok_or(ReduceIocError::Unknown)?;
     journal.reconcile(client_id, observation)?;
@@ -152,19 +154,20 @@ fn valid_client_id(id: &str) -> bool {
 }
 
 fn btc_wire_values(limit: Price, quantity: Qty) -> Result<(String, String), ReduceIocError> {
+    const BTC_SIZE_DECIMALS: u8 = 5;
+    const PERP_DECIMALS: i32 = 6;
+    const PRICE_SIGNIFICANT_DIGITS: i64 = 5;
+    let btc = Instrument::new("BTC", BTC_SIZE_DECIMALS).map_err(|_| ReduceIocError::Preflight)?;
+    let price_exponent = i32::from(btc.sz_decimals()) - PERP_DECIMALS;
     let price = *limit.as_dec();
-    let significant_exponent =
-        i32::try_from(price.digit_bounds().1 - 4).map_err(|_| ReduceIocError::Preflight)?;
-    let exponent = if Ticks::from_dec_exact(&limit, 0).is_ok() {
-        0
-    } else {
-        significant_exponent.max(-1)
-    };
-    Ticks::from_dec_exact(&limit, exponent.min(0)).map_err(|_| ReduceIocError::Preflight)?;
-    Lots::from_dec_exact(&quantity, -5).map_err(|_| ReduceIocError::Preflight)?;
+    let significant_exponent = i32::try_from(price.digit_bounds().1 + 1 - PRICE_SIGNIFICANT_DIGITS)
+        .map_err(|_| ReduceIocError::Preflight)?;
+    let tick_exponent = significant_exponent.clamp(price_exponent, 0);
+    Ticks::from_dec_exact(&limit, tick_exponent).map_err(|_| ReduceIocError::Preflight)?;
+    Lots::from_dec_exact(&quantity, btc.lot_exponent()).map_err(|_| ReduceIocError::Preflight)?;
     Ok((
-        exact_wire_decimal(price, -1)?,
-        exact_wire_decimal(*quantity.as_dec(), -5)?,
+        exact_wire_decimal(price, price_exponent)?,
+        exact_wire_decimal(*quantity.as_dec(), btc.lot_exponent())?,
     ))
 }
 
@@ -178,6 +181,7 @@ fn exact_wire_decimal(value: Dec, exponent: i32) -> Result<String, ReduceIocErro
     } else {
         &fixed
     };
+    // keep: A valid tick or lot can still be changed by wire formatting. Check the final text before dispatch.
     if !text
         .bytes()
         .all(|byte| byte.is_ascii_digit() || byte == b'.')
