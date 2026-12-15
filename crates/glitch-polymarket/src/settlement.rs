@@ -166,7 +166,7 @@ impl Position {
                 .is_some_and(|finality| self.redeemed == Some(finality.entitlement))
     }
 
-    fn observe(&mut self, event: SettlementEvent) -> Result<()> {
+    fn apply(&mut self, event: SettlementEvent) -> Result<bool> {
         match (event, &self.resolution) {
             (SettlementEvent::Proposed, None) if self.status != LiabilityStatus::Disputed => {
                 self.status = LiabilityStatus::Proposed;
@@ -179,7 +179,7 @@ impl Position {
                 }
                 if let Some(finality) = prior {
                     return if up_payout == finality.up_payout {
-                        Ok(())
+                        Ok(false)
                     } else {
                         Err(Error::Settlement)
                     };
@@ -208,7 +208,7 @@ impl Position {
             }
             _ => return Err(Error::Settlement),
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -237,8 +237,9 @@ impl SettlementLedger {
         if !(spec.end_ms..=MAX_TIME).contains(&at_ms) {
             return Err(Error::Timing);
         }
-        position.observe(event)?;
-        self.last_event_ms = at_ms;
+        if position.apply(event)? {
+            self.last_event_ms = at_ms;
+        }
         Ok(())
     }
 
