@@ -961,7 +961,7 @@ fn user_feed_lifecycle_preserves_sync_evidence() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let database = temp.path().join("jobs.sqlite3");
     let api = Api {
-        registry: Registry::parse(REGISTRY)?,
+        registry: Registry::parse(&scheduled_registry())?,
         root: temp.path().into(),
         queue: Queue::new(Connection::open(&database)?)?,
         min_free_bytes: 0,
@@ -1106,6 +1106,31 @@ fn user_feed_lifecycle_preserves_sync_evidence() -> Result<()> {
         assert_eq!(response.get("enabled"), Some(&json!(false)));
         assert_ne!(response.get("follow_state"), Some(&json!("stalled")));
     }
+    assert_eq!(request("PATCH", item, origin, enable).0, 200);
+    assert_eq!(
+        request(
+            "PATCH",
+            "/api/feeds/base/follow",
+            origin,
+            br#"{"following":false}"#
+        )
+        .0,
+        200
+    );
+    for (feed, error) in [
+        ("user-fixture", CollectError::GeoBlocked),
+        ("base", CollectError::RateLimited),
+    ] {
+        let id = api.queue.enqueue(feed, Period::parse("2024-05")?, 1)?;
+        assert_eq!(api.queue.claim()?.ok_or("missing job")?.id, id);
+        api.queue.finish(id, Some(&error.to_string()), false)?;
+        for query in ["", "?period=2024-02"] {
+            let path = format!("/api/feeds/{feed}{query}");
+            let (status, response) = request("GET", &path, "", b"");
+            assert_eq!(status, 200);
+            assert_eq!(response.get("follow_state"), Some(&json!("not following")));
+        }
+    }
     assert_eq!(request("DELETE", item, origin, b"").0, 200);
     assert_eq!(request("GET", detail, "", b"").0, 404);
     assert_eq!(request("GET", item, "", b"").0, 404);
@@ -1141,7 +1166,7 @@ fn user_feed_lifecycle_preserves_sync_evidence() -> Result<()> {
             .map(|user| user.feed.id.as_str()),
         Some("user-retained")
     );
-    assert_eq!(reopened.list()?.len(), 6);
+    assert_eq!(reopened.list()?.len(), 8);
     assert_eq!(reopened.windows("user-fixture")?.len(), 1);
     Ok(())
 }
