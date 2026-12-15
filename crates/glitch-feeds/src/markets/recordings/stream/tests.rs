@@ -151,14 +151,23 @@ async fn resubscribes_and_rebuilds_after_sequence_gap() {
     )
     .unwrap();
     let events = page["events"].as_array().unwrap();
+    assert!(matches!(events.len(), 8 | 9));
+    assert_eq!(events[0]["reason"], "capture_boundary");
     assert_eq!(events[1]["bids"][0]["size"], "1");
-    assert_eq!(events[2]["reason"], "sequence");
-    assert_eq!(events[3]["bids"][0]["size"], "4");
-    assert_eq!(events[4]["price"], "10.123456789012345678");
-    assert_eq!(events[4]["side"], "sell");
-    assert_eq!(events[5]["reason"], "malformed");
-    assert_eq!(events[6]["reason"], "disconnect");
-    assert_eq!(events[7]["reason"], "capture_boundary");
+    if events.len() == 9 {
+        let first = events[1]["received_ms"].as_i64().unwrap();
+        let update = events[2]["received_ms"].as_i64().unwrap();
+        assert!(update - first >= BOOK_SAMPLE_MS);
+        assert_eq!(events[2]["bids"][0]["size"], "2");
+    }
+    let [gap, snapshot, trade, malformed, disconnect, end] = events.last_chunk().unwrap();
+    assert_eq!(gap["reason"], "sequence");
+    assert_eq!(snapshot["bids"][0]["size"], "4");
+    assert_eq!(trade["price"], "10.123456789012345678");
+    assert_eq!(trade["side"], "sell");
+    assert_eq!(malformed["reason"], "malformed");
+    assert_eq!(disconnect["reason"], "disconnect");
+    assert_eq!(end["reason"], "capture_boundary");
 }
 
 #[test]
