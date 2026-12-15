@@ -72,7 +72,7 @@ pub enum Denied {
     Disabled,
     #[error("synthetic execution scope mismatch")]
     Scope,
-    #[error("synthetic authorization or preview is outside its validity window")]
+    #[error("synthetic session or grant is outside its validity window")]
     Expired,
     #[error("current action preview required")]
     Preview,
