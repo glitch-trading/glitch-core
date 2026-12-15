@@ -112,6 +112,26 @@ fn rejects_changed_condition_token_or_expiry() {
 }
 
 #[test]
+fn rejects_invalid_ids_even_when_the_snapshot_matches_the_pin() {
+    for (condition, up, down) in [
+        ("bad", "12", "34"),
+        (CONDITION, "bad", "34"),
+        (CONDITION, "12", "bad"),
+        (CONDITION, "12", "12"),
+    ] {
+        let row = PredictionSnapshot {
+            condition,
+            ..snapshot([("Up", up), ("Down", down)])
+        };
+        assert_eq!(
+            row.pinned("BTC", condition, row.expiry_ms, up, down)
+                .unwrap_err(),
+            DiscoveryError::Identity
+        );
+    }
+}
+
+#[test]
 fn rejects_unsupported_or_repeated_names() {
     let market = market();
     for outcomes in [[("Yes", "12"), ("No", "34")], [("Up", "12"), ("Up", "34")]] {

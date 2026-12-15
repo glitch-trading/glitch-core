@@ -365,32 +365,33 @@ async fn poll(pins: &[Pin], fetch: impl AsyncFn(&str) -> Result<Vec<u8>>) {
     }
 }
 
-fn confirmed(sources: &Sources) -> Vec<Pin> {
-    sources
+pub(in crate::markets::recordings) fn start(sources: &Sources) -> Result<()> {
+    start_with(sources, get).map(drop)
+}
+
+fn start_with(
+    sources: &Sources,
+    fetch: impl AsyncFn(&reqwest::Client, &str) -> Result<Vec<u8>> + Send + 'static,
+) -> Result<Option<std::thread::JoinHandle<()>>> {
+    let pins: Vec<_> = sources
         .outcomes
         .iter()
         .filter(|pin| pin.access_confirmed)
         .cloned()
-        .collect()
-}
-
-pub(in crate::markets::recordings) fn start(sources: &Sources) -> Result<()> {
-    let pins = confirmed(sources);
+        .collect();
     if pins.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let client = crate::evm_quotes::public_client(Duration::from_secs(4))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    drop(
-        std::thread::Builder::new()
-            .name("outcome-books".into())
-            .spawn(move || {
-                runtime.block_on(poll(&pins, async |url: &str| get(&client, url).await))
-            })?,
-    );
-    Ok(())
+    let worker = std::thread::Builder::new()
+        .name("outcome-books".into())
+        .spawn(move || {
+            runtime.block_on(poll(&pins, async |url: &str| fetch(&client, url).await))
+        })?;
+    Ok(Some(worker))
 }
 
 #[cfg(test)]
@@ -578,29 +579,76 @@ mod tests {
         );
     }
 
-    #[test]
-    fn loading_validates_ids_and_only_confirmed_pins_are_polled() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sources.toml");
-        let template = include_str!("../../../../../../config/live-sources.toml");
-        let pin = fixture().0;
-        let config = format!(
-            r#"{template}
+    const SOURCES: &str = include_str!("../../../../../../config/live-sources.toml");
+
+    fn market(slug: &str, condition: char, up: u64, down: u64) -> String {
+        format!(
+            r#"
 [[outcomes]]
 base="BTC"
-condition_id="{}"
-slug="btc-updown-5m-1"
-up_token="11"
-down_token="22"
+condition_id="0x{}"
+slug="{slug}"
+up_token="{up}"
+down_token="{down}"
 expiry_ms=100000
 rules_sha256="{}"
 "#,
-            pin.condition_id, pin.rules_sha256
+            condition.to_string().repeat(64),
+            sha256_hex(b"rule")
+        )
+    }
+
+    #[test]
+    fn only_confirmed_pins_start_outbound_polling() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sources.toml");
+        let unconfirmed = market("unconfirmed", 'a', 11, 22);
+        std::fs::write(&path, format!("{SOURCES}{unconfirmed}")).unwrap();
+        let sources = Sources::load(Some(&path)).unwrap();
+        let (sent, requests) = mpsc::channel();
+        let fetch = async move |_: &reqwest::Client, url: &str| {
+            sent.send(url.to_owned()).unwrap();
+            Err(Denied.into())
+        };
+        assert!(start_with(&sources, fetch.clone()).unwrap().is_none());
+        assert_eq!(requests.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        let confirmed = market("confirmed", 'b', 33, 44);
+        std::fs::write(
+            &path,
+            format!("{SOURCES}{unconfirmed}{confirmed}access_confirmed=true"),
+        )
+        .unwrap();
+        let sources = Sources::load(Some(&path)).unwrap();
+        let worker = start_with(&sources, fetch).unwrap().unwrap();
+        let timeout = Duration::from_secs(3);
+        assert_eq!(
+            requests.recv_timeout(timeout).unwrap(),
+            "https://gamma-api.polymarket.com/markets/slug/confirmed"
         );
-        std::fs::write(&path, &config).unwrap();
-        assert!(confirmed(&Sources::load(Some(&path)).unwrap()).is_empty());
-        std::fs::write(&path, format!("{config}access_confirmed=true")).unwrap();
-        assert_eq!(confirmed(&Sources::load(Some(&path)).unwrap()).len(), 1);
+        assert_eq!(
+            requests.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        worker.join().unwrap();
+        assert_eq!(
+            sources.outcomes[0].listings(1000)[0].0.source_state,
+            Some("access_unconfirmed")
+        );
+        assert_eq!(
+            sources.outcomes[1].listings(1000)[0].0.source_state,
+            Some("provider_unavailable")
+        );
+    }
+
+    #[test]
+    fn loading_validates_ids_and_rule_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sources.toml");
+        let pin = fixture().0;
+        let config = format!("{SOURCES}{}", market("first", 'a', 11, 22));
         std::fs::write(&path, config.replace("\"22\"", "\"bad\"")).unwrap();
         assert!(Sources::load(Some(&path)).is_err());
         for digest in [
@@ -617,23 +665,7 @@ rules_sha256="{}"
     fn configured_markets_require_distinct_slugs_conditions_and_outcome_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sources.toml");
-        let base = include_str!("../../../../../../config/live-sources.toml");
-        let market = |slug: &str, condition: char, up: u64, down: u64| {
-            format!(
-                r#"
-[[outcomes]]
-base="BTC"
-condition_id="0x{}"
-slug="{slug}"
-up_token="{up}"
-down_token="{down}"
-expiry_ms=100000
-rules_sha256="{}"
-"#,
-                condition.to_string().repeat(64),
-                sha256_hex(b"rule")
-            )
-        };
+        let base = SOURCES;
         let first = market("first", 'a', 11, 22);
         let load = |other: String| {
             std::fs::write(&path, format!("{base}{first}{other}")).unwrap();
