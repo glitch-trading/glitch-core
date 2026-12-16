@@ -151,14 +151,23 @@ async fn resubscribes_and_rebuilds_after_sequence_gap() {
     )
     .unwrap();
     let events = page["events"].as_array().unwrap();
+    assert!(matches!(events.len(), 8 | 9));
+    assert_eq!(events[0]["reason"], "capture_boundary");
     assert_eq!(events[1]["bids"][0]["size"], "1");
-    assert_eq!(events[2]["reason"], "sequence");
-    assert_eq!(events[3]["bids"][0]["size"], "4");
-    assert_eq!(events[4]["price"], "10.123456789012345678");
-    assert_eq!(events[4]["side"], "sell");
-    assert_eq!(events[5]["reason"], "malformed");
-    assert_eq!(events[6]["reason"], "disconnect");
-    assert_eq!(events[7]["reason"], "capture_boundary");
+    if events.len() == 9 {
+        let first = events[1]["received_ms"].as_i64().unwrap();
+        let update = events[2]["received_ms"].as_i64().unwrap();
+        assert!(update - first >= BOOK_SAMPLE_MS);
+        assert_eq!(events[2]["bids"][0]["size"], "2");
+    }
+    let [gap, snapshot, trade, malformed, disconnect, end] = events.last_chunk().unwrap();
+    assert_eq!(gap["reason"], "sequence");
+    assert_eq!(snapshot["bids"][0]["size"], "4");
+    assert_eq!(trade["price"], "10.123456789012345678");
+    assert_eq!(trade["side"], "sell");
+    assert_eq!(malformed["reason"], "malformed");
+    assert_eq!(disconnect["reason"], "disconnect");
+    assert_eq!(end["reason"], "capture_boundary");
 }
 
 #[test]
@@ -511,15 +520,29 @@ fn hyperliquid_book(coin: &str) -> Value {
 #[tokio::test]
 async fn trade_only_reconnect_does_not_restore_live_book_health() {
     let dir = tempfile::tempdir().unwrap();
-    let sources = Sources::load(None).unwrap();
+    let mut sources = Sources::load(None).unwrap();
+    sources.venues.get_mut("hyperliquid").unwrap().real = true;
+    let route =
+        |query: &str| super::super::catalog::route(&sources, query, now_ms().unwrap()).unwrap();
+    let page = route("base=BTC&venue=hyperliquid").1;
+    let id = page["instruments"][0]["canonical_id"].as_str().unwrap();
+    let quote = || route(&format!("id={id}&size=1")).0;
+    let fresh = || {
+        let mut book = hyperliquid_book("BTC");
+        book["data"]["time"] = json!(now_ms().unwrap());
+        Message::text(book.to_string())
+    };
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let endpoint = format!("ws://{}/stream", listener.local_addr().unwrap());
     let capture = Capture::new(dir.path(), &sources, "hyperliquid", "BTC").unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
     let collect = capture.run(
         |_, limit| client(&endpoint, limit),
-        std::future::pending(),
+        async {
+            stopped.await.unwrap();
+        },
         Some(2),
     );
     let serve = async {
@@ -528,10 +551,10 @@ async fn trade_only_reconnect_does_not_restore_live_book_health() {
         for _ in 0..3 {
             first.next().await.unwrap().unwrap();
         }
-        first
-            .send(Message::text(hyperliquid_book("BTC").to_string()))
-            .await
-            .unwrap();
+        first.send(fresh()).await.unwrap();
+        first.send(Message::ping("book")).await.unwrap();
+        assert!(first.next().await.unwrap().unwrap().is_pong());
+        assert_eq!(quote(), 200);
         first
             .send(Message::text(hyperliquid_book("ETH").to_string()))
             .await
@@ -544,10 +567,26 @@ async fn trade_only_reconnect_does_not_restore_live_book_health() {
         for _ in 0..3 {
             second.next().await.unwrap().unwrap();
         }
-        let trade = json!({"channel":"trades","data":[{"coin":"BTC","time":1_767_225_600_200_i64,
+        assert!(
+            sources.streams.snapshot("hyperliquid")[0]
+                .health
+                .latest
+                .is_empty()
+        );
+        assert_eq!(quote(), 409);
+        let trade = json!({"channel":"trades","data":[{"coin":"BTC","time":now_ms().unwrap(),
             "tid":1,"side":"B","px":"10","sz":"1"}]});
         second.send(Message::text(trade.to_string())).await.unwrap();
-        second.close().await.unwrap();
+        second.send(Message::ping("trade")).await.unwrap();
+        assert!(second.next().await.unwrap().unwrap().is_pong());
+        assert_eq!(quote(), 409);
+        second.send(fresh()).await.unwrap();
+        second.send(Message::ping("fresh")).await.unwrap();
+        assert!(second.next().await.unwrap().unwrap().is_pong());
+        assert_eq!(quote(), 200);
+        stop.send(()).unwrap();
+        assert!(second.next().await.unwrap().unwrap().is_close());
+        second.flush().await.unwrap();
     };
     let (health, ()) = timeout(Duration::from_secs(5), async {
         tokio::join!(collect, serve)
@@ -555,10 +594,10 @@ async fn trade_only_reconnect_does_not_restore_live_book_health() {
     .await
     .unwrap();
     let health = health.unwrap();
-    assert_eq!(health.state, "budget_exhausted");
+    assert_eq!(health.state, "stopped");
     assert_eq!(health.reconnect_count, 1);
-    assert_eq!(health.books, 1);
-    assert_eq!(health.records, 2);
+    assert_eq!(health.books, 2);
+    assert_eq!(health.records, 3);
 }
 
 #[tokio::test]
@@ -697,4 +736,265 @@ async fn public_resolver_refuses_private_addresses() {
             "{host} resolved"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "explicit bounded public market read"]
+async fn public_market_smoke() {
+    let sources = Sources::load(None).unwrap();
+    let mut failures = Vec::new();
+    for (venue, symbol) in [
+        ("hyperliquid", "BTC"),
+        ("binance", "BTCUSDC"),
+        ("coinbase", "BTC-USD"),
+    ] {
+        let capture = Capture::new(Path::new(""), &sources, venue, symbol).unwrap();
+        let checks = probe(
+            &sources,
+            venue,
+            symbol,
+            public_client(&capture.endpoint, capture.max_frame).unwrap(),
+            Duration::from_secs(8),
+        )
+        .await;
+        eprintln!("{venue} {symbol} {}", json!(checks));
+        if checks.iter().any(|check| !check.ok) {
+            failures.push(venue);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn last_subscriber_cancels_the_shared_stream() {
+    let registry = Registry::default();
+    let mut stop = None;
+    let first = registry
+        .subscribe("coinbase", "BTC-USD", |rx| {
+            stop = Some(rx);
+            Ok(thread::spawn(|| {}))
+        })
+        .unwrap();
+    let second = registry
+        .subscribe("coinbase", "BTC-USD", |_| Err("opened twice".into()))
+        .unwrap();
+    let mut stopped = stop.unwrap();
+    drop(first);
+    assert!(matches!(
+        stopped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    drop(second);
+    assert!(
+        timeout(Duration::from_secs(1), stopped)
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[test]
+fn live_candle_requires_continuous_coverage_and_a_closing_trade() {
+    let mut health = Health::default();
+    let mut candle = LiveCandle::default();
+    let trade = |time, price: &str| Record {
+        venue_ms: Some(time),
+        received_ms: time + 1,
+        event: super::super::Event::Trade {
+            id: time,
+            side: None,
+            price: price.into(),
+            size: "2".into(),
+        },
+    };
+    for (at, price) in [(1000, "1"), (60000, "2"), (119999, "3")] {
+        candle.trade(&trade(at, price), &mut health).unwrap();
+        assert!(!health.latest.contains_key("candle"));
+    }
+    candle.trade(&trade(120000, "4"), &mut health).unwrap();
+    let closed = &health.latest["candle"];
+    assert_eq!(closed["open"], "2");
+    assert_eq!(closed["close"], "3");
+    assert_eq!(closed["volume"], "4");
+    assert_eq!(closed["end_ms"], 120000);
+}
+
+#[test]
+fn binance_spot_alias_uses_spot_channels_and_native_wire_symbol() {
+    let symbol = "SOLUSDT-SPOT";
+    let channel = |name: &str| {
+        serde_json::from_str::<Combined>(&format!(r#"{{"stream":"{name}","data":{{}}}}"#))
+            .unwrap()
+            .channel(symbol)
+    };
+    assert!(matches!(channel("solusdt@trade"), Ok(Channel::Trade)));
+    assert!(matches!(
+        channel("solusdt@aggTrade"),
+        Err(GapReason::Malformed)
+    ));
+    assert!(matches!(
+        channel("btcusdt@trade"),
+        Err(GapReason::Malformed)
+    ));
+    assert!(
+        depth_url(false, symbol, "https://example.org")
+            .ends_with("/api/v3/depth?symbol=SOLUSDT&limit=5000")
+    );
+}
+
+#[test]
+fn future_trade_does_not_abort_the_stream_or_enter_a_candle() {
+    let mut health = Health::default();
+    let mut candle = LiveCandle::default();
+    let mut trade = Record {
+        received_ms: 1,
+        venue_ms: Some(1),
+        event: super::super::Event::Trade {
+            id: 1,
+            side: None,
+            price: "10".into(),
+            size: "1".into(),
+        },
+    };
+    candle.trade(&trade, &mut health).unwrap();
+    trade.venue_ms = Some(-1);
+    assert!(candle.trade(&trade, &mut health).is_err());
+    trade.venue_ms = Some(60001);
+    trade.received_ms = 60000;
+    candle.trade(&trade, &mut health).unwrap();
+    trade.venue_ms = Some(120000);
+    trade.received_ms = 120000;
+    candle.trade(&trade, &mut health).unwrap();
+    assert!(!health.latest.contains_key("candle"));
+}
+
+#[test]
+fn server_owns_the_subscription_until_serve_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let mut sources = Sources::load(None).unwrap();
+    let venue = sources.venues.get_mut("coinbase").unwrap();
+    venue.real = true;
+    venue.instruments = vec!["BTC-USD".into()];
+    let mut stopped = None;
+    let handle = sources
+        .streams
+        .subscribe("coinbase", "BTC-USD", |rx| {
+            stopped = Some(rx);
+            Ok(thread::spawn(|| {}))
+        })
+        .unwrap();
+    let mut stopped = stopped.unwrap();
+    crate::serve_with_streams(root.path(), Some(&sources), || {
+        drop(handle);
+        assert!(matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        stopped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+}
+
+#[test]
+fn rejoining_waits_for_previous_capture_to_stop() {
+    use std::sync::mpsc;
+    let registry = Registry::default();
+    let (closing, closed) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let (opened, started) = mpsc::channel();
+    let deadline = Duration::from_secs(3);
+    let first = registry
+        .subscribe("coinbase", "BTC-USD", |rx| {
+            Ok(thread::spawn(move || {
+                assert!(rx.blocking_recv().is_err());
+                closing.send(()).unwrap();
+                wait.recv_timeout(deadline).unwrap();
+            }))
+        })
+        .unwrap();
+    drop(first);
+    closed.recv_timeout(deadline).unwrap();
+    let other = registry.clone();
+    let join = thread::spawn(move || {
+        other
+            .subscribe("coinbase", "BTC-USD", |_| {
+                opened.send(()).unwrap();
+                Ok(thread::spawn(|| {}))
+            })
+            .unwrap()
+    });
+    assert!(matches!(
+        started.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    release.send(()).unwrap();
+    started.recv_timeout(deadline).unwrap();
+    drop(join.join().unwrap());
+}
+
+#[tokio::test]
+async fn spot_alias_capture_requests_native_spot_snapshot() {
+    let symbol = "SOLUSDT-SPOT";
+    assert_eq!(ws_service("binance", symbol), services::WS_BINANCE_SPOT);
+    assert_eq!(ws_service("binance", "SOLUSDT"), services::WS_BINANCE_USD_M);
+    let root = tempfile::tempdir().unwrap();
+    let mut sources = Sources::load(None).unwrap();
+    sources
+        .venues
+        .get_mut("binance")
+        .unwrap()
+        .instruments
+        .push(symbol.into());
+    let rest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    sources.endpoints.force(
+        services::REST_BINANCE_SPOT,
+        &format!("http://{}/", rest.local_addr().unwrap()),
+    );
+    sources
+        .endpoints
+        .force(services::REST_BINANCE_USD_M, "http://127.0.0.1:1/");
+    let mut capture = Capture::new(root.path(), &sources, "binance", symbol).unwrap();
+    capture.http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut protocol = capture.protocol().unwrap();
+    assert!(matches!(
+        protocol,
+        Protocol::Binance {
+            market: Market::Spot,
+            ..
+        }
+    ));
+    let server = async {
+        let (mut stream, _) = rest.accept().await.unwrap();
+        let mut request = String::new();
+        BufReader::new(&mut stream)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            request,
+            "GET /api/v3/depth?symbol=SOLUSDT&limit=5000 HTTP/1.1\r\n"
+        );
+        let body = json!({"lastUpdateId":10,"bids":[["9","2"]],"asks":[["11","4"]]}).to_string();
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    };
+    let raw=json!({"stream":"solusdt@depth@100ms","data":{"s":"SOLUSDT","e":"depthUpdate","E":200,"U":10,"u":11,"b":[],"a":[]}}).to_string();
+    let (records, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(capture.decode(&mut protocol, 201, &raw), server)
+    })
+    .await
+    .unwrap();
+    assert_eq!(records.ok().unwrap()[0].kind(), "book");
 }

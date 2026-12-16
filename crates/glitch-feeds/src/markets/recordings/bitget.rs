@@ -96,6 +96,10 @@ fn data<T: DeserializeOwned>(message: &Message<'_>) -> Result<T> {
 }
 
 impl Session<'_> {
+    pub(super) fn sequence(&self) -> Option<u64> {
+        self.sequence.and_then(|(last, _)| last.try_into().ok())
+    }
+
     pub(super) fn decode(
         &mut self,
         receipt: &Receipt<'_>,

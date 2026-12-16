@@ -112,6 +112,15 @@ fn usd_quote(symbol: &str) -> Option<(&str, &'static str)> {
         .find_map(|quote| symbol.strip_suffix(quote).map(|base| (base, quote)))
 }
 
+pub(super) fn identity(source: &str, symbol: &str) -> Result<(String, &'static str, bool)> {
+    let listing = describe(source, symbol)?;
+    Ok((
+        listing.base,
+        listing.quote,
+        listing.instrument == Instrument::Perpetual,
+    ))
+}
+
 fn describe(source: &str, symbol: &str) -> Result<Listing> {
     let unknown = || format!("no Markets pair mapping for recorded {source} {symbol}");
     let (base, class, display, instrument, quote) = match source {
@@ -126,7 +135,7 @@ fn describe(source: &str, symbol: &str) -> Result<Listing> {
             ),
         },
         "binance" => {
-            let (base, quote) = usd_quote(symbol).ok_or_else(unknown)?;
+            let (base, quote) = usd_quote(super::binance::native(symbol)).ok_or_else(unknown)?;
             let instrument = if USD_M_SYMBOLS.contains(&symbol) {
                 Instrument::Perpetual
             } else {
@@ -218,10 +227,21 @@ impl Pair {
     fn build(id: &str, listings: Vec<Listing>) -> Result<Self> {
         let mut venues: Vec<Venue> = Vec::with_capacity(listings.len());
         for listing in &listings {
-            let siblings = || listings.iter().filter(|item| item.source == listing.source);
+            let spot_alias =
+                |item: &Listing| item.source == "binance" && item.symbol.ends_with("-SPOT");
+            let siblings = || {
+                listings
+                    .iter()
+                    .filter(|item| item.source == listing.source && !spot_alias(item))
+            };
             let count = siblings().count();
             let (venue_id, name) = if let Some(pool) = &listing.pool {
                 (listing.symbol.clone(), pool.name.clone())
+            } else if spot_alias(listing) {
+                (
+                    format!("binance-{}-spot", listing.quote.to_ascii_lowercase()),
+                    format!("{} Spot {}", listing.display, listing.quote),
+                )
             } else if count == 1 {
                 (listing.source.clone(), listing.display.to_owned())
             } else if distinct(siblings().map(|item| item.quote), count) {
@@ -307,10 +327,16 @@ impl glitch_feeds::instrument_catalog::CatalogAdapter for RecordedMarkets {
                     InstrumentId {
                         venue: listing.source.clone(),
                         network: "mainnet".into(),
-                        native_id: listing
-                            .pool
-                            .as_ref()
-                            .map_or_else(|| listing.symbol.clone(), |pool| pool.address.clone()),
+                        native_id: listing.pool.as_ref().map_or_else(
+                            || {
+                                if listing.source == "binance" {
+                                    super::binance::native(&listing.symbol).into()
+                                } else {
+                                    listing.symbol.clone()
+                                }
+                            },
+                            |pool| pool.address.clone(),
+                        ),
                         product: match listing.instrument {
                             Instrument::Spot => Product::Spot {},
                             Instrument::Perpetual => Product::Perpetual {},

@@ -524,3 +524,22 @@ fn recorded_catalog_preserves_native_units_and_does_not_enable_orders() {
         Err(AdmissionError::Unsupported(Operation::AccountReads))
     );
 }
+
+#[test]
+fn adding_spot_alias_preserves_recorded_venue_ids() {
+    let pair = Pair::build(
+        "SOL-USD",
+        ["SOLUSDC", "SOLUSDT", "SOLUSDT-SPOT"]
+            .into_iter()
+            .map(|symbol| describe("binance", symbol).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        pair.venues
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect::<Vec<_>>(),
+        ["binance-usdc", "binance-usdt", "binance-usdt-spot"]
+    );
+}

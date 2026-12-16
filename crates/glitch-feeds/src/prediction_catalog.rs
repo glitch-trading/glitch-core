@@ -31,6 +31,32 @@ impl PredictionListing {
         market: &Market,
         snapshot: PredictionSnapshot<'_>,
     ) -> Result<Self, DiscoveryError> {
+        let spec = market.spec();
+        let mut rows = snapshot.pinned(
+            &spec.asset,
+            &spec.condition_id,
+            spec.end_ms,
+            market.token_for(Side::Up),
+            market.token_for(Side::Down),
+        )?;
+        for row in &mut rows {
+            row.tick = Some(spec.tick_size.to_string());
+            row.minimum_size = Some(spec.min_shares.to_string());
+        }
+        Ok(Self(rows))
+    }
+}
+
+impl PredictionSnapshot<'_> {
+    pub fn pinned(
+        self,
+        base: &str,
+        condition: &str,
+        expiry_ms: u64,
+        up_token: &str,
+        down_token: &str,
+    ) -> Result<[Instrument; 2], DiscoveryError> {
+        let snapshot = self;
         if !(1..=128).contains(&snapshot.slug.len())
             || !snapshot
                 .slug
@@ -46,42 +72,38 @@ impl PredictionListing {
             [("Up", up), ("Down", down)] | [("Down", down), ("Up", up)] => (up, down),
             _ => return Err(DiscoveryError::Outcomes),
         };
-        let spec = market.spec();
-        if snapshot.condition != spec.condition_id
-            || snapshot.expiry_ms != spec.end_ms
-            || up != market.token_for(Side::Up)
-            || down != market.token_for(Side::Down)
+        if snapshot.condition != condition
+            || snapshot.expiry_ms != expiry_ms
+            || up != up_token
+            || down != down_token
+            || !glitch_polymarket::valid_outcome_ids(condition, up, down)
+            || !matches!(base, "BTC" | "ETH" | "SOL")
         {
             return Err(DiscoveryError::Identity);
         }
-
-        Ok(Self([("Up", up), ("Down", down)].map(
-            |(outcome, token)| {
-                let mut instrument = Instrument::data_listing(
-                    InstrumentId {
-                        venue: "polymarket".into(),
-                        network: "polygon".into(),
-                        native_id: token.into(),
-                        product: Product::Binary {
-                            condition_id: spec.condition_id.clone(),
-                            outcome_token: token.into(),
-                        },
+        Ok([("Up", up), ("Down", down)].map(|(outcome, token)| {
+            let mut instrument = Instrument::data_listing(
+                InstrumentId {
+                    venue: "polymarket".into(),
+                    network: "polygon".into(),
+                    native_id: token.into(),
+                    product: Product::Binary {
+                        condition_id: condition.into(),
+                        outcome_token: token.into(),
                     },
-                    spec.asset.clone(),
-                    "payout".into(),
-                    vec![Operation::Discovery],
-                );
-                instrument.expiry_ms = Some(spec.end_ms);
-                instrument.tick = Some(spec.tick_size.to_string());
-                instrument.minimum_size = Some(spec.min_shares.to_string());
-                instrument.prediction = Some(PredictionMetadata {
-                    slug: snapshot.slug.into(),
-                    question: snapshot.question.into(),
-                    outcome,
-                });
-                instrument
-            },
-        )))
+                },
+                base.into(),
+                "payout".into(),
+                vec![Operation::Discovery],
+            );
+            instrument.expiry_ms = Some(expiry_ms);
+            instrument.prediction = Some(PredictionMetadata {
+                slug: snapshot.slug.into(),
+                question: snapshot.question.into(),
+                outcome,
+            });
+            instrument
+        }))
     }
 }
 

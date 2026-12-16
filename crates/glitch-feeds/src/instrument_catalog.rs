@@ -47,7 +47,21 @@ pub struct PredictionMetadata {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PoolMetadata {
+    pub chain_id: u64,
+    pub pool_id: String,
+    pub base_token: String,
+    pub base_decimals: u32,
+    pub quote_token: String,
+    pub quote_decimals: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Instrument {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<PoolMetadata>,
     pub id: InstrumentId,
     pub base: String,
     pub quote: String,
@@ -85,6 +99,8 @@ impl Instrument {
             trading_state: TradingState::Unknown,
             operations,
             prediction: None,
+            source_state: None,
+            pool: None,
         }
     }
 }

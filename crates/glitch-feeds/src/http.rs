@@ -291,6 +291,19 @@ impl Api {
             }
             return (200, json!({"venues": self.live_venues()}));
         }
+        if path == "/api/instruments" {
+            if header.method != "GET" || !body.is_empty() {
+                return error(405, "instruments are read-only");
+            }
+            let Some(sources) = &self.live_sources else {
+                return error(503, "instrument catalog unavailable");
+            };
+            return internal(
+                now_ms().and_then(|now| {
+                    crate::markets::recordings::catalog::route(sources, query, now)
+                }),
+            );
+        }
         if path == "/api/markets" || path.starts_with("/api/markets/") {
             if header.method != "GET" || !body.is_empty() {
                 return error(405, "market routes are read-only");
@@ -1420,6 +1433,19 @@ mod tests {
                 "localhost",
             )
         };
+        assert_eq!(request(&api, "GET", "/api/instruments?base=BTC").0, 200);
+        assert_eq!(request(&api, "POST", "/api/instruments").0, 405);
+        for headers in ["Host: other", "Host: localhost\r\nOrigin: https://other"] {
+            assert_eq!(
+                api.respond(
+                    &format!("GET /api/instruments HTTP/1.1\r\n{headers}"),
+                    &[],
+                    "localhost"
+                )
+                .0,
+                403
+            );
+        }
         let path = "/api/markets/recordings/hyperliquid/BTC";
         let (status, page) = request(&api, "GET", path);
         assert_eq!(status, 200);

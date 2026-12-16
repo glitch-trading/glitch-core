@@ -163,13 +163,14 @@ pub struct MarketSpec {
 #[derive(Debug, Clone)]
 pub struct Market(MarketSpec);
 
+pub fn valid_outcome_ids(condition: &str, up: &str, down: &str) -> bool {
+    condition_id(condition) && token_id(up) && token_id(down) && up != down
+}
+
 impl Market {
     pub fn new(spec: MarketSpec) -> Result<Self> {
-        if !condition_id(&spec.condition_id)
+        if !valid_outcome_ids(&spec.condition_id, &spec.up_token, &spec.down_token)
             || !hex_hash(&spec.rule_hash)
-            || !token_id(&spec.up_token)
-            || !token_id(&spec.down_token)
-            || spec.up_token == spec.down_token
         {
             return Err(Error::Identity);
         }

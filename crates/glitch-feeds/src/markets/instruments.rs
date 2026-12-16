@@ -66,9 +66,17 @@ fn adapters(markets: Option<&MarketData>) -> Vec<&dyn CatalogAdapter> {
     adapters
 }
 
-pub(crate) fn plan_preview(markets: Option<&MarketData>, plan: &PositionPlanV2) -> Result<Value> {
-    let catalog = Catalog::discover(&adapters(markets))?;
-    Ok(preview(&catalog, plan))
+pub(crate) fn plan_preview(api: &crate::http::Api, plan: &PositionPlanV2) -> Result<Value> {
+    let catalog = Catalog::discover(&adapters(api.markets.as_ref()))?;
+    let mut result = preview(&catalog, plan);
+    if let Some(sources) = &api.live_sources {
+        let live = super::recordings::catalog::snapshot(sources, crate::http::now_ms()?)?;
+        result
+            .as_object_mut()
+            .ok_or("invalid catalog preview")?
+            .insert("live".into(), preview(&Catalog::discover(&[&live])?, plan));
+    }
+    Ok(result)
 }
 
 fn preview(catalog: &Catalog, plan: &PositionPlanV2) -> Value {
@@ -109,7 +117,7 @@ fn preview(catalog: &Catalog, plan: &PositionPlanV2) -> Value {
     })
 }
 
-fn page(adapters: &[&dyn CatalogAdapter], query: &str) -> Result<Response> {
+pub(super) fn page(adapters: &[&dyn CatalogAdapter], query: &str) -> Result<Response> {
     if query.len() > 1024 {
         return Ok(error(400, "instrument query exceeds 1024 bytes"));
     }
@@ -197,12 +205,27 @@ fn page(adapters: &[&dyn CatalogAdapter], query: &str) -> Result<Response> {
         0
     };
     let end = (offset + limit).min(rows.len());
+    let instruments = rows
+        .get(offset..end)
+        .ok_or("invalid instrument page bounds")?
+        .iter()
+        .map(|row| -> Result<Value> {
+            let mut value = serde_json::to_value(row)?;
+            if row.source_state.is_some() {
+                value.as_object_mut().ok_or("invalid instrument")?.insert(
+                    "canonical_id".into(),
+                    json!(super::recordings::catalog::canonical_id(&row.id)?),
+                );
+            }
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok((
         200,
         json!({
             "revision": catalog.revision(),
             "unavailable_adapters": catalog.unavailable_adapters(),
-            "instruments": rows.get(offset..end).ok_or("invalid instrument page bounds")?,
+            "instruments": instruments,
             "next_cursor": (end < rows.len()).then(|| token(end)),
         }),
     ))

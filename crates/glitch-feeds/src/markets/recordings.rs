@@ -10,6 +10,7 @@ use crate::{Result, http::Response};
 
 mod binance;
 pub(crate) mod bitget;
+pub(crate) mod catalog;
 mod coinbase;
 pub(crate) mod ethereum;
 mod hyperliquid;
@@ -31,6 +32,8 @@ pub(crate) const BINANCE_LIVE_TERMS: &str = "binance-terms-of-use-v1";
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Sources {
+    #[serde(default)]
+    outcomes: Vec<catalog::prediction::Pin>,
     recording: Limits,
     venues: std::collections::BTreeMap<String, Source>,
     #[serde(skip)]
@@ -126,10 +129,13 @@ impl Sources {
                 .instruments;
             let mut seen = BTreeSet::new();
             if source.instruments.is_empty()
-                || source
-                    .instruments
-                    .iter()
-                    .any(|symbol| !instruments.contains(symbol) || !seen.insert(symbol))
+                || source.instruments.iter().any(|symbol| {
+                    let spot = venue == "binance"
+                        && symbol.strip_suffix("-SPOT").is_some_and(|native| {
+                            glitch_collect::binance::USD_M_SYMBOLS.contains(&native)
+                        });
+                    (!instruments.contains(symbol) && !spot) || !seen.insert(symbol)
+                })
             {
                 return Err("invalid live source instrument list".into());
             }
@@ -139,6 +145,7 @@ impl Sources {
         {
             source.instruments = chain.pools.iter().map(|pool| pool.id.clone()).collect();
         }
+        catalog::prediction::validate_pins(&config.outcomes)?;
         Ok(config)
     }
 
