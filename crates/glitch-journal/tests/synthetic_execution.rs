@@ -7,7 +7,6 @@ use glitch_journal::{Binding, Market};
 fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("control.db");
     let binding = Binding::new(Market::Hyperliquid, "synthetic", "fixture-account")?;
     let review = Review {
         source: [1; 32],
@@ -34,8 +33,6 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
             },
         ],
     };
-    let mut control = Control::open(&path, &config)?;
-    let mut other = Control::open(&path, &config)?;
     let action = Action {
         id: [4; 32],
         alias: "fixture",
@@ -45,14 +42,25 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
         capability: Capability::Increase,
         payload: [5; 32],
     };
-    let risk = RiskApproval {
-        action: &action,
-        expires_at: 20,
-    };
+    check_revocation(&dir, &config, action)
+}
+
+fn assert_disabled<'a>(control: &Control<'a>, action: Action<'a>) {
     assert!(matches!(
         control.authorize(&action, 10, 20),
         Err(Denied::Disabled)
     ));
+}
+
+fn grant_increase<'a>(
+    control: &mut Control<'a>,
+    other: &mut Control<'a>,
+    action: Action<'a>,
+) -> Result<Grant<'a>, Denied> {
+    let risk = RiskApproval {
+        action: &action,
+        expires_at: 20,
+    };
     control.enable()?;
     other.enable()?;
     let grant: Grant = control.authorize(&action, 10, 20)?;
@@ -60,6 +68,28 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
         control.record(&action, &grant, None, 10),
         Err(Denied::Risk)
     ));
+    assert_eq!(
+        other.record(&action, &grant, Some(&risk), 10),
+        Err(Denied::Scope)
+    );
+    Ok(grant)
+}
+
+fn check_revocation<'a>(
+    dir: &tempfile::TempDir,
+    config: &'a Config<'a>,
+    action: Action<'a>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let review = config.review;
+    let path = dir.path().join("control.db");
+    let mut control = Control::open(&path, config)?;
+    let mut other = Control::open(&path, config)?;
+    let risk = RiskApproval {
+        action: &action,
+        expires_at: 20,
+    };
+    assert_disabled(&control, action);
+    let grant = grant_increase(&mut control, &mut other, action)?;
     for changed in [
         Action {
             operator: "bob",
@@ -105,15 +135,15 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
         control.record(&action, &grant, Some(&risk), 20),
         Err(Denied::Expired)
     ));
-    let mut restarted = Control::open(&path, &config)?;
+    let mut restarted = Control::open(&path, config)?;
     assert!(matches!(
         restarted.authorize(&action, 10, 20),
         Err(Denied::Disabled)
     ));
     restarted.enable()?;
-    let mut separate = Control::open(&dir.path().join("separate.db"), &config)?;
+    let mut separate = Control::open(&dir.path().join("separate.db"), config)?;
     separate.enable()?;
-    for unrelated in [&mut restarted, &mut separate, &mut other] {
+    for unrelated in [&mut restarted, &mut separate] {
         assert!(matches!(
             unrelated.record(&action, &grant, Some(&risk), 10),
             Err(Denied::Scope)
@@ -129,28 +159,42 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
     assert!(control.recorded("alice", "fixture", action.id)?);
     assert!(control.recorded("bob", "fixture", action.id).is_err());
     assert!(control.recorded("alice", "other", action.id).is_err());
+    let pending = Action {
+        id: [6; 32],
+        ..action
+    };
+    let pending_grant = grant_increase(&mut other, &mut control, pending)?;
+    let pending_risk = RiskApproval {
+        action: &pending,
+        expires_at: 20,
+    };
+    assert!(!other.recorded("alice", "fixture", pending.id)?);
     control.disable()?;
-    assert!(matches!(
-        other.record(&action, &other_grant, Some(&risk), 10),
+    assert_disabled(&control, action);
+    assert_eq!(
+        other.record(&pending, &pending_grant, Some(&pending_risk), 10),
         Err(Denied::Disabled)
-    ));
+    );
+    assert!(other.recorded("alice", "fixture", action.id)?);
+    assert!(!other.recorded("alice", "fixture", pending.id)?);
     other.enable()?;
-    assert!(matches!(
-        other.record(&action, &other_grant, Some(&risk), 10),
+    assert_eq!(
+        other.record(&pending, &pending_grant, Some(&pending_risk), 10),
         Err(Denied::Scope)
-    ));
-    let restarted = Control::open(&path, &config)?;
+    );
+    let restarted = Control::open(&path, config)?;
     assert!(matches!(
         restarted.authorize(&action, 10, 20),
         Err(Denied::Disabled)
     ));
     assert!(restarted.recorded("alice", "fixture", action.id)?);
+    assert!(!restarted.recorded("alice", "fixture", pending.id)?);
     assert!(
         Control::open(
             &path,
             &Config {
                 binding: &foreign,
-                ..config
+                ..*config
             }
         )
         .is_err()
@@ -160,7 +204,7 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
             revision: 2,
             ..review
         },
-        ..config
+        ..*config
     };
     let reloaded = Control::open(&path, &updated)?;
     let updated_action = Action {
@@ -172,9 +216,12 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
         Err(Denied::Disabled)
     ));
     assert!(matches!(other.enable(), Err(Denied::Scope)));
+    assert_disabled(&control, action);
+    assert_eq!(control.enable(), Err(Denied::Scope));
     assert!(other.recorded("alice", "fixture", action.id).is_err());
     assert!(reloaded.recorded("alice", "fixture", action.id)?);
-    assert!(Control::open(&path, &config).is_err());
+    assert!(!reloaded.recorded("alice", "fixture", pending.id)?);
+    assert!(Control::open(&path, config).is_err());
     Ok(())
 }
 

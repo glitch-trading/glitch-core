@@ -1,4 +1,14 @@
-from tools.compound_release_rehearsal import fixture_status
+from tools.compound_release_rehearsal import FIXTURES, fixture_status
+
+
+def test_rehearsal_runs_the_synthetic_disable_fixture_once() -> None:
+    registered = [(fixture.crate, fixture.suite, fixture.test) for fixture in FIXTURES]
+    expected = (
+        "glitch-journal",
+        "synthetic_execution",
+        "admits_one_effect_and_denies_reuse_outside_the_reviewed_scope",
+    )
+    assert registered.count(expected) == 1
 
 
 def test_a_successful_process_must_run_the_named_fixture() -> None:
