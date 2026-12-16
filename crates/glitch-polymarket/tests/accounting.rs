@@ -618,7 +618,7 @@ fn settlement_reserves_cash_across_conditions_until_final_full_redemption() {
         .unwrap();
         settlement_entry(market, &quote, &bounds, ledger, Side::Up, at, &policy)
     };
-    let empty = PaperPortfolio::new(d("3"), vec![], false).unwrap();
+    let empty = PaperPortfolio::new(d("3.50"), vec![], false).unwrap();
     let (mut ledger, accepted) = decide(&first, &empty, 10_000).unwrap();
     assert!(accepted.is_some());
     let expiry = first.spec().end_ms;
@@ -656,6 +656,58 @@ fn settlement_reserves_cash_across_conditions_until_final_full_redemption() {
             SettlementEvent::ProtocolFinal { up_payout: d("1") },
         )
         .unwrap();
+    assert_eq!(
+        ledger.apply_settlement(
+            &first,
+            302_000,
+            SettlementEvent::ProtocolFinal {
+                up_payout: d("1.00")
+            },
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.apply_settlement(
+            &first,
+            302_000,
+            SettlementEvent::ProtocolFinal { up_payout: d("0") },
+        ),
+        Err(Error::Settlement)
+    );
+    assert_eq!(
+        ledger.liabilities_at(302_000).unwrap()[0].status,
+        LiabilityStatus::ProtocolFinal
+    );
+    assert!(decide(&second, &ledger, 302_000).unwrap().1.is_none());
+    let mut partial = ledger.clone();
+    partial
+        .apply_settlement(
+            &first,
+            331_000,
+            SettlementEvent::ProtocolFinal {
+                up_payout: d("1.00"),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        partial.apply_settlement(&first, 330_000, SettlementEvent::Redeemed(d("2"))),
+        Ok(())
+    );
+    assert_eq!(partial.liabilities_at(330_000).unwrap().len(), 1);
+    assert!(decide(&second, &partial, 330_000).unwrap().1.is_none());
+    assert_eq!(
+        partial.apply_settlement(&first, 329_999, SettlementEvent::Redeemed(d("5"))),
+        Err(Error::Timing)
+    );
+    let replaced = Market::new(MarketSpec {
+        up_token: "7".into(),
+        ..first.spec().clone()
+    })
+    .unwrap();
+    assert_eq!(
+        ledger.apply_settlement(&replaced, 303_000, SettlementEvent::Redeemed(d("5"))),
+        Err(Error::Identity)
+    );
     ledger
         .apply_settlement(&first, 303_000, SettlementEvent::Redeemed(d("2")))
         .unwrap();
@@ -663,6 +715,10 @@ fn settlement_reserves_cash_across_conditions_until_final_full_redemption() {
     ledger
         .apply_settlement(&first, 304_000, SettlementEvent::Redeemed(d("5")))
         .unwrap();
+    assert_eq!(
+        ledger.apply_settlement(&first, 304_000, SettlementEvent::Redeemed(d("4"))),
+        Err(Error::Settlement)
+    );
     assert!(decide(&second, &ledger, 329_999).unwrap().1.is_none());
     assert!(decide(&second, &ledger, 330_000).unwrap().1.is_some());
     assert!(matches!(
@@ -683,6 +739,33 @@ fn settlement_reserves_cash_across_conditions_until_final_full_redemption() {
         d("2.5875")
     );
     assert!(ledger.liabilities_at(330_000).unwrap().is_empty());
+    ledger
+        .apply_settlement(
+            &first,
+            330_000,
+            SettlementEvent::ProtocolFinal { up_payout: d("1") },
+        )
+        .unwrap();
+    ledger
+        .apply_settlement(&first, 330_000, SettlementEvent::Redeemed(d("5.00")))
+        .unwrap();
+    assert!(ledger.liabilities_at(330_000).unwrap().is_empty());
+    for (condition, up, down, affordable) in [
+        ('c', "3", "4", true),
+        ('d', "7", "8", true),
+        ('e', "9", "10", false),
+    ] {
+        let market = Market::new(MarketSpec {
+            condition_id: format!("0x{}", condition.to_string().repeat(64)),
+            up_token: up.into(),
+            down_token: down.into(),
+            ..second.spec().clone()
+        })
+        .unwrap();
+        let (updated, entry) = decide(&market, &ledger, 330_000).unwrap();
+        assert_eq!(entry.is_some(), affordable);
+        ledger = updated;
+    }
 }
 
 #[test]
