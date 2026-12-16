@@ -1,5 +1,5 @@
 use glitch_journal::synthetic::{
-    Action, Capability, Config, Control, Denied, Grant, Permission, Review, RiskApproval,
+    Action, Capability, Config, Control, Denied, Grant, Permission, Preview, Review, RiskApproval,
 };
 use glitch_journal::{Binding, Market};
 
@@ -47,7 +47,7 @@ fn admits_one_effect_and_denies_reuse_outside_the_reviewed_scope()
 
 fn assert_disabled<'a>(control: &Control<'a>, action: Action<'a>) {
     assert!(matches!(
-        control.authorize(&action, 10, 20),
+        control.authorize(&action, Some(&preview_for(&action)), 10, 20),
         Err(Denied::Disabled)
     ));
 }
@@ -63,7 +63,23 @@ fn grant_increase<'a>(
     };
     control.enable()?;
     other.enable()?;
-    let grant: Grant = control.authorize(&action, 10, 20)?;
+    let preview = preview_for(&action);
+    assert!(matches!(
+        control.authorize(&action, Some(&preview), 10, 10),
+        Err(Denied::Expired)
+    ));
+    for (evidence, now) in [(None, 10), (Some(&preview), 9), (Some(&preview), 18)] {
+        assert!(matches!(
+            control.authorize(&action, evidence, now, 20),
+            Err(Denied::Preview)
+        ));
+    }
+    let short_grant = control.authorize(&action, Some(&preview), 10, 12)?;
+    assert_eq!(
+        control.record(&action, &short_grant, Some(&risk), 12),
+        Err(Denied::Expired)
+    );
+    let grant: Grant = control.authorize(&action, Some(&preview), 10, 20)?;
     assert!(matches!(
         control.record(&action, &grant, None, 10),
         Err(Denied::Risk)
@@ -92,6 +108,10 @@ fn check_revocation<'a>(
     let grant = grant_increase(&mut control, &mut other, action)?;
     for changed in [
         Action {
+            id: [9; 32],
+            ..action
+        },
+        Action {
             operator: "bob",
             ..action
         },
@@ -107,6 +127,27 @@ fn check_revocation<'a>(
             ..action
         },
         Action {
+            review: Review {
+                source: [9; 32],
+                ..review
+            },
+            ..action
+        },
+        Action {
+            review: Review {
+                limits: [9; 32],
+                ..review
+            },
+            ..action
+        },
+        Action {
+            review: Review {
+                revision: 2,
+                ..review
+            },
+            ..action
+        },
+        Action {
             capability: Capability::Reduce,
             ..action
         },
@@ -115,29 +156,50 @@ fn check_revocation<'a>(
             ..action
         },
     ] {
-        assert!(control.record(&changed, &grant, Some(&risk), 10).is_err());
+        assert!(matches!(
+            control.authorize(&action, Some(&preview_for(&changed)), 10, 20),
+            Err(Denied::Preview)
+        ));
+        assert_eq!(
+            control.record(&changed, &grant, Some(&risk), 10),
+            Err(Denied::Scope)
+        );
     }
     let foreign = Binding::new(Market::Hyperliquid, "mainnet", "fixture-account")?;
-    assert!(
-        control
-            .record(
-                &Action {
-                    binding: &foreign,
-                    ..action
-                },
-                &grant,
-                Some(&risk),
-                10
-            )
-            .is_err()
-    );
+    let wrong_binding = Action {
+        binding: &foreign,
+        ..action
+    };
     assert!(matches!(
-        control.record(&action, &grant, Some(&risk), 20),
+        control.authorize(&action, Some(&preview_for(&wrong_binding)), 10, 20),
+        Err(Denied::Preview)
+    ));
+    assert_eq!(
+        control.record(&wrong_binding, &grant, Some(&risk), 10),
+        Err(Denied::Scope)
+    );
+    for outside in [
+        wrong_binding,
+        Action {
+            review: Review {
+                plan: [9; 32],
+                ..review
+            },
+            ..action
+        },
+    ] {
+        assert!(matches!(
+            control.authorize(&outside, Some(&preview_for(&outside)), 10, 20),
+            Err(Denied::Scope)
+        ));
+    }
+    assert!(matches!(
+        control.record(&action, &grant, Some(&risk), 18),
         Err(Denied::Expired)
     ));
     let mut restarted = Control::open(&path, config)?;
     assert!(matches!(
-        restarted.authorize(&action, 10, 20),
+        restarted.authorize(&action, Some(&preview_for(&action)), 10, 20),
         Err(Denied::Disabled)
     ));
     restarted.enable()?;
@@ -151,7 +213,7 @@ fn check_revocation<'a>(
         assert!(!unrelated.recorded("alice", "fixture", action.id)?);
     }
     control.record(&action, &grant, Some(&risk), 10)?;
-    let other_grant = other.authorize(&action, 10, 20)?;
+    let other_grant = other.authorize(&action, Some(&preview_for(&action)), 10, 20)?;
     assert!(matches!(
         other.record(&action, &other_grant, Some(&risk), 10),
         Err(Denied::Duplicate)
@@ -184,7 +246,7 @@ fn check_revocation<'a>(
     );
     let restarted = Control::open(&path, config)?;
     assert!(matches!(
-        restarted.authorize(&action, 10, 20),
+        restarted.authorize(&action, Some(&preview_for(&action)), 10, 20),
         Err(Denied::Disabled)
     ));
     assert!(restarted.recorded("alice", "fixture", action.id)?);
@@ -212,7 +274,7 @@ fn check_revocation<'a>(
         ..action
     };
     assert!(matches!(
-        reloaded.authorize(&updated_action, 10, 20),
+        reloaded.authorize(&updated_action, Some(&preview_for(&updated_action)), 10, 20),
         Err(Denied::Disabled)
     ));
     assert!(matches!(other.enable(), Err(Denied::Scope)));
@@ -287,11 +349,12 @@ fn rejects_permission_changes_without_a_revision_and_revokes_stale_handles()
         capability: Capability::Increase,
         payload: [5; 32],
     };
-    let grant = stale.authorize(&action, 10, 20)?;
+    let preview = preview_for(&action);
     let risk = RiskApproval {
         action: &action,
         expires_at: 20,
     };
+    let grant = stale.authorize(&action, Some(&preview), 10, 20)?;
     stale.record(&action, &grant, Some(&risk), 10)?;
 
     let mut revoked = Config {
@@ -320,12 +383,12 @@ fn rejects_permission_changes_without_a_revision_and_revokes_stale_handles()
         ..action
     };
     assert!(matches!(
-        reloaded.authorize(&revised_action, 10, 20),
+        reloaded.authorize(&revised_action, Some(&preview_for(&revised_action)), 10, 20),
         Err(Denied::Disabled)
     ));
     reloaded.enable()?;
     assert!(matches!(
-        reloaded.authorize(&revised_action, 10, 20),
+        reloaded.authorize(&revised_action, Some(&preview_for(&revised_action)), 10, 20),
         Err(Denied::Scope)
     ));
     Ok(())
@@ -366,5 +429,77 @@ fn legacy_journal_requires_a_new_policy_revision_and_keeps_receipts()
     assert!(migrated.recorded("alice", config.alias, id)?);
     drop(migrated);
     assert!(Control::open(&path, &config)?.recorded("alice", config.alias, id)?);
+    Ok(())
+}
+
+fn preview_for<'a>(action: &'a Action<'_>) -> Preview<'a> {
+    Preview {
+        action,
+        observed_at: 10,
+        expires_at: 18,
+    }
+}
+
+#[test]
+fn concurrent_grants_record_exactly_one_receipt() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("control.db");
+    let binding = Binding::new(Market::Hyperliquid, "synthetic", "fixture-account")?;
+    let config = Config {
+        alias: "fixture",
+        binding: &binding,
+        review: Review {
+            source: [1; 32],
+            plan: [2; 32],
+            limits: [3; 32],
+            revision: 1,
+        },
+        permissions: &[
+            Permission {
+                operator: "alice",
+                capability: Capability::Increase,
+            },
+            Permission {
+                operator: "alice",
+                capability: Capability::View,
+            },
+        ],
+    };
+    let mut first = Control::open(&path, &config)?;
+    let mut second = Control::open(&path, &config)?;
+    first.enable()?;
+    second.enable()?;
+    let action = Action {
+        id: [4; 32],
+        alias: config.alias,
+        binding: config.binding,
+        operator: "alice",
+        review: config.review,
+        capability: Capability::Increase,
+        payload: [5; 32],
+    };
+    let preview = preview_for(&action);
+    let risk = RiskApproval {
+        action: &action,
+        expires_at: 20,
+    };
+    let left = first.authorize(&action, Some(&preview), 10, 20)?;
+    let right = second.authorize(&action, Some(&preview), 10, 20)?;
+    let start = std::sync::Barrier::new(2);
+    let (one, two) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            start.wait();
+            first.record(&action, &left, Some(&risk), 10)
+        });
+        start.wait();
+        let two = second.record(&action, &right, Some(&risk), 10);
+        (worker.join(), two)
+    });
+    let one = one.map_err(|_| "concurrent recorder panicked")?;
+    assert!(matches!(
+        (one, two),
+        (Ok(()), Err(Denied::Duplicate)) | (Err(Denied::Duplicate), Ok(()))
+    ));
+    assert!(Control::open(&path, &config)?.recorded("alice", config.alias, action.id)?);
     Ok(())
 }
