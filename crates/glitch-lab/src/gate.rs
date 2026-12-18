@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_types, clippy::float_arithmetic)]
 
+mod diagnostics;
 mod ladder;
 
 use std::{fs, ops::Range, path::Path};
@@ -32,12 +33,14 @@ pub(crate) struct Declaration {
     bars: u32,
     development_sha256: String,
     holdout_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<diagnostics::Declaration>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(
-        "expected a single-cell gate declaration with the fixed thresholds and baseline ladder, nonnegative ladder margin, valid proposer metadata, coverage and archive hashes"
+        "expected a single-cell gate declaration with the fixed thresholds and baseline ladder, nonnegative ladder margin, valid proposer metadata, coverage, archive hashes and optional diagnostics"
     )]
     Declaration,
     #[error(transparent)]
@@ -78,6 +81,10 @@ fn declaration(study: &StudyDeclaration) -> Result<&Declaration, Error> {
         || gate.author.trim() != gate.author
         || !gate.has_valid_proposer()
         || gate.bars < 20
+        || gate
+            .diagnostics
+            .as_ref()
+            .is_some_and(|declared| declared.level().is_none())
         || [&gate.development_sha256, &gate.holdout_sha256]
             .iter()
             .any(|digest| {
@@ -235,7 +242,7 @@ pub fn run(
         "holdout_sha256": declaration.holdout_sha256
     });
     let verdict = json!({
-        "version": 2,
+        "version": 3,
         "status": verdict_status(passes, contamination),
         "author": declaration.author,
         "proposer_model": declaration.proposer_model,
@@ -245,6 +252,7 @@ pub fn run(
         "n_trials_to_date": n,
         "live_eligible": false,
         "gates": gates,
+        "diagnostics": diagnostics::report(declaration, &development, &holdout, windows.as_ref()),
     });
     append_gate(&registry, study.sha256(), at_ms, verdict.clone())?;
     Ok(verdict)

@@ -218,6 +218,9 @@ pub fn funnel_html(path: &std::path::Path) -> Result<String, super::ViewerError>
                     render_ladder(&mut rows, ladder)?;
                 }
             }
+            if let Some(diagnostics) = verdict.and_then(|verdict| verdict.get("diagnostics")) {
+                render_diagnostics(&mut rows, diagnostics)?;
+            }
             write!(
                 rows,
                 "<p><strong>Frozen inputs</strong></p><pre>{}</pre></details>",
@@ -305,6 +308,92 @@ fn render_ladder(rows: &mut String, gate: &serde_json::Value) -> std::fmt::Resul
     )?;
     for rule in rules {
         row(text(&rule["rule"]), &rule["net"], &rule["net_by_window"])?;
+    }
+    rows.push_str("</tbody></table>");
+    Ok(())
+}
+
+fn render_diagnostics(rows: &mut String, report: &serde_json::Value) -> std::fmt::Result {
+    rows.push_str("<h4>Exposure and tails · information only, not a gate</h4>");
+    if report["status"] != "REPORTED" {
+        rows.push_str("<p>No reference asset or expected shortfall level was declared.</p>");
+        return Ok(());
+    }
+    let cell = |value: &serde_json::Value| match value {
+        serde_json::Value::String(text) => html_text(text),
+        serde_json::Value::Null => "—".to_owned(),
+        other => html_text(&other.to_string()),
+    };
+    let fit = |sample: &serde_json::Value, key: &str| {
+        let regression = &sample["regression"];
+        format!(
+            "{} (t {})",
+            cell(&regression[key]),
+            cell(&regression[&format!("{key}_t")])
+        )
+    };
+    write!(
+        rows,
+        "<p>Reference {} · Expected shortfall level {}</p><table><thead><tr><th>Sample</th>\
+         <th>Net</th><th>Beta</th><th>Alpha per bar</th><th>Max drawdown</th>\
+         <th>Underwater bars</th><th>Worst month</th><th>Expected shortfall</th></tr></thead><tbody>",
+        cell(&report["reference"]),
+        cell(&report["expected_shortfall_level"])
+    )?;
+    for (label, key) in [("Development", "development"), ("Holdout", "holdout")] {
+        let sample = &report[key];
+        if let Some(reason) = sample["unavailable_reason"].as_str() {
+            write!(
+                rows,
+                "<tr><th scope=\"row\">{label}</th><td colspan=\"7\">{}</td></tr>",
+                html_text(reason)
+            )?;
+            continue;
+        }
+        let tails = &sample["tails"];
+        let drawdown = &tails["max_drawdown"];
+        let recovered = if drawdown["recovered"] == true {
+            ""
+        } else {
+            " · not recovered"
+        };
+        write!(
+            rows,
+            "<tr><th scope=\"row\">{label}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+             <td>{}{recovered}</td><td>{} {}</td><td>{}</td></tr>",
+            cell(&sample["net"]),
+            fit(sample, "beta"),
+            fit(sample, "alpha"),
+            cell(&drawdown["depth"]),
+            cell(&drawdown["underwater_bars"]),
+            cell(
+                tails
+                    .pointer("/worst_month/month")
+                    .unwrap_or(&serde_json::Value::Null)
+            ),
+            cell(
+                tails
+                    .pointer("/worst_month/net")
+                    .unwrap_or(&serde_json::Value::Null)
+            ),
+            cell(&tails["expected_shortfall"])
+        )?;
+    }
+    for (index, window) in report["walk_forward_windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        write!(
+            rows,
+            "<tr><th scope=\"row\">Window {}</th><td>{}</td><td>{}</td><td>{}</td>\
+             <td colspan=\"4\">—</td></tr>",
+            index + 1,
+            cell(&window["net"]),
+            fit(window, "beta"),
+            fit(window, "alpha")
+        )?;
     }
     rows.push_str("</tbody></table>");
     Ok(())

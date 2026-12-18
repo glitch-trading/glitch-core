@@ -77,8 +77,28 @@ fn study(
     holdout: &[u8],
     margin: &str,
     cutoff: u64,
+    diagnostics: &str,
 ) -> StudyDeclaration {
-    StudyDeclaration::from_toml(&format!(
+    StudyDeclaration::from_toml(&study_toml(
+        id,
+        development,
+        holdout,
+        margin,
+        cutoff,
+        diagnostics,
+    ))
+    .unwrap()
+}
+
+fn study_toml(
+    id: &str,
+    development: &[u8],
+    holdout: &[u8],
+    margin: &str,
+    cutoff: u64,
+    diagnostics: &str,
+) -> String {
+    format!(
         r#"
 id = "{id}"
 declared_trials = 1
@@ -117,15 +137,15 @@ bar_ms = 1
 bars = 400
 development_sha256 = "{}"
 holdout_sha256 = "{}"
+{diagnostics}
 "#,
         sha256_hex(development),
         sha256_hex(holdout)
-    ))
-    .unwrap()
+    )
 }
 
 fn run(root: &Path, seed: u32, strategy: Strategy, repeat: bool, corrupt: bool) -> Value {
-    run_with_options(root, seed, strategy, repeat, corrupt, ("0", 1038))
+    run_with_options(root, seed, strategy, repeat, corrupt, ("0", 1038, ""))
 }
 
 fn run_with_options(
@@ -134,14 +154,14 @@ fn run_with_options(
     strategy: Strategy,
     repeat: bool,
     corrupt: bool,
-    (margin, cutoff): (&str, u64),
+    (margin, cutoff, diagnostics): (&str, u64, &str),
 ) -> Value {
     let development = archive(280, seed, strategy);
     let holdout = archive(120, seed + 1, strategy);
     let registry = root.join("registry.sqlite3");
     let artifacts = ArtifactStore::new(root);
     let id = if repeat { "repeat" } else { "first" };
-    let study = study(id, &development, &holdout, margin, cutoff);
+    let study = study(id, &development, &holdout, margin, cutoff, diagnostics);
     let mut registry_writer = Registry::open_rw(&registry).unwrap();
     let idea = Idea {
         id: id.into(),
@@ -335,13 +355,13 @@ fn margin_is_strict_and_ladder_cannot_be_cherry_picked() {
         Strategy::PersistentTimingEdge,
         false,
         false,
-        ("0.03261", 1038),
+        ("0.03261", 1038, ""),
     );
     let ladder = &result["gates"]["beats-ladder"];
     assert_eq!(ladder["value"]["excess_net"], "0.03261");
     assert_eq!(ladder["status"], "FAIL");
 
-    let study = study("invalid", b"[]", b"[]", "0", 1038);
+    let study = study("invalid", b"[]", b"[]", "0", 1038, "");
     let json = study.canonical_json().replace(",\"random_direction\"", "");
     let truncated = StudyDeclaration::from_json(json.as_bytes()).unwrap();
     assert_ne!(truncated.sha256(), study.sha256());
@@ -360,7 +380,7 @@ fn holdout_before_cutoff_is_exploratory_even_when_profitable() {
         Strategy::PersistentEdge,
         false,
         false,
-        ("0", 1281),
+        ("0", 1281, ""),
     );
     assert_eq!(result["status"], "CONTAMINATED");
     assert_eq!(result["gates"]["unseen_data"]["status"], "CONTAMINATED");
@@ -381,7 +401,7 @@ fn overlapping_walk_forward_window_blocks_a_clean_holdout_from_passing_overall()
         Strategy::PersistentEdge,
         false,
         false,
-        ("0", 1039),
+        ("0", 1039, ""),
     );
     assert_eq!(result["status"], "CONTAMINATED");
     assert_eq!(result["gates"]["unseen_data"]["status"], "PASS");
@@ -424,4 +444,92 @@ fn legacy_journal_records_still_render() {
             .unwrap()
             .contains("Proposer knowledge cutoff unavailable in legacy journal record.")
     );
+}
+
+const DIAGNOSTICS: &str = r#"[gate.diagnostics]
+reference = "traded_instrument"
+expected_shortfall_level = "0.05"
+"#;
+
+#[test]
+fn declared_diagnostics_report_exposure_without_changing_gates() {
+    let plain = tempfile::tempdir().unwrap();
+    let declared = tempfile::tempdir().unwrap();
+    let without = run(plain.path(), 42, Strategy::PersistentEdge, false, false);
+    let with = run_with_options(
+        declared.path(),
+        42,
+        Strategy::PersistentEdge,
+        false,
+        false,
+        ("0", 1038, DIAGNOSTICS),
+    );
+    assert_eq!(without["diagnostics"]["status"], "UNDECLARED");
+    assert_eq!(with["gates"], without["gates"]);
+    assert_eq!(with["status"], without["status"]);
+    assert_eq!(with["live_eligible"], false);
+    assert_ne!(
+        with["inputs"]["declaration_sha256"],
+        without["inputs"]["declaration_sha256"]
+    );
+
+    let report = &with["diagnostics"];
+    assert_eq!(report["status"], "REPORTED");
+    assert_eq!(report["informational_only"], true);
+    assert_eq!(report["reference"], "traded_instrument");
+    for sample in ["development", "holdout"] {
+        let fit = &report[sample]["regression"];
+        assert!((fit["beta"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{fit}");
+        assert!(
+            (fit["alpha"].as_f64().unwrap() + 0.00002).abs() < 1e-12,
+            "{fit}"
+        );
+        assert_eq!(fit["beta_t"], Value::Null, "exact fit has no t-statistic");
+        let tails = &report[sample]["tails"];
+        assert_eq!(tails["expected_shortfall_level"], "0.05");
+        assert!(tails["max_drawdown"]["depth"].is_string());
+    }
+    assert_eq!(report["development"]["periods"], 278);
+    assert_eq!(report["holdout"]["periods"], 118);
+    let windows = report["walk_forward_windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 6);
+    let html = funnel_html(&declared.path().join("registry.sqlite3")).unwrap();
+    assert!(html.contains("Reference traded_instrument · Expected shortfall level 0.05"));
+    assert!(html.contains("<th scope=\"row\">Holdout</th>"));
+    assert!(html.contains("<th scope=\"row\">Window 6</th>"));
+    assert_eq!(
+        windows[0]["start_ms"],
+        with["gates"]["walk_forward"]["start_ms_by_window"][0]
+    );
+}
+
+#[test]
+fn diagnostics_declaration_is_strict_and_optional_for_archived_studies() {
+    let root = tempfile::tempdir().unwrap();
+    let archived = study("archived", b"[]", b"[]", "0", 1038, "");
+    assert!(!archived.canonical_json().contains("diagnostics"));
+    let declared = study("declared", b"[]", b"[]", "0", 1038, DIAGNOSTICS);
+    assert!(declared.canonical_json().contains("\"traded_instrument\""));
+    gate::freeze(&declared, &ArtifactStore::new(root.path())).unwrap();
+    for level in ["0", "1", "-0.05", "1.5", "five"] {
+        let invalid = DIAGNOSTICS.replace("\"0.05\"", &format!("\"{level}\""));
+        assert!(
+            matches!(
+                gate::freeze(
+                    &study("bad", b"[]", b"[]", "0", 1038, &invalid),
+                    &ArtifactStore::new(root.path())
+                ),
+                Err(gate::Error::Declaration)
+            ),
+            "{level}"
+        );
+    }
+    for invalid in [
+        DIAGNOSTICS.replace("traded_instrument", "btc"),
+        format!("{DIAGNOSTICS}extra = true\n"),
+        DIAGNOSTICS.replace("expected_shortfall_level = \"0.05\"\n", ""),
+    ] {
+        let toml = study_toml("bad", b"[]", b"[]", "0", 1038, &invalid);
+        assert!(StudyDeclaration::from_toml(&toml).is_err(), "{invalid}");
+    }
 }
