@@ -11,7 +11,8 @@ use std::{
 };
 
 use glitch_exec_hl::{
-    OrderOutcome, ReduceIoc, ReduceIocError, Side, reconcile_reduce_ioc, submit_reduce_ioc,
+    BtcPerpMeta, OrderOutcome, ReduceIoc, ReduceIocError, Side, reconcile_reduce_ioc,
+    submit_reduce_ioc,
 };
 use glitch_journal::{Binding, Intent, Journal, Market, Observation, State, VenueStatus};
 use glitch_num::{Dec, Price, Qty};
@@ -23,6 +24,8 @@ const ACCOUNT: &str = "0x0000000000000000000000000000000000000001";
 const ID: &str = "0x00000000000000000000000000000001";
 const NEXT: &str = "0x00000000000000000000000000000002";
 const FILL: &[u8] = br#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"filled":{"oid":1,"totalSz":"0.02","avgPx":"40000"}}]}}}"#;
+
+const META: &[u8] = br#"{"universe":[{"name":"SOL","szDecimals":2},{"name":"APT","szDecimals":2},{"name":"ATOM","szDecimals":2},{"name":"BTC","szDecimals":5,"maxLeverage":50}]}"#;
 
 const OUT_OF_PRECISION: &[(&str, &str)] = &[
     ("12345.6", "0.02"),
@@ -38,6 +41,7 @@ struct Fixture {
     dir: PathBuf,
     binding: Binding,
     account: AccountSnapshot,
+    meta: BtcPerpMeta,
 }
 
 impl Fixture {
@@ -54,6 +58,7 @@ impl Fixture {
             monotonic_micros: 1_000_000,
         };
         Self {
+            meta: BtcPerpMeta::from_meta(META, Network::Testnet, now).unwrap(),
             dir,
             binding: Binding::new(Market::Hyperliquid, "testnet", ACCOUNT).unwrap(),
             account: AccountSnapshot {
@@ -132,6 +137,7 @@ fn rejects_bad_inputs_before_recording_or_dispatching() {
         let result = submit_reduce_ioc(
             &mut journal,
             snapshot,
+            &fixture.meta,
             account.clock.received,
             ReduceIoc {
                 client_id: id,
@@ -195,6 +201,7 @@ fn exact_btc_prices_and_sizes_survive_submission_and_reconciliation() {
         let result = submit_reduce_ioc(
             &mut journal,
             &fixture.account,
+            &fixture.meta,
             fixture.account.clock.received,
             order,
             |wire| {
@@ -262,6 +269,7 @@ fn timeout_survives_restart_and_can_only_be_reconciled_by_client_id() {
         submit_reduce_ioc(
             journal,
             account,
+            &fixture.meta,
             account.clock.received,
             ReduceIoc {
                 client_id: id,
@@ -277,7 +285,7 @@ fn timeout_survives_restart_and_can_only_be_reconciled_by_client_id() {
             assert_eq!(
                 *wire,
                 serde_json::json!({
-                    "a": 0, "b": false, "p": "40000", "s": "0.02", "r": true,
+                    "a": 3, "b": false, "p": "40000", "s": "0.02", "r": true,
                     "t": {"limit": {"tif": "Ioc"}}, "c": ID,
                 })
             );
@@ -351,6 +359,7 @@ fn timeout_and_late_fill_produce_one_terminal_transition() {
     let result = submit_reduce_ioc(
         &mut journal,
         account,
+        &fixture.meta,
         account.clock.received,
         ReduceIoc {
             client_id: ID,
@@ -405,6 +414,7 @@ fn ioc_partial_reply_reports_only_the_executed_quantity() {
     let filled = submit_reduce_ioc(
         &mut journal,
         account,
+        &fixture.meta,
         account.clock.received,
         ReduceIoc {
             client_id: ID,
@@ -435,6 +445,7 @@ fn crash_at_dispatch_leaves_a_durable_pending_exit() {
         submit_reduce_ioc(
             &mut journal,
             account,
+            &fixture.meta,
             account.clock.received,
             ReduceIoc {
                 client_id: ID,
@@ -486,9 +497,14 @@ fn short_exit_cannot_flip_and_conditional_ack_remains_unknown() {
         limit: Price::new(dec("40000")).unwrap(),
     };
     assert!(matches!(
-        submit_reduce_ioc(&mut journal, account, account.clock.received, order, |_| {
-            panic!("oversized short exit reached dispatch")
-        }),
+        submit_reduce_ioc(
+            &mut journal,
+            account,
+            &fixture.meta,
+            account.clock.received,
+            order,
+            |_| { panic!("oversized short exit reached dispatch") }
+        ),
         Err(ReduceIocError::Preflight)
     ));
     order = ReduceIoc {
@@ -500,6 +516,7 @@ fn short_exit_cannot_flip_and_conditional_ack_remains_unknown() {
     let result = submit_reduce_ioc(
         &mut journal,
         account,
+        &fixture.meta,
         account.clock.received,
         order,
         |wire| {
@@ -509,4 +526,65 @@ fn short_exit_cannot_flip_and_conditional_ack_remains_unknown() {
     );
     assert!(matches!(result, Err(ReduceIocError::Unknown)));
     assert_eq!(journal.state(ID).unwrap(), State::Unknown);
+}
+
+#[test]
+fn missing_or_unsupported_metadata_stops_before_recording_or_dispatching() {
+    let fixture = Fixture::new();
+    let now = fixture.account.clock.received;
+    for body in [
+        &b""[..],
+        br#"{}"#,
+        br#"{"universe":[]}"#,
+        br#"{"universe":[{"name":"ETH","szDecimals":4}]}"#,
+        br#"{"universe":[{"name":"BTC"}]}"#,
+        br#"{"universe":[{"name":"BTC","szDecimals":"5"}]}"#,
+        br#"{"universe":[{"name":"BTC","szDecimals":4}]}"#,
+        br#"{"universe":[{"name":"BTC","szDecimals":5,"isDelisted":true}]}"#,
+        br#"{"universe":[{"name":"BTC","szDecimals":5},{"name":"BTC","szDecimals":5}]}"#,
+        br#"{"universe":[{"name":"BTC","szDecimals":5,"szDecimals":5}]}"#,
+    ] {
+        assert!(matches!(
+            BtcPerpMeta::from_meta(body, Network::Testnet, now),
+            Err(ReduceIocError::Metadata)
+        ));
+    }
+
+    let mut later = fixture.account.clone();
+    let shifted = ClockSample {
+        unix_micros: now.unix_micros + 61_000_000,
+        monotonic_micros: now.monotonic_micros + 61_000_000,
+    };
+    later.started = shifted;
+    later.clock = ClockEvidence {
+        received: shifted,
+        exchange_ms: 62_000,
+    };
+    let mainnet = BtcPerpMeta::from_meta(META, Network::Mainnet, now).unwrap();
+    let early = BtcPerpMeta::from_meta(META, Network::Testnet, shifted).unwrap();
+    for (snapshot, meta) in [
+        (&fixture.account, &mainnet),
+        (&later, &fixture.meta),
+        (&fixture.account, &early),
+    ] {
+        let mut journal = fixture.journal();
+        let result = submit_reduce_ioc(
+            &mut journal,
+            snapshot,
+            meta,
+            snapshot.clock.received,
+            ReduceIoc {
+                client_id: ID,
+                side: Side::Sell,
+                quantity: Qty::new(dec("0.02")).unwrap(),
+                limit: Price::new(dec("40000")).unwrap(),
+            },
+            |_| panic!("order without valid metadata reached dispatch"),
+        );
+        assert!(matches!(result, Err(ReduceIocError::Metadata)));
+        assert!(matches!(
+            journal.state(ID),
+            Err(glitch_journal::Error::Missing)
+        ));
+    }
 }
