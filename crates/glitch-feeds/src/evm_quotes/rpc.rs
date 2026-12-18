@@ -291,22 +291,7 @@ fn public_dns_addresses(addresses: Vec<SocketAddr>) -> std::io::Result<Vec<Socke
 
 fn public_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !matches!(
-                (a, b, c),
-                (0 | 10 | 127 | 224..=255, _, _)
-                    | (100, 64..=127, _)
-                    | (169, 254, _)
-                    | (172, 16..=31, _)
-                    | (192, 168, _)
-                    | (192, 0, 0 | 2)
-                    | (192, 88, 99)
-                    | (198, 18 | 19, _)
-                    | (198, 51, 100)
-                    | (203, 0, 113)
-            )
-        }
+        IpAddr::V4(ip) => glitch_collect::public_ipv4(ip),
         IpAddr::V6(ip) => {
             let [a, b, ..] = ip.segments();
             matches!(a, 0x2000..=0x3fff)
