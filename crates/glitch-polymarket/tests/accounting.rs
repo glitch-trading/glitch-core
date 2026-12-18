@@ -769,6 +769,76 @@ fn settlement_reserves_cash_across_conditions_until_final_full_redemption() {
 }
 
 #[test]
+fn settlement_replays_keep_the_ledger_clock() {
+    use glitch_polymarket::{
+        LiabilityStatus, PaperPortfolio, ProbabilityBounds, SettlementEvent, Side, settlement_entry,
+    };
+
+    let market = Market::new(spec()).unwrap();
+    let quote = book(&market, "1", 10_000, &[("0.50", "5")]);
+    let bounds = ProbabilityBounds::new(
+        market.spec().condition_id.clone(),
+        market.spec().rule_hash.clone(),
+        10_000,
+        d("0.65"),
+        d("0.90"),
+    )
+    .unwrap();
+    let empty = PaperPortfolio::new(d("3.50"), vec![], false).unwrap();
+    let (opened, entry) = settlement_entry(
+        &market,
+        &quote,
+        &bounds,
+        &empty,
+        Side::Up,
+        10_000,
+        &policy(10_000, "0"),
+    )
+    .unwrap();
+    assert!(entry.is_some());
+
+    let mut proposed = opened.clone();
+    proposed
+        .apply_settlement(&market, 300_000, SettlementEvent::Proposed)
+        .unwrap();
+    proposed
+        .apply_settlement(&market, 310_000, SettlementEvent::Proposed)
+        .unwrap();
+    assert_eq!(
+        proposed.apply_settlement(&market, 305_000, SettlementEvent::Disputed),
+        Ok(())
+    );
+    assert_eq!(
+        proposed.liabilities_at(305_000).unwrap()[0].status,
+        LiabilityStatus::Disputed
+    );
+
+    let mut redeemed = opened;
+    redeemed
+        .apply_settlement(
+            &market,
+            300_000,
+            SettlementEvent::ProtocolFinal { up_payout: d("1") },
+        )
+        .unwrap();
+    redeemed
+        .apply_settlement(&market, 301_000, SettlementEvent::Redeemed(d("2")))
+        .unwrap();
+    redeemed
+        .apply_settlement(&market, 310_000, SettlementEvent::Redeemed(d("2.00")))
+        .unwrap();
+    assert_eq!(
+        redeemed.apply_settlement(&market, 305_000, SettlementEvent::Redeemed(d("5"))),
+        Ok(())
+    );
+    assert!(redeemed.liabilities_at(330_000).unwrap().is_empty());
+    assert_eq!(
+        redeemed.apply_settlement(&market, 304_999, SettlementEvent::Redeemed(d("5"))),
+        Err(Error::Timing)
+    );
+}
+
+#[test]
 fn settlement_entry_applies_lock_charge_before_admitting_a_tranche() {
     use glitch_polymarket::{PaperPortfolio, ProbabilityBounds, Side, settlement_entry};
 

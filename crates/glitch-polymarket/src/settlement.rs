@@ -169,6 +169,9 @@ impl Position {
     fn apply(&mut self, event: SettlementEvent) -> Result<bool> {
         match (event, &self.resolution) {
             (SettlementEvent::Proposed, None) if self.status != LiabilityStatus::Disputed => {
+                if self.status == LiabilityStatus::Proposed {
+                    return Ok(false);
+                }
                 self.status = LiabilityStatus::Proposed;
             }
             (SettlementEvent::Disputed, None) => self.status = LiabilityStatus::Disputed,
@@ -203,6 +206,9 @@ impl Position {
                     || self.redeemed.is_some_and(|prior| amount < prior)
                 {
                     return Err(Error::Settlement);
+                }
+                if self.redeemed == Some(amount) {
+                    return Ok(false);
                 }
                 self.redeemed = Some(amount);
             }
