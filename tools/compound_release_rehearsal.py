@@ -77,6 +77,15 @@ FIXTURES = (
     ),
     Fixture(
         "glitch-journal",
+        "compound_recovery",
+        "compound_legs_hold_partial_success_and_never_double_a_timed_out_leg",
+        "two venue bindings / offline / BTC perpetual and up-down basket",
+        "attempt legs, halt both bindings, restart and reconcile",
+        "one leg filled with the other unknown, timeout retry, global disable and late cancellation",
+        "journal maintainer",
+    ),
+    Fixture(
+        "glitch-journal",
         "recovery",
         "kill_recovery",
         "journal / offline / perpetual intent",
