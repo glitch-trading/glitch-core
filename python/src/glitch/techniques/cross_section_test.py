@@ -239,6 +239,22 @@ def test_paper_stops_when_equity_is_exhausted() -> None:
         run_paper(rows, decisions)
 
 
+@pytest.mark.parametrize("fee_rate", [Decimal(1), Decimal(2)])
+def test_paper_stops_when_costs_exhaust_equity(fee_rate: Decimal) -> None:
+    book = (("AAA", Decimal("-0.5")), ("BBB", Decimal("0.5")))
+    rows = (Bar("AAA", GRID[0], Decimal(100)), Bar("BBB", GRID[0], Decimal(100)))
+    with pytest.raises(ValueError, match=f"equity exhausted at {GRID[0]}"):
+        paper(
+            rows,
+            (Decision(GRID[0], "rebalance", book),),
+            equity=Decimal(1000),
+            fee_rate=fee_rate,
+            slippage_rate=Decimal(0),
+            size_step=Decimal(1),
+            quote_step=Decimal(1),
+        )
+
+
 @pytest.mark.parametrize(
     ("bar", "message"),
     [
