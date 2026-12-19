@@ -8,8 +8,8 @@ fn accepts_plain_decimals_within_digit_limits() {
         ("-0.0001", true),
         ("12.34", true),
     ] {
-        let value = plain_decimal(text, 4, signed).expect(text);
-        assert_eq!(value.to_canonical_string(), text);
+        let value = plain_decimal(text, 4, signed).map(|value| value.to_canonical_string());
+        assert_eq!(value.as_deref(), Some(text));
     }
 }
 
