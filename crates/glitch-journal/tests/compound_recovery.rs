@@ -1,3 +1,4 @@
+use glitch_journal::compound::{Attempt, Cause, Event, Fill, Status};
 use glitch_journal::{Binding, Error, Intent, Journal, Market, Outcome, Side, State};
 use glitch_num::Dec;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
@@ -170,6 +171,133 @@ fn stopped_journal_can_be_inventoried_from_a_read_only_copy()
     assert_eq!(restarted.unresolved()?, [unresolved.client_id()]);
     assert!(matches!(
         restarted.record_intent(&order("fixture-next")?),
+        Err(Error::Halted)
+    ));
+    Ok(())
+}
+
+#[test]
+fn compound_legs_hold_partial_success_and_never_double_a_timed_out_leg()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let perpetual = Binding::new(Market::Hyperliquid, "testnet", "fixture-perpetual")?;
+    let outcome = Binding::new(Market::Polymarket, "fixture", "fixture-outcome")?;
+    let (perpetual_path, outcome_path) = (root.path().join("perp.db"), root.path().join("up.db"));
+    let leg = |leg, attempt, cause| Attempt {
+        run: "fixture-run",
+        version: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        plan_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        group: "fixture-basket",
+        instance: 1,
+        decision: 1,
+        leg,
+        attempt,
+        decision_ms: 100,
+        quantity_unit: if leg == "perp" { "BTC" } else { "shares" },
+        cash_unit: "USD",
+        cause,
+    };
+    let event = |sequence, state, fill| Event {
+        sequence,
+        state,
+        source_ms: 101,
+        received_ms: 102,
+        effective_ms: 101,
+        fill,
+    };
+    let order = |id, instrument, side, price, quantity, reduce_only| {
+        Intent::new(
+            id,
+            instrument,
+            side,
+            Dec::parse(price)?,
+            Dec::parse(quantity)?,
+            reduce_only,
+        )
+    };
+    let hedge = order("fixture-perp-1", "BTC", Side::Sell, "40000", "0.02", false)?;
+    let unwind = order("fixture-perp-2", "BTC", Side::Buy, "40000", "0.02", true)?;
+    let up = order("fixture-up-1", "fixture-up", Side::Buy, "0.51", "2", false)?;
+    let up_retry = order("fixture-up-2", "fixture-up", Side::Buy, "0.51", "2", false)?;
+
+    let mut left = Journal::open(&perpetual_path, &perpetual)?;
+    let mut right = Journal::open(&outcome_path, &outcome)?;
+    assert!(left.attempt(&perpetual, &leg("perp", 1, None), &hedge)?);
+    assert!(right.attempt(&outcome, &leg("up", 1, None), &up)?);
+    let fill = Fill {
+        execution: "fixture-trade-1",
+        revision: 1,
+        side: Side::Sell,
+        quantity: Dec::parse("0.02")?,
+        cash: Dec::parse("800")?,
+        fee: Dec::parse("0.36")?,
+        fee_unit: "USD",
+    };
+    assert!(left.observe(
+        &perpetual,
+        "fixture-perp-1",
+        &event(1, Status::Filled, Some(fill))
+    )?);
+    assert!(right.observe(&outcome, "fixture-up-1", &event(1, Status::Unknown, None))?);
+
+    assert!(!right.attempt(&outcome, &leg("up", 1, None), &up)?);
+    assert!(matches!(
+        right.attempt(&outcome, &leg("up", 1, None), &up_retry),
+        Err(Error::Mismatch)
+    ));
+    assert!(matches!(
+        right.attempt(
+            &outcome,
+            &leg("up", 2, Some(Cause::Replace("fixture-up-1"))),
+            &up_retry
+        ),
+        Err(Error::Unresolved)
+    ));
+    assert_eq!(right.unresolved()?, ["fixture-up-1"]);
+    assert!(left.unresolved()?.is_empty());
+
+    left.halt("fixture global disable")?;
+    right.halt("fixture global disable")?;
+    drop((left, right));
+    let mut left = Journal::open(&perpetual_path, &perpetual)?;
+    let mut right = Journal::open(&outcome_path, &outcome)?;
+    let compensate = leg("perp", 2, Some(Cause::Compensate("fixture-perp-1")));
+    assert!(matches!(
+        left.attempt(&perpetual, &compensate, &unwind),
+        Err(Error::Halted)
+    ));
+    assert!(matches!(
+        right.attempt(&outcome, &leg("up", 1, None), &up),
+        Err(Error::Halted)
+    ));
+
+    let exposure = left.confirmed("fixture-perp-1")?;
+    assert_eq!(
+        (exposure.state, exposure.side),
+        (Status::Filled, Side::Sell)
+    );
+    assert_eq!(exposure.quantity.to_canonical_string(), "0.02");
+    assert_eq!(exposure.cash.to_canonical_string(), "800");
+    assert_eq!(right.confirmed("fixture-up-1")?.state, Status::Unknown);
+    assert_eq!(right.unresolved()?, ["fixture-up-1"]);
+
+    assert!(right.observe(&outcome, "fixture-up-1", &event(2, Status::Canceled, None))?);
+    assert!(right.unresolved()?.is_empty());
+    assert_eq!(
+        right
+            .confirmed("fixture-up-1")?
+            .quantity
+            .to_canonical_string(),
+        "0"
+    );
+    for journal in [&left, &right] {
+        assert_eq!(
+            journal.halt_reason()?.as_deref(),
+            Some("fixture global disable")
+        );
+    }
+    assert!(matches!(
+        left.attempt(&perpetual, &compensate, &unwind),
         Err(Error::Halted)
     ));
     Ok(())
