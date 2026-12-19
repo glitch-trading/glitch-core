@@ -3,11 +3,11 @@ use std::{io::Read, path::Path};
 use glitch_canon::sha256_hex;
 use glitch_data::archived_series::Reason;
 use glitch_engine::carry_v1::Funding;
-use glitch_num::Dec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Failure, HOUR_MS, Unit, UsdM, decimal, read_cached, read_rows};
+use super::{Failure, HOUR_MS, Unit, UsdM, read_cached, read_rows};
+use crate::plain_decimal::plain_decimal;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,9 +82,8 @@ fn validate_funding(rows: &[FundingRow], unit: &Unit, hash: &str) -> Result<Vec<
         if !(1..=24).contains(&row.interval_hours) {
             return Err(reject(Reason::InvalidEvent));
         }
-        let rate = decimal(row.rate.strip_prefix('-').unwrap_or(&row.rate))
-            .and_then(|_| Dec::parse(&row.rate).ok())
-            .ok_or_else(|| reject(Reason::InvalidEvent))?;
+        let rate =
+            plain_decimal(&row.rate, 24, true).ok_or_else(|| reject(Reason::InvalidEvent))?;
         let hour = row.time_ms / HOUR_MS;
         if let Some((prior_hour, prior_interval)) = previous {
             if hour <= prior_hour {

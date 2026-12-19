@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{CANDLE_LIMIT, FUNDING_SLOTS, Feed, HistoryError, Window};
+use crate::plain_decimal::plain_decimal;
 
 #[derive(Debug)]
 pub struct Page {
@@ -53,20 +54,7 @@ struct FundingRow {
 }
 
 fn decimal(text: &str) -> Option<Dec> {
-    let magnitude = text.strip_prefix('-').unwrap_or(text);
-    let (whole, fractional) = magnitude.split_once('.').unwrap_or((magnitude, ""));
-    if whole.is_empty()
-        || whole.len() > 24
-        || fractional.len() > 24
-        || magnitude.ends_with('.')
-        || !whole
-            .bytes()
-            .chain(fractional.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    Dec::parse(text).ok()
+    plain_decimal(text, 24, true)
 }
 
 impl CandleRow {

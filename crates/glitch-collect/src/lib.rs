@@ -8,6 +8,7 @@ mod feed_http;
 pub mod hyperliquid_history;
 pub mod observe;
 mod pacing;
+mod plain_decimal;
 pub mod solana;
 pub mod ticks;
 mod wire;
