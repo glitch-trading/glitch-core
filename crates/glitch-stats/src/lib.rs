@@ -5,6 +5,7 @@ pub mod adaptive_trials;
 pub mod bar_drift;
 pub mod calibration;
 mod daily_hac;
+pub mod exposure;
 pub mod funding_clock;
 pub mod hour_drift;
 pub mod integrated_ofi;
