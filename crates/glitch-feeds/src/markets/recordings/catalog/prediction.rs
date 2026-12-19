@@ -351,8 +351,17 @@ fn deny_provider(pins: &[Pin]) {
     }
 }
 
-async fn poll(pins: &[Pin], fetch: impl AsyncFn(&str) -> Result<Vec<u8>>) {
+const POLL_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
+
+async fn poll(
+    pins: &[Pin],
+    fetch: impl AsyncFn(&str) -> Result<Vec<u8>>,
+    sleep: impl AsyncFn(Duration),
+) {
+    let mut delay = POLL_INTERVAL;
     loop {
+        let mut transient = 0;
         for pin in pins {
             match pin.refresh(&fetch).await {
                 Ok(snapshot) => pin.publish(snapshot),
@@ -360,17 +369,26 @@ async fn poll(pins: &[Pin], fetch: impl AsyncFn(&str) -> Result<Vec<u8>>) {
                     deny_provider(pins);
                     return;
                 }
-                Err(error) => pin.publish(Snapshot {
-                    reason: Some(if error.is::<Transient>() {
+                Err(error) => {
+                    let reason = if error.is::<Transient>() {
+                        transient += 1;
                         "provider_temporarily_unavailable"
                     } else {
                         "invalid_or_unavailable_market"
-                    }),
-                    ..Default::default()
-                }),
+                    };
+                    pin.publish(Snapshot {
+                        reason: Some(reason),
+                        ..Default::default()
+                    });
+                }
             }
         }
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        delay = if transient == pins.len() {
+            delay.saturating_mul(2).min(MAX_BACKOFF)
+        } else {
+            POLL_INTERVAL
+        };
+        sleep(delay).await;
     }
 }
 
@@ -398,7 +416,11 @@ fn start_with(
     let worker = std::thread::Builder::new()
         .name("outcome-books".into())
         .spawn(move || {
-            runtime.block_on(poll(&pins, async |url: &str| fetch(&client, url).await))
+            runtime.block_on(poll(
+                &pins,
+                async |url: &str| fetch(&client, url).await,
+                tokio::time::sleep,
+            ))
         })?;
     Ok(Some(worker))
 }
@@ -584,9 +606,12 @@ mod tests {
                 );
                 response(451, 0).await
             };
-            tokio::time::timeout(Duration::from_secs(3), poll(&pins, fetch))
+            let slept = std::cell::Cell::new(false);
+            let sleep = async |_: Duration| slept.set(true);
+            tokio::time::timeout(Duration::from_secs(3), poll(&pins, fetch, sleep))
                 .await
                 .unwrap();
+            assert!(!slept.get());
             assert_eq!(calls.get(), if retry_reason.is_some() { 2 } else { 1 });
             for pin in pins {
                 assert!(
@@ -596,6 +621,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn transient_failures_back_off_to_a_cap_and_reset_after_success() {
+        let (pin, market, _) = fixture();
+        let pins = [pin];
+        let calls = std::cell::Cell::new(0);
+        let fetch = async |_: &str| {
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                7 => Ok(market.to_string().into_bytes()),
+                10 => Err(Denied.into()),
+                _ => Err(Transient.into()),
+            }
+        };
+        let delays = std::cell::RefCell::new(Vec::new());
+        let sleep = async |delay: Duration| delays.borrow_mut().push(delay.as_secs());
+        poll(&pins, fetch, sleep).await;
+        assert_eq!(
+            delays.into_inner(),
+            [30, 60, 120, 240, 300, 300, 15, 30, 60]
+        );
+        assert_eq!(pins[0].snapshot().reason, Some("provider_unavailable"));
     }
 
     #[tokio::test]
