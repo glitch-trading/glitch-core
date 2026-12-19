@@ -53,7 +53,7 @@ pub fn valid_feed_url(url: &Url) -> bool {
         })
 }
 
-fn public_ipv4(ip: Ipv4Addr) -> bool {
+pub fn public_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     !matches!(
         (a, b, c),

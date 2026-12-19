@@ -13,7 +13,7 @@ pub mod ticks;
 mod wire;
 
 pub use client::{Network, PublicClient, RawResponse};
-pub use feed_http::{FeedClient, FeedReply, FeedValidators, valid_feed_url};
+pub use feed_http::{FeedClient, FeedReply, FeedValidators, public_ipv4, valid_feed_url};
 pub use pacing::{BudgetScope, RequestBudget};
 pub use wire::{CandleWindow, InfoRequest};
 
