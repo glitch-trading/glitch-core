@@ -22,6 +22,7 @@ pub enum GapError {
     Exceeded(Box<GapRejection>),
     Conflict,
     UnknownDecision,
+    Unverified(u64),
     Arithmetic,
     Unavailable,
 }
@@ -226,15 +227,19 @@ pub struct GapRequest {
     pub legs: Vec<Leg>,
 }
 
+// keep: `request` stays as submitted for replay checks; `legs` carries the latest revalued volatility.
 struct Reservation {
     request: GapRequest,
+    legs: Vec<Leg>,
     outcome: Result<Dec, GapError>,
     released: bool,
+    verified: bool,
 }
 
 type Ledger = BTreeMap<u64, Reservation>;
 
 // keep: Use one budget per custody account and serialize check and reserve under one lock.
+// keep: The ledger keeps every id, released or rejected, so retries replay; a budget lives for one session.
 pub struct GapBudget {
     scenario: GapScenario,
     equity: Dec,
@@ -265,7 +270,7 @@ impl GapBudget {
 
     pub fn preview(&self, request: &GapRequest, now_ms: u64) -> Result<Dec, GapError> {
         let ledger = self.ledger.lock().map_err(|_| GapError::Unavailable)?;
-        self.admit(&ledger, request, now_ms, None)
+        self.admit(&ledger, request, now_ms)
     }
 
     // keep: Record every outcome so a retry replays its original result instead of re-evaluating.
@@ -282,13 +287,15 @@ impl GapBudget {
             }
             return decision.outcome.clone().map(|_| Admission::Replay);
         }
-        let outcome = self.admit(&ledger, request, now_ms, None);
+        let outcome = self.admit(&ledger, request, now_ms);
         ledger.insert(
             id,
             Reservation {
                 request: request.clone(),
+                legs: request.legs.clone(),
                 outcome: outcome.clone(),
                 released: false,
+                verified: true,
             },
         );
         outcome.map(|_| Admission::Reserved)
@@ -305,21 +312,27 @@ impl GapBudget {
             .get(&id)
             .filter(|decision| decision.outcome.is_ok() && !decision.released)
             .ok_or(GapError::UnknownDecision)?;
-        if volatility.len() != held.request.legs.len() {
+        if volatility.len() != held.legs.len() {
             return Err(GapError::Conflict);
         }
-        let mut request = held.request.clone();
-        for (index, (leg, update)) in request.legs.iter_mut().zip(volatility).enumerate() {
+        let (request, mut legs) = (held.request.clone(), held.legs.clone());
+        for (index, (leg, update)) in legs.iter_mut().zip(volatility).enumerate() {
             match leg {
                 Leg::Linear { volatility, .. } => volatility.clone_from(update),
                 Leg::Binary { .. } if update.is_some() => return Err(GapError::InvalidLeg(index)),
                 Leg::Binary { .. } => {}
             }
         }
-        let computed = self.scenario.group_loss(&request.legs, now_ms)?;
-        let breach = self.check(&ledger, &request, &computed, Some(id));
+        let valued = self.scenario.group_loss(&legs, now_ms);
+        let breach = match &valued {
+            Ok(computed) => self.check(&ledger, &request, computed, Some(id)),
+            Err(_) => Ok(()),
+        };
         let decision = ledger.get_mut(&id).ok_or(GapError::UnknownDecision)?;
-        decision.request = request;
+        // keep: A failed revalue keeps the last hold but marks it unverified until a revalue succeeds.
+        decision.verified = valued.is_ok();
+        let computed = valued?;
+        decision.legs = legs;
         decision.outcome = Ok(computed);
         breach.map(|()| computed)
     }
@@ -334,15 +347,16 @@ impl GapBudget {
         Ok(())
     }
 
-    fn admit(
-        &self,
-        ledger: &Ledger,
-        request: &GapRequest,
-        now_ms: u64,
-        exclude: Option<u64>,
-    ) -> Result<Dec, GapError> {
+    fn admit(&self, ledger: &Ledger, request: &GapRequest, now_ms: u64) -> Result<Dec, GapError> {
+        // keep: Every hold is in the account scope, so any unverified hold blocks every increase.
+        if let Some((id, _)) = ledger
+            .iter()
+            .find(|(_, decision)| !decision.released && !decision.verified)
+        {
+            return Err(GapError::Unverified(*id));
+        }
         let computed = self.scenario.group_loss(&request.legs, now_ms)?;
-        self.check(ledger, request, &computed, exclude)?;
+        self.check(ledger, request, &computed, None)?;
         Ok(computed)
     }
 

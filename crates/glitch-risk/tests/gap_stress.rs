@@ -350,10 +350,6 @@ fn revalues_on_volatility_change_and_blocks_further_increases() {
     let held = request("s", "g", vec![perp(Side::Long, "1000", "0.02", "0.01")]);
     assert_eq!(budget.reserve(1, &held, NOW), Ok(Admission::Reserved));
 
-    assert_eq!(
-        err(budget.revalue(1, &[vol("0.03", 0)], NOW)),
-        GapError::StaleVolatility(0)
-    );
     let small = request(
         "s",
         "g",
@@ -362,6 +358,11 @@ fn revalues_on_volatility_change_and_blocks_further_increases() {
         }],
     );
     assert!(budget.preview(&small, NOW).is_ok());
+    assert_eq!(
+        err(budget.revalue(1, &[vol("0.03", 0)], NOW)),
+        GapError::StaleVolatility(0)
+    );
+    assert_eq!(err(budget.preview(&small, NOW)), GapError::Unverified(1));
 
     let rejection = exceeded(budget.revalue(1, &[vol("0.03", NOW)], NOW));
     assert_dec(rejection.computed, "110");
@@ -375,4 +376,108 @@ fn revalues_on_volatility_change_and_blocks_further_increases() {
         err(budget.revalue(9, &[vol("0.01", NOW)], NOW)),
         GapError::UnknownDecision
     );
+}
+
+#[test]
+fn an_unverified_hold_blocks_increases_until_revalued_or_released() {
+    let budget = budget("5", &[("s", "5"), ("t", "5")], &[("g", "5"), ("h", "5")]);
+    let held = request("s", "g", vec![perp(Side::Long, "1000", "0.02", "0.01")]);
+    let other = request("t", "h", vec![perp(Side::Long, "100", "0.02", "0.01")]);
+    assert_eq!(budget.reserve(1, &held, NOW), Ok(Admission::Reserved));
+
+    assert_eq!(
+        err(budget.revalue(1, &[None], NOW)),
+        GapError::MissingVolatility(0)
+    );
+    assert_eq!(err(budget.preview(&other, NOW)), GapError::Unverified(1));
+    assert_eq!(budget.reserve(2, &other, NOW), Err(GapError::Unverified(1)));
+    assert_eq!(budget.reserve(2, &other, NOW), Err(GapError::Unverified(1)));
+
+    assert_dec(budget.revalue(1, &[vol("0.02", NOW)], NOW).unwrap(), "80");
+    assert_eq!(budget.reserve(3, &other, NOW), Ok(Admission::Reserved));
+
+    assert_eq!(
+        err(budget.revalue(1, &[vol("0.02", NOW + 1)], NOW)),
+        GapError::StaleVolatility(0)
+    );
+    assert_eq!(err(budget.preview(&other, NOW)), GapError::Unverified(1));
+    budget.release(1).unwrap();
+    assert_eq!(budget.reserve(4, &other, NOW), Ok(Admission::Reserved));
+}
+
+#[test]
+fn a_retried_reservation_replays_after_revalue() {
+    let budget = budget("5", &[("s", "5")], &[("g", "5")]);
+    let held = request("s", "g", vec![perp(Side::Long, "1000", "0.02", "0.01")]);
+    assert_eq!(budget.reserve(1, &held, NOW), Ok(Admission::Reserved));
+    assert_dec(budget.revalue(1, &[vol("0.02", NOW)], NOW).unwrap(), "80");
+    assert_eq!(budget.reserve(1, &held, NOW), Ok(Admission::Replay));
+    let revalued = request(
+        "s",
+        "g",
+        vec![Leg::Linear {
+            product: Product::Perpetual,
+            side: Side::Long,
+            notional: dec("1000"),
+            stop: Some(dec("0.02")),
+            volatility: vol("0.02", NOW),
+        }],
+    );
+    assert_eq!(budget.reserve(1, &revalued, NOW), Err(GapError::Conflict));
+    let small = request(
+        "s",
+        "g",
+        vec![Leg::Binary {
+            max_loss: dec("421"),
+        }],
+    );
+    assert_dec(exceeded(budget.preview(&small, NOW)).current, "80");
+}
+
+#[test]
+fn rejects_invalid_revalues() {
+    let budget = budget("5", &[("s", "5")], &[("g", "5")]);
+    let held = request(
+        "s",
+        "g",
+        vec![
+            perp(Side::Long, "1000", "0.02", "0.01"),
+            Leg::Binary {
+                max_loss: dec("10"),
+            },
+        ],
+    );
+    assert_eq!(budget.reserve(1, &held, NOW), Ok(Admission::Reserved));
+    assert_eq!(
+        err(budget.revalue(1, &[vol("0.02", NOW), vol("0.02", NOW)], NOW)),
+        GapError::InvalidLeg(1)
+    );
+    assert!(budget.reserve(2, &held, NOW).is_ok());
+    budget.release(1).unwrap();
+    assert_eq!(
+        err(budget.revalue(1, &[vol("0.02", NOW), None], NOW)),
+        GapError::UnknownDecision
+    );
+}
+
+#[test]
+fn rejects_invalid_budgets() {
+    let limits = |strategy: &str, group: &str| GapLimits {
+        account_pct: dec("5"),
+        strategy_pct: BTreeMap::from([("s".to_string(), dec(strategy))]),
+        group_pct: BTreeMap::from([("g".to_string(), dec(group))]),
+    };
+    for equity in ["0", "-1"] {
+        assert!(matches!(
+            GapBudget::new(scenario(), dec(equity), limits("5", "5")),
+            Err(GapError::InvalidLimit)
+        ));
+    }
+    for (strategy, group) in [("0", "5"), ("100.1", "5"), ("5", "0"), ("5", "100.1")] {
+        assert!(matches!(
+            GapBudget::new(scenario(), dec("10000"), limits(strategy, group)),
+            Err(GapError::InvalidLimit)
+        ));
+    }
+    assert!(GapBudget::new(scenario(), dec("10000"), limits("100", "100")).is_ok());
 }
