@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from decimal import ROUND_DOWN, ROUND_UP, Context, Decimal, Inexact, localcontext
+from typing import ClassVar, Literal, Protocol
+
+type Factor = Literal["momentum", "volume"]
+type MissingRule = Literal["skip", "reject"]
+type Status = Literal["warmup", "rebalance", "hold", "skipped_missing", "skipped_tie", "below_minimum", "delisting"]
+type Weights = tuple[tuple[str, Decimal], ...]
+
+WEIGHT_STEP = Decimal("0.00000001")
+_TRADING: frozenset[Status] = frozenset({"rebalance", "below_minimum", "delisting"})
+
+
+class RankBar(Protocol):
+    @property
+    def instrument(self) -> str: ...
+
+    @property
+    def end_ms(self) -> int: ...
+
+    @property
+    def close(self) -> Decimal: ...
+
+    @property
+    def volume(self) -> Decimal: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Listing:
+    instrument: str
+    listed_ms: int
+    delisted_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.instrument or (self.delisted_ms is not None and self.delisted_ms <= self.listed_ms):
+            raise ValueError("listing requires an instrument and a delisting after its listing")
+
+
+@dataclass(frozen=True, slots=True)
+class Universe:
+    name: str
+    listings: tuple[Listing, ...]
+    min_names: int
+
+    def __post_init__(self) -> None:
+        names = [listing.instrument for listing in self.listings]
+        if not self.name or len(set(names)) != len(names):
+            raise ValueError("universe requires a name and unique instruments")
+        if type(self.min_names) is not int or self.min_names < 2:
+            raise ValueError("universe minimum must be at least two names")
+        if len(names) < self.min_names:
+            raise ValueError(
+                f"universe {self.name} has {len(names)} names, below its declared minimum {self.min_names}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class Params:
+    factor: Factor
+    lookback: int
+    rebalance_every: int
+    bucket: int
+    missing: MissingRule
+
+    def __post_init__(self) -> None:
+        if self.factor not in ("momentum", "volume") or self.missing not in ("skip", "reject"):
+            raise ValueError("unknown factor or missing-bar rule")
+        if any(type(value) is not int or value < 1 for value in (self.lookback, self.rebalance_every, self.bucket)):
+            raise ValueError("lookback, rebalance interval and bucket must be positive integers")
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    t_ms: int
+    status: Status
+    weights: Weights
+
+
+def decide(rows: Sequence[RankBar], universe: Universe, params: Params, grid: Sequence[int]) -> tuple[Decision, ...]:
+    if params.bucket * 2 > universe.min_names:
+        raise ValueError("universe minimum must cover both buckets")
+    if any(right <= left for left, right in zip(grid, grid[1:], strict=False)):
+        raise ValueError("decision grid must be strictly increasing")
+    bars = _index(rows, universe, set(grid))
+    listings = {listing.instrument: listing for listing in universe.listings}
+    decisions: list[Decision] = []
+    book: Weights = ()
+    for index, t_ms in enumerate(grid):
+        if index < params.lookback:
+            decisions.append(Decision(t_ms, "warmup", ()))
+            continue
+        status: Status = "hold"
+        if any(_delisted(listings[name], t_ms) for name, _ in book):
+            book, status = (), "delisting"
+        elif (index - params.lookback) % params.rebalance_every == 0:
+            window = grid[index - params.lookback : index + 1]
+            eligible = [
+                name
+                for name, listing in listings.items()
+                if listing.listed_ms <= window[0] and not _delisted(listing, t_ms)
+            ]
+            if len(eligible) < universe.min_names:
+                book, status = (), "below_minimum"
+            elif any((name, time) not in bars for name in eligible for time in window):
+                if params.missing == "reject":
+                    raise ValueError(f"eligible name missing a bar in the window ending {t_ms}")
+                status = "skipped_missing"
+            else:
+                scores = {name: _score(params.factor, [bars[name, time] for time in window]) for name in eligible}
+                ranked = _book(scores, params.bucket)
+                if ranked is None:
+                    status = "skipped_tie"
+                else:
+                    book, status = ranked, "rebalance"
+        decisions.append(Decision(t_ms, status, book))
+    return tuple(decisions)
+
+
+@dataclass(frozen=True, slots=True)
+class Trade:
+    t_ms: int
+    turnover: Decimal
+    fee: Decimal
+    slippage: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class PaperResult:
+    trades: tuple[Trade, ...]
+    equity: tuple[Decimal, ...]
+    funding_modelled: ClassVar[Literal[False]] = False
+    fills_at_signal_close: ClassVar[Literal[True]] = True
+    live_eligible: ClassVar[Literal[False]] = False
+
+
+def paper(
+    rows: Sequence[RankBar],
+    decisions: Sequence[Decision],
+    *,
+    equity: Decimal,
+    fee_rate: Decimal,
+    slippage_rate: Decimal,
+    size_step: Decimal,
+    quote_step: Decimal,
+) -> PaperResult:
+    for value in (equity, fee_rate, slippage_rate, size_step, quote_step):
+        if not value.is_finite() or value < 0:
+            raise ValueError("paper amounts must be finite and non-negative")
+    if equity == 0 or size_step == 0 or quote_step == 0:
+        raise ValueError("equity and precision steps must be positive")
+    closes: Mapping[tuple[str, int], Decimal] = {(bar.instrument, bar.end_ms): bar.close for bar in rows}
+    last: dict[str, Decimal] = {}
+    held: dict[str, Decimal] = {}
+    trades: list[Trade] = []
+    curve: list[Decimal] = []
+    with localcontext(Context(prec=60, traps=[Inexact])):
+        for decision in decisions:
+            for name in {name for name, _ in decision.weights} | held.keys():
+                price = closes.get((name, decision.t_ms))
+                if price is not None:
+                    if name in held:
+                        equity += held[name] * (price - last[name])
+                    last[name] = price
+            if equity <= 0:
+                raise ValueError(f"equity exhausted at {decision.t_ms}")
+            if decision.status in _TRADING:
+                if any(name not in last for name, _ in decision.weights):
+                    raise ValueError(f"target weight without an observed price at {decision.t_ms}")
+                target = {
+                    name: _divide(weight * equity, last[name], size_step, ROUND_DOWN)
+                    for name, weight in decision.weights
+                }
+                turnover = sum(
+                    (
+                        abs(target.get(name, Decimal(0)) - held.get(name, Decimal(0))) * last[name]
+                        for name in target.keys() | held.keys()
+                    ),
+                    Decimal(0),
+                )
+                fee = _divide(turnover * fee_rate, Decimal(1), quote_step, ROUND_UP)
+                slippage = _divide(turnover * slippage_rate, Decimal(1), quote_step, ROUND_UP)
+                equity -= fee + slippage
+                if equity <= 0:
+                    raise ValueError(f"equity exhausted at {decision.t_ms}")
+                trades.append(Trade(decision.t_ms, turnover, fee, slippage))
+                held = {name: quantity for name, quantity in target.items() if quantity}
+            curve.append(equity)
+    return PaperResult(tuple(trades), tuple(curve))
+
+
+def _index(rows: Sequence[RankBar], universe: Universe, grid: set[int]) -> dict[tuple[str, int], RankBar]:
+    listings = {listing.instrument: listing for listing in universe.listings}
+    bars: dict[tuple[str, int], RankBar] = {}
+    for bar in rows:
+        listing = listings.get(bar.instrument)
+        if listing is None:
+            raise ValueError(f"unknown instrument {bar.instrument}")
+        if bar.end_ms < listing.listed_ms or _delisted(listing, bar.end_ms):
+            raise ValueError(f"bar for {bar.instrument} at {bar.end_ms} is outside its listing")
+        if bar.end_ms not in grid:
+            raise ValueError(f"bar for {bar.instrument} at {bar.end_ms} is off the decision grid")
+        if not bar.close.is_finite() or bar.close <= 0 or not bar.volume.is_finite() or bar.volume < 0:
+            raise ValueError(f"bar for {bar.instrument} at {bar.end_ms} has an invalid close or volume")
+        if (bar.instrument, bar.end_ms) in bars:
+            raise ValueError(f"duplicate bar for {bar.instrument} at {bar.end_ms}")
+        bars[bar.instrument, bar.end_ms] = bar
+    return bars
+
+
+def _delisted(listing: Listing, t_ms: int) -> bool:
+    return listing.delisted_ms is not None and listing.delisted_ms <= t_ms
+
+
+def _score(factor: Factor, window: Sequence[RankBar]) -> Decimal:
+    with localcontext(Context(prec=60)):
+        if factor == "momentum":
+            return window[-1].close / window[0].close
+        return sum((bar.close * bar.volume for bar in window[1:]), Decimal(0))
+
+
+def _book(scores: Mapping[str, Decimal], bucket: int) -> Weights | None:
+    ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+    top_cut, bottom_cut = ranked[bucket - 1][1], ranked[-bucket][1]
+    rest_top = {score for _, score in ranked[bucket:]}
+    rest_bottom = {score for _, score in ranked[:-bucket]}
+    longs = [name for name, score in ranked[:bucket] if not (score == top_cut and top_cut in rest_top)]
+    shorts = [name for name, score in ranked[-bucket:] if not (score == bottom_cut and bottom_cut in rest_bottom)]
+    if not longs or len(longs) != len(shorts):
+        return None
+    weight = _divide(Decimal(1), Decimal(2 * len(longs)), WEIGHT_STEP, ROUND_DOWN)
+    return tuple(sorted([(name, weight) for name in longs] + [(name, -weight) for name in shorts]))
+
+
+def _divide(numerator: Decimal, denominator: Decimal, step: Decimal, rounding: str) -> Decimal:
+    with localcontext(Context(prec=60)):
+        return (numerator / denominator).quantize(step, rounding)
