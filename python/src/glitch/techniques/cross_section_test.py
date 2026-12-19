@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from random import Random
@@ -105,6 +105,39 @@ def test_boundary_ties_are_excluded_and_unequal_buckets_skip() -> None:
     )
 
 
+def test_tie_inside_both_buckets_shrinks_them_and_doubles_the_weight() -> None:
+    drift = {"AAA": 3, "BBB": 2, "CCC": 2, "DDD": 1}
+    four = universe(*(Listing(name, 0) for name in drift))
+    decision = decide(panel(drift), four, params(bucket=2), GRID)[2]
+    assert decision.status == "rebalance"
+    assert decision.weights == (("AAA", Decimal("0.5")), ("DDD", Decimal("-0.5")))
+
+
+@pytest.mark.parametrize(
+    ("build", "message"),
+    [
+        (lambda: Listing("", 0), "requires an instrument"),
+        (lambda: Listing("AAA", 5, 5), "delisting after its listing"),
+        (lambda: Universe("", tuple(Listing(name, 0) for name in NAMES), 4), "requires a name"),
+        (lambda: Universe("dup", (Listing("AAA", 0),) * 4, 4), "unique instruments"),
+        (lambda: Universe("one", tuple(Listing(name, 0) for name in NAMES), 1), "at least two"),
+        (lambda: Params("carry", 2, 2, 1, "skip"), "unknown factor"),  # type: ignore[arg-type]
+        (lambda: Params("momentum", 2, 2, 1, "fill"), "missing-bar rule"),  # type: ignore[arg-type]
+        (lambda: Params("momentum", 0, 2, 1, "skip"), "positive integers"),
+        (lambda: Params("momentum", 2, 0, 1, "skip"), "positive integers"),
+        (lambda: Params("momentum", 2, 2, 0, "skip"), "positive integers"),
+    ],
+)
+def test_invalid_declarations_reject(build: Callable[[], object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        build()
+
+
+def test_grid_must_be_strictly_increasing() -> None:
+    with pytest.raises(ValueError, match="strictly increasing"):
+        decide(panel(), universe(), params(), (*GRID[:3], GRID[2], *GRID[3:]))
+
+
 def test_universe_below_minimum_rejects_or_goes_flat() -> None:
     with pytest.raises(ValueError, match="below its declared minimum"):
         universe(Listing("AAA", 0), Listing("BBB", 0), Listing("CCC", 0))
@@ -162,19 +195,48 @@ def test_every_rebalance_pays_turnover_fees_and_slippage() -> None:
     assert first.slippage == Decimal("0.099999")
     assert result.equity[2] == Decimal(1000) - first.fee - first.slippage
     assert not result.live_eligible and not result.funding_modelled
+    assert result.fills_at_signal_close
 
 
-def test_paper_rejects_invalid_costs() -> None:
-    with pytest.raises(ValueError, match="non-negative"):
-        paper(
-            panel(),
-            (),
-            equity=Decimal(1000),
-            fee_rate=Decimal(-1),
-            slippage_rate=Decimal(0),
-            size_step=Decimal(1),
-            quote_step=Decimal(1),
-        )
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("fee_rate", Decimal(-1), "non-negative"),
+        ("equity", Decimal(0), "must be positive"),
+        ("size_step", Decimal(0), "must be positive"),
+        ("quote_step", Decimal(0), "must be positive"),
+    ],
+)
+def test_paper_rejects_invalid_amounts(field: str, value: Decimal, message: str) -> None:
+    amounts = {
+        "equity": Decimal(1000),
+        "fee_rate": Decimal(0),
+        "slippage_rate": Decimal(0),
+        "size_step": Decimal(1),
+        "quote_step": Decimal(1),
+    }
+    with pytest.raises(ValueError, match=message):
+        paper(panel(), (), **(amounts | {field: value}))
+
+
+def test_paper_rejects_a_target_without_an_observed_price() -> None:
+    rows = tuple(bar for bar in panel() if bar.instrument != "AAA")
+    target = Decision(GRID[0], "rebalance", (("AAA", Decimal("0.5")), ("EEE", Decimal("-0.5"))))
+    with pytest.raises(ValueError, match="without an observed price"):
+        run_paper(rows, (target,))
+
+
+def test_paper_stops_when_equity_is_exhausted() -> None:
+    book = (("AAA", Decimal("-0.5")), ("BBB", Decimal("0.5")))
+    rows = (
+        Bar("AAA", GRID[0], Decimal(100)),
+        Bar("BBB", GRID[0], Decimal(100)),
+        Bar("AAA", GRID[1], Decimal(1000)),
+        Bar("BBB", GRID[1], Decimal(100)),
+    )
+    decisions = (Decision(GRID[0], "rebalance", book), Decision(GRID[1], "rebalance", book))
+    with pytest.raises(ValueError, match=f"equity exhausted at {GRID[1]}"):
+        run_paper(rows, decisions)
 
 
 @pytest.mark.parametrize(
@@ -189,3 +251,10 @@ def test_paper_rejects_invalid_costs() -> None:
 def test_malformed_bars_reject(bar: Bar, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         decide((*panel(), bar), universe(), params(), GRID)
+
+
+@pytest.mark.parametrize("listing", [Listing("AAA", GRID[1]), Listing("AAA", 0, GRID[5])])
+def test_bars_outside_a_listing_reject(listing: Listing) -> None:
+    listings = (listing, *(Listing(name, 0) for name in NAMES[1:]))
+    with pytest.raises(ValueError, match="outside its listing"):
+        decide(panel(), universe(*listings), params(), GRID)

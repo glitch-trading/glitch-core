@@ -132,6 +132,7 @@ class PaperResult:
     trades: tuple[Trade, ...]
     equity: tuple[Decimal, ...]
     funding_modelled: ClassVar[Literal[False]] = False
+    fills_at_signal_close: ClassVar[Literal[True]] = True
     live_eligible: ClassVar[Literal[False]] = False
 
 
@@ -163,6 +164,8 @@ def paper(
                     if name in held:
                         equity += held[name] * (price - last[name])
                     last[name] = price
+            if equity <= 0:
+                raise ValueError(f"equity exhausted at {decision.t_ms}")
             if decision.status in _TRADING:
                 if any(name not in last for name, _ in decision.weights):
                     raise ValueError(f"target weight without an observed price at {decision.t_ms}")
@@ -180,6 +183,8 @@ def paper(
                 fee = _divide(turnover * fee_rate, Decimal(1), quote_step, ROUND_UP)
                 slippage = _divide(turnover * slippage_rate, Decimal(1), quote_step, ROUND_UP)
                 equity -= fee + slippage
+                if equity <= 0:
+                    raise ValueError(f"equity exhausted at {decision.t_ms}")
                 trades.append(Trade(decision.t_ms, turnover, fee, slippage))
                 held = {name: quantity for name, quantity in target.items() if quantity}
             curve.append(equity)
@@ -187,11 +192,14 @@ def paper(
 
 
 def _index(rows: Sequence[RankBar], universe: Universe, grid: set[int]) -> dict[tuple[str, int], RankBar]:
-    names = {listing.instrument for listing in universe.listings}
+    listings = {listing.instrument: listing for listing in universe.listings}
     bars: dict[tuple[str, int], RankBar] = {}
     for bar in rows:
-        if bar.instrument not in names:
+        listing = listings.get(bar.instrument)
+        if listing is None:
             raise ValueError(f"unknown instrument {bar.instrument}")
+        if bar.end_ms < listing.listed_ms or _delisted(listing, bar.end_ms):
+            raise ValueError(f"bar for {bar.instrument} at {bar.end_ms} is outside its listing")
         if bar.end_ms not in grid:
             raise ValueError(f"bar for {bar.instrument} at {bar.end_ms} is off the decision grid")
         if not bar.close.is_finite() or bar.close <= 0 or not bar.volume.is_finite() or bar.volume < 0:
