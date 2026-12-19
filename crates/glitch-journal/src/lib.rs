@@ -8,6 +8,7 @@ use std::path::Path;
 pub mod synthetic;
 
 pub mod compound;
+pub mod cooloff;
 
 #[cfg(test)]
 mod tests;
@@ -256,6 +257,12 @@ pub enum Error {
     Mismatch,
     #[error("opening equity disagrees with the immutable daily opening")]
     DailyOpeningConflict,
+    #[error("strategy version has no declared cool-off policy")]
+    Undeclared,
+    #[error("strategy version is in a consecutive-loss cool-off")]
+    CoolOff,
+    #[error("operator is not authorized for this cool-off action")]
+    Unauthorized,
     #[error("journal I/O failed")]
     Io(#[from] std::io::Error),
     #[error("journal database operation failed")]
@@ -381,6 +388,7 @@ impl Journal {
             _ => return Err(Error::Format),
         }
         tx.execute_batch(include_str!("compound.sql"))?;
+        tx.execute_batch(include_str!("cooloff.sql"))?;
         if binding.tracks_cumulative_fills() && version < 2 {
             tx.execute_batch(
                 "ALTER TABLE events ADD COLUMN cumulative_fill TEXT;
