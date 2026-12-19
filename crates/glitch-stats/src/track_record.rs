@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Write};
 use std::path::Path;
 
 use glitch_num::{Dec, NumError, RoundingMode};
@@ -25,6 +25,10 @@ pub enum Error {
     ResolutionConflict(String),
     #[error("resolution of {0} precedes its forecast")]
     Chronology(String),
+    #[error("track record is open in another process")]
+    Locked,
+    #[error("track record ends with an incomplete line")]
+    Torn,
     #[error("track record line {line}: {source}")]
     Malformed {
         line: usize,
@@ -158,12 +162,14 @@ impl TrackRecord {
             voided: 0,
             resolved: 0,
             brier: None,
+            reference_brier: None,
             log_loss: None,
             reliability: Vec::new(),
             shrinkage_weight: zero()?,
             proven: false,
         };
         let mut squared_error = zero()?;
+        let mut reference_squared_error = zero()?;
         let mut log_loss = 0.0;
         let mut bins = BTreeMap::<u16, (Dec, u32, u32)>::new();
         for (decision, resolution) in self.decisions.values() {
@@ -188,8 +194,12 @@ impl TrackRecord {
             };
             report.resolved += 1;
             let p = &decision.probability;
-            let error = p.checked_sub(&Dec::parse(if won { "1" } else { "0" })?)?;
+            let realized = Dec::parse(if won { "1" } else { "0" })?;
+            let error = p.checked_sub(&realized)?;
             squared_error = squared_error.checked_add(&error.checked_mul(&error)?)?;
+            let error = decision.reference.checked_sub(&realized)?;
+            reference_squared_error =
+                reference_squared_error.checked_add(&error.checked_mul(&error)?)?;
             log_loss += float_log_loss(p, won)?;
             let bin = bins
                 .entry(bin_index(p, config.bins)?)
@@ -201,6 +211,8 @@ impl TrackRecord {
         if report.resolved > 0 {
             let count = count_dec(report.resolved)?;
             report.brier = Some(squared_error.div_round(&count, SCALE, RoundingMode::Up)?);
+            report.reference_brier =
+                Some(reference_squared_error.div_round(&count, SCALE, RoundingMode::Down)?);
             report.log_loss = Some(log_loss / f64::from(report.resolved));
         }
         for (bin_index, (sum, count, wins)) in bins {
@@ -213,38 +225,46 @@ impl TrackRecord {
             });
         }
         report.proven = report.resolved >= config.min_resolved;
-        if report.proven {
+        // keep: Weight is n/(n+prior) times Brier skill, so a version that loses to its references gets none.
+        let skill = reference_squared_error.checked_sub(&squared_error)?;
+        if report.proven && skill.compare(&zero()?).is_gt() {
             let n = count_dec(report.resolved)?;
             let total = count_dec(report.resolved.saturating_add(config.prior_strength))?;
-            report.shrinkage_weight = n.div_round(&total, SCALE, RoundingMode::Down)?;
+            report.shrinkage_weight = n.checked_mul(&skill)?.div_round(
+                &total.checked_mul(&reference_squared_error)?,
+                SCALE,
+                RoundingMode::Down,
+            )?;
         }
         Ok(report)
     }
 
     pub fn correct(
         &self,
-        strategy_version: &str,
+        decision_id: &str,
         config: &Config,
-        as_of_ms: i64,
-        quote: &Quote,
+        cost: &Dec,
     ) -> Result<Correction, Error> {
-        for value in [&quote.probability, &quote.reference, &quote.cost] {
-            probability(value)?;
-        }
-        let report = self.report(strategy_version, config, as_of_ms)?;
+        probability(cost)?;
+        let (decision, _) = self
+            .decisions
+            .get(decision_id)
+            .ok_or_else(|| Error::UnknownDecision(decision_id.to_owned()))?;
+        let report = self.report(&decision.strategy_version, config, decision.forecast_at_ms)?;
         let weight = report.shrinkage_weight;
         let zero = zero()?;
-        let deviation = quote.probability.checked_sub(&quote.reference)?;
-        let shrunk = quote.reference.checked_add(&weight.mul_round(
+        let p = &decision.probability;
+        let deviation = p.checked_sub(&decision.reference)?;
+        let shrunk = decision.reference.checked_add(&weight.mul_round(
             &deviation,
             SCALE,
             RoundingMode::Floor,
         )?)?;
-        let humble = max(shrunk.checked_sub(&config.humility_margin)?, zero);
-        let raw_edge = max(quote.probability.checked_sub(&quote.cost)?, zero);
-        // keep: The correction only shrinks the raw edge, and an unproven version has none.
+        // keep: The margin applies below both p and its shrunk value, so the edge never exceeds the raw edge.
+        let humble = max(min(shrunk, *p).checked_sub(&config.humility_margin)?, zero);
+        let raw_edge = max(p.checked_sub(cost)?, zero);
         let edge = if report.proven {
-            min(max(humble.checked_sub(&quote.cost)?, zero), raw_edge)
+            max(humble.checked_sub(cost)?, zero)
         } else {
             zero
         };
@@ -283,13 +303,6 @@ impl Config {
             bins,
         })
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct Quote {
-    pub probability: Dec,
-    pub reference: Dec,
-    pub cost: Dec,
 }
 
 #[derive(Clone, Debug)]
@@ -335,6 +348,7 @@ pub struct Report {
     pub voided: u32,
     pub resolved: u32,
     pub brier: Option<Dec>,
+    pub reference_brier: Option<Dec>,
     #[allow(clippy::disallowed_types)]
     pub log_loss: Option<f64>,
     pub reliability: Vec<ReliabilityBin>,
@@ -344,6 +358,7 @@ pub struct Report {
 
 pub struct Journal {
     file: File,
+    len: u64,
     record: TrackRecord,
 }
 
@@ -354,15 +369,26 @@ impl Journal {
             .append(true)
             .create(true)
             .open(path)?;
+        // keep: The advisory lock lives as long as the handle, so one writer owns the journal.
+        file.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => Error::Locked,
+            TryLockError::Error(error) => error.into(),
+        })?;
+        let mut text = String::new();
+        (&file).read_to_string(&mut text)?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(Error::Torn);
+        }
         let mut record = TrackRecord::default();
-        for (index, line) in BufReader::new(&file).lines().enumerate() {
-            let event = serde_json::from_str(&line?).map_err(|source| Error::Malformed {
+        for (index, line) in text.lines().enumerate() {
+            let event = serde_json::from_str(line).map_err(|source| Error::Malformed {
                 line: index + 1,
                 source,
             })?;
             record.apply(&event)?;
         }
-        Ok(Self { file, record })
+        let len = u64::try_from(text.len()).map_err(|_| Error::Torn)?;
+        Ok(Self { file, len, record })
     }
 
     pub fn append(&mut self, event: &Event) -> Result<Applied, Error> {
@@ -373,8 +399,11 @@ impl Journal {
         }
         let mut line = serde_json::to_vec(event)?;
         line.push(b'\n');
+        // keep: Dropping any torn tail first keeps a failed write from landing mid-file.
+        self.file.set_len(self.len)?;
         self.file.write_all(&line)?;
         self.file.sync_data()?;
+        self.len += u64::try_from(line.len()).map_err(|_| Error::Torn)?;
         self.record = staged;
         Ok(Applied::Recorded)
     }

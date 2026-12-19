@@ -7,7 +7,7 @@
 
 use glitch_num::Dec;
 use glitch_stats::track_record::{
-    Applied, Config, DEFAULT_MIN_RESOLVED, Decision, Error, Event, Journal, Outcome, Quote,
+    Applied, Config, Correction, DEFAULT_MIN_RESOLVED, Decision, Error, Event, Journal, Outcome,
     ReferenceKind, Resolution, TrackRecord,
 };
 
@@ -70,12 +70,28 @@ fn record(events: &[Event]) -> TrackRecord {
     record
 }
 
-fn quote(probability: &str, reference: &str, cost: &str) -> Quote {
-    Quote {
+fn forecast(id: usize, probability: &str, reference: &str) -> Event {
+    Event::Decision(Decision {
+        decision_id: format!("decision-{id}"),
+        strategy_version: VERSION.to_owned(),
+        forecast_at_ms: 10_000 + id as i64,
         probability: dec(probability),
+        reference_kind: ReferenceKind::MarketPrice,
         reference: dec(reference),
-        cost: dec(cost),
-    }
+    })
+}
+
+fn correct(
+    record: &mut TrackRecord,
+    id: usize,
+    probability: &str,
+    reference: &str,
+    cost: &str,
+) -> Correction {
+    record.apply(&forecast(id, probability, reference)).unwrap();
+    record
+        .correct(&format!("decision-{id}"), &config(), &dec(cost))
+        .unwrap()
 }
 
 #[test]
@@ -93,6 +109,10 @@ fn known_frequencies_reproduce_scores_and_shrinkage() {
     );
     assert!(report.proven);
     assert_eq!(text(&report.brier.unwrap()), "0.185000000000000000");
+    assert_eq!(
+        text(&report.reference_brier.unwrap()),
+        "0.250000000000000000"
+    );
     let expected_log_loss =
         -(8.0 * 0.8_f64.ln() + 2.0 * 0.2_f64.ln() + 3.0 * 0.3_f64.ln() + 7.0 * 0.7_f64.ln()) / 20.0;
     assert!((report.log_loss.unwrap() - expected_log_loss).abs() < 1e-12);
@@ -125,16 +145,15 @@ fn known_frequencies_reproduce_scores_and_shrinkage() {
             ),
         ]
     );
-    assert_eq!(text(&report.shrinkage_weight), "0.500000000000000000");
+    assert_eq!(text(&report.shrinkage_weight), "0.130000000000000000");
 
-    let correction = record
-        .correct(VERSION, &config(), 10_000, &quote("0.7", "0.5", "0.5"))
-        .unwrap();
-    assert_eq!(text(&correction.probability), "0.580000000000000000");
+    let mut record = record;
+    let correction = correct(&mut record, 200, "0.7", "0.5", "0.5");
+    assert_eq!(text(&correction.probability), "0.506000000000000000");
     assert_eq!(text(&correction.raw_edge), "0.2");
-    assert_eq!(text(&correction.edge), "0.080000000000000000");
-    assert_eq!(text(&correction.cap_size(&dec("100"), 0).unwrap()), "40");
-    assert_eq!(text(&correction.cap_size(&dec("3"), -2).unwrap()), "1.20");
+    assert_eq!(text(&correction.edge), "0.006000000000000000");
+    assert_eq!(text(&correction.cap_size(&dec("100"), 0).unwrap()), "3");
+    assert_eq!(text(&correction.cap_size(&dec("3"), -2).unwrap()), "0.09");
 }
 
 #[test]
@@ -146,7 +165,48 @@ fn weight_grows_with_resolved_count() {
     }
     let report = record(&events).report(VERSION, &config(), 10_000).unwrap();
     assert_eq!(report.resolved, 60);
-    assert_eq!(text(&report.shrinkage_weight), "0.750000000000000000");
+    assert_eq!(text(&report.shrinkage_weight), "0.245000000000000000");
+}
+
+#[test]
+fn a_version_worse_than_its_references_has_no_edge() {
+    let mut events = Vec::new();
+    for id in 0..60 {
+        events.push(decision(id, "0.9"));
+        events.push(resolution(id, Outcome::No));
+    }
+    let mut record = record(&events);
+    let report = record.report(VERSION, &config(), 10_000).unwrap();
+    assert!(report.proven);
+    assert_eq!(text(&report.brier.unwrap()), "0.810000000000000000");
+    assert_eq!(text(&report.shrinkage_weight), "0");
+    let correction = correct(&mut record, 200, "0.9", "0.5", "0.5");
+    assert_eq!(text(&correction.raw_edge), "0.4");
+    assert_eq!(text(&correction.edge), "0");
+    assert_eq!(text(&correction.cap_size(&dec("100"), 0).unwrap()), "0");
+}
+
+#[test]
+fn correction_reads_the_journaled_reference_at_forecast_time() {
+    let mut record = record(&fixture(20));
+    assert!(matches!(
+        record.correct("decision-404", &config(), &dec("0.5")),
+        Err(Error::UnknownDecision(_))
+    ));
+    let own = correct(&mut record, 200, "0.9", "0.9", "0.5");
+    assert_eq!(text(&own.probability), "0.880000000000000000");
+    let market = correct(&mut record, 201, "0.9", "0.5", "0.5");
+    assert_eq!(text(&market.probability), "0.532000000000000000");
+    let mut early = forecast(202, "0.9", "0.5");
+    if let Event::Decision(decision) = &mut early {
+        decision.forecast_at_ms = 1_018;
+    }
+    record.apply(&early).unwrap();
+    let unproven = record
+        .correct("decision-202", &config(), &dec("0.5"))
+        .unwrap();
+    assert_eq!(text(&unproven.shrinkage_weight), "0");
+    assert_eq!(text(&unproven.edge), "0");
 }
 
 #[test]
@@ -154,14 +214,12 @@ fn below_minimum_and_voided_markets_leave_edge_at_zero() {
     let mut events = fixture(19);
     events.push(decision(102, "0.8"));
     events.push(resolution(102, Outcome::Void));
-    let record = record(&events);
+    let mut record = record(&events);
     let report = record.report(VERSION, &config(), 10_000).unwrap();
     assert_eq!((report.resolved, report.voided), (19, 2));
     assert!(!report.proven);
     assert_eq!(text(&report.shrinkage_weight), "0");
-    let correction = record
-        .correct(VERSION, &config(), 10_000, &quote("0.9", "0.7", "0.5"))
-        .unwrap();
+    let correction = correct(&mut record, 200, "0.9", "0.7", "0.5");
     assert_eq!(text(&correction.raw_edge), "0.4");
     assert_eq!(text(&correction.edge), "0");
     assert_eq!(text(&correction.cap_size(&dec("100"), 0).unwrap()), "0");
@@ -180,22 +238,19 @@ fn resolutions_after_the_decision_time_do_not_count() {
 
 #[test]
 fn correction_never_increases_edge_or_size() {
-    let record = record(&fixture(20));
-    let correction = record
-        .correct(VERSION, &config(), 10_000, &quote("0.4", "0.5", "0.3"))
-        .unwrap();
+    let mut record = record(&fixture(20));
+    let correction = correct(&mut record, 200, "0.4", "0.6", "0.3");
+    assert_eq!(text(&correction.probability), "0.38");
     assert_eq!(text(&correction.raw_edge), "0.1");
-    assert_eq!(text(&correction.edge), "0.1");
-    assert_eq!(text(&correction.cap_size(&dec("7"), 0).unwrap()), "7");
-    for (p, reference, cost) in [
+    assert_eq!(text(&correction.edge), "0.08");
+    assert_eq!(text(&correction.cap_size(&dec("7"), 0).unwrap()), "5");
+    for (id, (p, reference, cost)) in (201..).zip([
         ("0.4", "0.5", "0.6"),
         ("1", "0", "0"),
         ("0", "1", "0"),
         ("0.55", "0.5", "0.5"),
-    ] {
-        let correction = record
-            .correct(VERSION, &config(), 10_000, &quote(p, reference, cost))
-            .unwrap();
+    ]) {
+        let correction = correct(&mut record, id, p, reference, cost);
         assert!(correction.edge.compare(&correction.raw_edge).is_le());
         assert!(correction.edge.compare(&dec("0")).is_ge());
         let size = correction.cap_size(&dec("12.345"), -2).unwrap();
@@ -247,7 +302,7 @@ fn restart_and_duplicate_resolution_leave_the_record_unchanged() {
         .report(VERSION, &config(), 10_000)
         .unwrap();
     assert_eq!(text(&report.brier.unwrap()), "0.185000000000000000");
-    assert_eq!(text(&report.shrinkage_weight), "0.500000000000000000");
+    assert_eq!(text(&report.shrinkage_weight), "0.130000000000000000");
 
     let doubled = directory.path().join("doubled.jsonl");
     std::fs::write(&doubled, [bytes.clone(), bytes].concat()).unwrap();
@@ -273,15 +328,30 @@ fn rejects_invalid_events_and_configs() {
     });
     assert!(matches!(record.apply(&early), Err(Error::Chronology(_))));
     assert!(matches!(
-        record.correct(VERSION, &config(), 10, &quote("0.6", "0.5", "-0.1")),
+        record.correct("decision-1", &config(), &dec("-0.1")),
         Err(Error::Probability)
     ));
+    for (decision_id, strategy_version) in [("", VERSION), ("decision-2", "")] {
+        let unnamed = Event::Decision(Decision {
+            decision_id: decision_id.to_owned(),
+            strategy_version: strategy_version.to_owned(),
+            forecast_at_ms: 2,
+            probability: dec("0.6"),
+            reference_kind: ReferenceKind::BaseRate,
+            reference: dec("0.5"),
+        });
+        assert!(matches!(record.apply(&unnamed), Err(Error::Identity)));
+    }
     assert!(matches!(
         Config::new(0, 20, dec("0"), 10),
         Err(Error::Config)
     ));
     assert!(matches!(
         Config::new(20, 0, dec("0"), 10),
+        Err(Error::Config)
+    ));
+    assert!(matches!(
+        Config::new(20, 20, dec("0"), 0),
         Err(Error::Config)
     ));
     assert!(matches!(
@@ -305,8 +375,29 @@ fn rejects_invalid_events_and_configs() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("torn.jsonl");
     std::fs::write(&path, format!("{valid}\n{{\"event\":\"resol")).unwrap();
+    assert!(matches!(Journal::open(&path), Err(Error::Torn)));
+    std::fs::write(&path, format!("{valid}\n{{\"event\":\"resol\n")).unwrap();
     assert!(matches!(
         Journal::open(&path),
         Err(Error::Malformed { line: 2, .. })
     ));
+}
+
+#[test]
+fn journal_has_one_writer_and_drops_a_torn_tail() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("track-record.jsonl");
+    let mut journal = Journal::open(&path).unwrap();
+    assert!(matches!(Journal::open(&path), Err(Error::Locked)));
+    journal.append(&decision(1, "0.6")).unwrap();
+    let mut torn = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut torn, b"{\"event\":\"resol").unwrap();
+    drop(torn);
+    journal.append(&resolution(1, Outcome::Yes)).unwrap();
+    let expected = journal.record().clone();
+    drop(journal);
+    assert_eq!(Journal::open(&path).unwrap().record(), &expected);
 }
