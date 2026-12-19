@@ -129,7 +129,7 @@ pub(super) fn reference_opens(
             .and_then(|(start, end)| Window::new(&archive.source, start, end).ok())
             .ok_or("invalid_reference_window")?;
         inspection
-            .read(&window, at_ms)
+            .read_development(&window, at_ms)
             .map_err(|_| "reference_access_denied")?;
         let open_ms = bars
             .map(|bar| gate.time(bar).ok())
@@ -249,4 +249,39 @@ pub(super) fn report(
         "holdout": sample(holdout, holdout_opens, &level, end_ms(gate.development_bars())),
         "walk_forward_windows": sub_periods,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn archive_load_rejects_tampered_short_and_nonpositive_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reference.json");
+        let reason = |bytes: &[u8], digest: Option<&str>| {
+            fs::write(&path, bytes).unwrap();
+            load(&path, digest.unwrap_or(&sha256_hex(bytes)), &[1, 2]).unwrap_err()
+        };
+        let valid = br#"[{"open_ms":1,"open":"1"},{"open_ms":2,"open":"2"}]"#;
+        assert_eq!(
+            reason(valid, Some(&"0".repeat(64))),
+            "reference_archive_hash_mismatch"
+        );
+        assert_eq!(
+            reason(br#"[{"open_ms":1,"open":"1"}]"#, None),
+            "invalid_reference_archive_length"
+        );
+        for open in ["0", "-1", "x"] {
+            let bytes = format!(r#"[{{"open_ms":1,"open":"1"}},{{"open_ms":2,"open":"{open}"}}]"#);
+            assert_eq!(
+                reason(bytes.as_bytes(), None),
+                "invalid_reference_archive_price"
+            );
+        }
+        fs::write(&path, valid).unwrap();
+        assert_eq!(load(&path, &sha256_hex(valid), &[1, 2]).unwrap().len(), 2);
+    }
 }

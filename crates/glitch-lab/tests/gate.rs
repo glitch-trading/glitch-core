@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 use glitch_canon::sha256_hex;
 use glitch_lab::viewer::funnel_html;
 use glitch_lab::{
-    evidence::{Idea, InspectionLedger},
+    evidence::{Access, Idea, InspectionLedger, Window},
     gate,
     study::StudyDeclaration,
 };
@@ -675,6 +675,36 @@ fn misaligned_reference_archive_is_reported_unavailable() {
         );
     }
     assert_eq!(result["diagnostics"]["walk_forward_windows"], Value::Null);
+}
+
+#[test]
+fn unsealed_reference_holdout_is_denied_without_consuming_it() {
+    let root = tempfile::tempdir().unwrap();
+    let window = Window::new("synthetic-reference", 1280, 1400).unwrap();
+    let mut inspection =
+        InspectionLedger::open(&root.path().join("registry.sqlite3"), "owner").unwrap();
+    inspection.seal(&window, 0).unwrap();
+    inspection.unseal(&window, "owner", 0).unwrap();
+    let result = run_with_options(
+        root.path(),
+        42,
+        Strategy::PersistentEdge,
+        false,
+        false,
+        (
+            "0",
+            1038,
+            ARCHIVE_DIAGNOSTICS,
+            Some(|traded, first_bar| scaled_reference(traded, first_bar, 2, 0)),
+        ),
+    );
+    let report = &result["diagnostics"];
+    assert!(report["development"]["regression"]["beta"].is_number());
+    assert_eq!(
+        report["holdout"]["unavailable_reason"],
+        "reference_access_denied"
+    );
+    assert_eq!(inspection.read(&window, 5).unwrap(), Access::Holdout);
 }
 
 #[test]
