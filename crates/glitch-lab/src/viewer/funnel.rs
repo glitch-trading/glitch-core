@@ -334,10 +334,14 @@ fn render_diagnostics(rows: &mut String, report: &serde_json::Value) -> std::fmt
     };
     write!(
         rows,
-        "<p>Reference {} · Expected shortfall level {}</p><table><thead><tr><th>Sample</th>\
+        "<p>Reference {}{} · Expected shortfall level {}</p><table><thead><tr><th>Sample</th>\
          <th>Net</th><th>Beta</th><th>Alpha per bar</th><th>Max drawdown</th>\
          <th>Underwater bars</th><th>Worst month</th><th>Expected shortfall</th></tr></thead><tbody>",
         cell(&report["reference"]),
+        report
+            .pointer("/reference_archive/source")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(String::new, |source| format!(" ({})", html_text(source))),
         cell(&report["expected_shortfall_level"])
     )?;
     for (label, key) in [("Development", "development"), ("Holdout", "holdout")] {
