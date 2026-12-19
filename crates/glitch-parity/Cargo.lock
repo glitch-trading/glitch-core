@@ -276,6 +276,7 @@ dependencies = [
  "glitch-num",
  "rand_chacha",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
