@@ -45,6 +45,7 @@ fn linear(product: Product, side: Side, notional: &str, stop: Option<&str>, sigm
         notional: dec(notional),
         stop: stop.map(dec),
         volatility: vol(sigma, NOW - 60_000),
+        max_loss: None,
     }
 }
 
@@ -113,6 +114,7 @@ fn computes_gap_loss_for_each_leg_kind() {
                 notional: dec("1000"),
                 stop: None,
                 volatility: None,
+                max_loss: None,
             },
             "1000",
         ),
@@ -135,6 +137,72 @@ fn computes_gap_loss_for_each_leg_kind() {
             .unwrap(),
         "0.100000000000000000000001",
     );
+}
+
+fn capped(side: Side, stop: Option<&str>, volatility: Option<Volatility>, cap: &str) -> Leg {
+    Leg::Linear {
+        product: Product::Perpetual,
+        side,
+        notional: dec("1000"),
+        stop: stop.map(dec),
+        volatility,
+        max_loss: Some(dec(cap)),
+    }
+}
+
+#[test]
+fn a_declared_cap_bounds_the_leg_but_never_waives_the_stop_inputs() {
+    let scenario = scenario();
+    let fresh = || vol("0.3", NOW - 60_000);
+    for (leg, expected) in [
+        (capped(Side::Short, None, None, "200"), "200"),
+        (capped(Side::Long, None, None, "1500"), "1000"),
+        (capped(Side::Short, Some("0.5"), fresh(), "300"), "300"),
+        (capped(Side::Short, Some("0.5"), fresh(), "1400"), "1400"),
+        (
+            capped(Side::Short, Some("0.02"), vol("0.01", NOW), "2000"),
+            "50",
+        ),
+    ] {
+        assert_dec(scenario.group_loss(&[leg], NOW).unwrap(), expected);
+    }
+    for (leg, error) in [
+        (
+            capped(Side::Long, Some("0.02"), None, "10"),
+            GapError::MissingVolatility(0),
+        ),
+        (
+            capped(Side::Long, Some("0.02"), vol("0.01", 0), "10"),
+            GapError::StaleVolatility(0),
+        ),
+        (capped(Side::Long, None, None, "0"), GapError::InvalidLeg(0)),
+        (
+            capped(Side::Long, None, None, "-1"),
+            GapError::InvalidLeg(0),
+        ),
+    ] {
+        assert_eq!(err(scenario.group_loss(&[leg], NOW)), error);
+    }
+
+    let budget = budget("5", &[("s", "5")], &[("g", "5")]);
+    let uncapped = request(
+        "s",
+        "g",
+        vec![linear(
+            Product::Perpetual,
+            Side::Short,
+            "1000",
+            None,
+            "0.01",
+        )],
+    );
+    let rejection = exceeded(budget.reserve(1, &uncapped, NOW));
+    assert_dec(rejection.computed, "1000");
+    assert_dec(rejection.limit, "500");
+    let within = request("s", "g", vec![capped(Side::Short, None, None, "500")]);
+    assert_eq!(budget.reserve(2, &within, NOW), Ok(Admission::Reserved));
+    let changed = request("s", "g", vec![capped(Side::Short, None, None, "400")]);
+    assert_eq!(budget.reserve(2, &changed, NOW), Err(GapError::Conflict));
 }
 
 #[test]
@@ -189,6 +257,7 @@ fn stale_or_missing_volatility_fails_closed() {
         notional: dec("1000"),
         stop: Some(dec("0.02")),
         volatility,
+        max_loss: None,
     };
     let other_estimator = Some(Volatility {
         sigma: dec("0.01"),
@@ -421,6 +490,7 @@ fn a_retried_reservation_replays_after_revalue() {
             notional: dec("1000"),
             stop: Some(dec("0.02")),
             volatility: vol("0.02", NOW),
+            max_loss: None,
         }],
     );
     assert_eq!(budget.reserve(1, &revalued, NOW), Err(GapError::Conflict));

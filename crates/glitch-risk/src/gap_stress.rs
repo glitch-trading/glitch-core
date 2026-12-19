@@ -122,6 +122,10 @@ pub enum Product {
 }
 
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived request input; boxing would only add indirection"
+)]
 pub enum Leg {
     Linear {
         product: Product,
@@ -129,6 +133,7 @@ pub enum Leg {
         notional: Dec,
         stop: Option<Dec>,
         volatility: Option<Volatility>,
+        max_loss: Option<Dec>,
     },
     Binary {
         max_loss: Dec,
@@ -164,33 +169,49 @@ impl GapScenario {
                 notional,
                 stop,
                 volatility,
+                max_loss,
             } => {
                 if !notional.compare(&zero).is_gt()
                     || (*product == Product::Spot && *side == Side::Short)
+                    || max_loss.is_some_and(|cap| !cap.compare(&zero).is_gt())
                 {
                     return Err(invalid);
                 }
                 let full = notional.quantize(QUANTUM, RoundingMode::Ceiling)?;
                 // keep: Measure an unstopped leg at full notional; never assume a stop that was not declared.
-                let Some(stop) = stop else {
-                    return Ok(full);
+                let mut loss = match stop {
+                    None => full,
+                    Some(stop) => self.stopped_loss(index, notional, stop, volatility, now_ms)?,
                 };
-                if !stop.compare(&zero).is_gt() || !stop.compare(&Dec::parse("1")?).is_lt() {
-                    return Err(invalid);
+                // keep: A declared cap only lowers the result after the stop inputs pass, so it never waives volatility checks.
+                let caps = [(*side == Side::Long).then_some(full), *max_loss];
+                for cap in caps.into_iter().flatten() {
+                    let cap = cap.quantize(QUANTUM, RoundingMode::Ceiling)?;
+                    if loss.compare(&cap).is_gt() {
+                        loss = cap;
+                    }
                 }
-                let sigma = self.fresh_sigma(index, volatility.as_ref(), now_ms)?;
-                let gap = self
-                    .gap_sigmas
-                    .mul_round(&sigma, QUANTUM, RoundingMode::Ceiling)?;
-                let loss =
-                    notional.mul_round(&stop.checked_add(&gap)?, QUANTUM, RoundingMode::Ceiling)?;
-                Ok(if *side == Side::Long && loss.compare(&full).is_gt() {
-                    full
-                } else {
-                    loss
-                })
+                Ok(loss)
             }
         }
+    }
+
+    fn stopped_loss(
+        &self,
+        index: usize,
+        notional: &Dec,
+        stop: &Dec,
+        volatility: &Option<Volatility>,
+        now_ms: u64,
+    ) -> Result<Dec, GapError> {
+        if !stop.compare(&zero()?).is_gt() || !stop.compare(&Dec::parse("1")?).is_lt() {
+            return Err(GapError::InvalidLeg(index));
+        }
+        let sigma = self.fresh_sigma(index, volatility.as_ref(), now_ms)?;
+        let gap = self
+            .gap_sigmas
+            .mul_round(&sigma, QUANTUM, RoundingMode::Ceiling)?;
+        Ok(notional.mul_round(&stop.checked_add(&gap)?, QUANTUM, RoundingMode::Ceiling)?)
     }
 
     fn fresh_sigma(
@@ -436,6 +457,7 @@ fn same_request(first: &GapRequest, second: &GapRequest) -> bool {
                     notional,
                     stop,
                     volatility,
+                    max_loss,
                 },
                 Leg::Linear {
                     product: other_product,
@@ -443,12 +465,14 @@ fn same_request(first: &GapRequest, second: &GapRequest) -> bool {
                     notional: other_notional,
                     stop: other_stop,
                     volatility: other_volatility,
+                    max_loss: other_max_loss,
                 },
             ) => {
                 product == other_product
                     && side == other_side
                     && same(notional, other_notional)
                     && same_option(stop, other_stop)
+                    && same_option(max_loss, other_max_loss)
                     && same_option(
                         &volatility.as_ref().map(|v| v.sigma),
                         &other_volatility.as_ref().map(|v| v.sigma),
