@@ -187,6 +187,27 @@ fn check_revocation<'a>(
             },
             ..action
         },
+        Action {
+            review: Review {
+                source: [9; 32],
+                ..review
+            },
+            ..action
+        },
+        Action {
+            review: Review {
+                limits: [9; 32],
+                ..review
+            },
+            ..action
+        },
+        Action {
+            review: Review {
+                revision: 0,
+                ..review
+            },
+            ..action
+        },
     ] {
         assert!(matches!(
             control.authorize(&outside, Some(&preview_for(&outside)), 10, 20),
