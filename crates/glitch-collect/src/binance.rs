@@ -12,7 +12,7 @@ use glitch_num::Dec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{BudgetScope, Error, PublicClient, client::RawResponse};
+use crate::{BudgetScope, Error, PublicClient, client::RawResponse, plain_decimal::plain_decimal};
 
 pub mod depth;
 mod funding;
@@ -407,19 +407,7 @@ struct Candle {
 }
 
 fn decimal(text: &str) -> Option<Dec> {
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-    if whole.is_empty()
-        || whole.len() > 24
-        || fraction.len() > 24
-        || text.ends_with('.')
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    Dec::parse(text).ok()
+    plain_decimal(text, 24, false)
 }
 
 fn candle(fields: &[&str], unit: u64, step: u64, mark: bool) -> Result<Candle, Reason> {
