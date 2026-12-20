@@ -768,3 +768,81 @@ fn reference_archive_declaration_and_paths_must_match() {
         "a rejected run must not reserve a trial"
     );
 }
+
+#[test]
+fn returns_units_make_reference_beta_scale_free() {
+    let returns = format!("{ARCHIVE_DIAGNOSTICS}regression_units = \"returns\"\n");
+    let fits = |scaled: ReferenceArchive, diagnostics: &str| {
+        let root = tempfile::tempdir().unwrap();
+        let result = run_with_options(
+            root.path(),
+            42,
+            Strategy::PersistentEdge,
+            false,
+            false,
+            ("0", 1038, diagnostics, Some(scaled)),
+        );
+        let html = funnel_html(&root.path().join("registry.sqlite3")).unwrap();
+        (result, html)
+    };
+    let double: ReferenceArchive = |traded, first_bar| scaled_reference(traded, first_bar, 2, 0);
+    let triple: ReferenceArchive = |traded, first_bar| scaled_reference(traded, first_bar, 3, 0);
+    let (prices, _) = fits(triple, ARCHIVE_DIAGNOSTICS);
+    let (doubled, html) = fits(double, &returns);
+    let (tripled, _) = fits(triple, &returns);
+    assert_eq!(prices["diagnostics"]["regression_units"], "price_moves");
+    assert_eq!(doubled["diagnostics"]["regression_units"], "returns");
+    assert_eq!(doubled["gates"], prices["gates"]);
+    assert_eq!(doubled["status"], prices["status"]);
+    assert_eq!(doubled["live_eligible"], false);
+    assert!(html.contains("Expected shortfall level 0.05 · Regression units returns"));
+    for sample in ["development", "holdout"] {
+        let price_beta = prices["diagnostics"][sample]["regression"]["beta"]
+            .as_f64()
+            .unwrap();
+        assert!((price_beta - 1.0 / 3.0).abs() < 1e-9, "{price_beta}");
+        let fit = &doubled["diagnostics"][sample]["regression"];
+        let other = &tripled["diagnostics"][sample]["regression"];
+        for key in ["beta", "alpha", "beta_t", "alpha_t"] {
+            let (left, right) = (fit[key].as_f64().unwrap(), other[key].as_f64().unwrap());
+            assert!(
+                (left - right).abs() <= 1e-9 * left.abs(),
+                "{key}: {fit} {other}"
+            );
+        }
+        assert!((fit["beta"].as_f64().unwrap() - 1.0).abs() < 0.05, "{fit}");
+        assert!(
+            fit["alpha"].as_f64().unwrap() < 0.0,
+            "costs make alpha negative: {fit}"
+        );
+    }
+    let windows = doubled["diagnostics"]["walk_forward_windows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(windows.len(), 6);
+    assert!(
+        windows
+            .iter()
+            .all(|window| window["regression"]["beta"].is_number())
+    );
+}
+
+#[test]
+fn regression_units_are_strict_and_absent_from_archived_declarations() {
+    let root = tempfile::tempdir().unwrap();
+    let plain = study("plain", b"[]", b"[]", "0", 1038, DIAGNOSTICS);
+    assert!(!plain.canonical_json().contains("regression_units"));
+    let returns = format!("{DIAGNOSTICS}regression_units = \"returns\"\n");
+    let declared = study("returns", b"[]", b"[]", "0", 1038, &returns);
+    assert!(
+        declared
+            .canonical_json()
+            .contains("\"regression_units\":\"returns\"")
+    );
+    gate::freeze(&declared, &ArtifactStore::new(root.path())).unwrap();
+    for units in ["percent", "Returns", ""] {
+        let invalid = format!("{DIAGNOSTICS}regression_units = \"{units}\"\n");
+        let toml = study_toml("bad", b"[]", b"[]", "0", 1038, &invalid);
+        assert!(StudyDeclaration::from_toml(&toml).is_err(), "{units}");
+    }
+}

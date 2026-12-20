@@ -16,6 +16,13 @@ enum Reference {
     DeclaredArchive,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Units {
+    PriceMoves,
+    Returns,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Archive {
@@ -31,6 +38,8 @@ pub(crate) struct Declaration {
     expected_shortfall_level: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive: Option<Archive>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    regression_units: Option<Units>,
 }
 
 #[derive(Deserialize)]
@@ -104,10 +113,7 @@ pub(super) fn reference_opens(
     at_ms: i64,
 ) -> (Opens, Opens) {
     let traded = |replay: &Result<Replay, &'static str>| -> Opens {
-        replay
-            .as_ref()
-            .map(|replay| replay.prices.iter().map(|(open, _)| *open).collect())
-            .map_err(|reason| *reason)
+        replay.as_ref().map(traded_opens).map_err(|reason| *reason)
     };
     let (Some(archive), Some((development_path, holdout_path))) = (
         gate.diagnostics.as_ref().and_then(Declaration::archive),
@@ -161,24 +167,36 @@ fn moves(opens: &[Dec]) -> Option<Vec<Dec>> {
         .collect()
 }
 
-fn regression(net: &[Dec], references: &[Dec]) -> Value {
-    let floats = |values: &[Dec]| {
-        values
-            .iter()
-            .copied()
-            .map(number)
-            .collect::<Option<Vec<_>>>()
-    };
-    let fit = floats(net)
-        .zip(floats(references))
-        .and_then(|(strategy, reference)| regress(&strategy, &reference));
+fn series(units: Units, values: &[Dec], opens: &[Dec]) -> Option<Vec<f64>> {
+    values
+        .iter()
+        .zip(opens.get(1..)?)
+        .map(|(value, open)| {
+            let value = number(*value)?;
+            match units {
+                Units::PriceMoves => Some(value),
+                Units::Returns => Some(value / number(*open)?).filter(|ratio| ratio.is_finite()),
+            }
+        })
+        .collect()
+}
+
+fn regression(strategy: Option<&[f64]>, reference: Option<&[f64]>) -> Value {
+    let fit = strategy
+        .zip(reference)
+        .and_then(|(strategy, reference)| regress(strategy, reference));
     match fit {
         Some(fit) => json!(fit),
         None => json!({"unavailable_reason": "undefined_regression"}),
     }
 }
 
+fn traded_opens(replay: &Replay) -> Vec<Dec> {
+    replay.prices.iter().map(|(open, _)| *open).collect()
+}
+
 fn sample(
+    units: Units,
     replay: &Result<Replay, &'static str>,
     opens: &Opens,
     level: &Dec,
@@ -199,7 +217,10 @@ fn sample(
     json!({
         "periods": net.len(),
         "net": total(net.iter().copied()).map(|net| net.to_canonical_string()),
-        "regression": regression(&net, &references),
+        "regression": regression(
+            series(units, &net, &traded_opens(replay)).as_deref(),
+            series(units, &references, opens).as_deref(),
+        ),
         "tails": tails.map_or_else(|| json!({"unavailable_reason": "undefined_tails"}), |tails| json!(tails)),
     })
 }
@@ -218,6 +239,7 @@ pub(super) fn report(
     else {
         return json!({"status": "UNDECLARED", "informational_only": true});
     };
+    let units = declared.regression_units.unwrap_or(Units::PriceMoves);
     let end_ms = |first_bar: u64| {
         move |period: usize| {
             let bar = u64::try_from(period).ok()?.checked_add(first_bar + 2)?;
@@ -225,8 +247,10 @@ pub(super) fn report(
         }
     };
     let sub_periods = development.as_ref().ok().and_then(|replay| {
-        let references = moves(development_opens.as_ref().ok()?)?;
+        let opens = development_opens.as_ref().ok()?;
         let net: Vec<Dec> = replay.baseline.iter().map(|period| period.net).collect();
+        let strategy = series(units, &net, &traded_opens(replay));
+        let reference = series(units, &moves(opens)?, opens);
         windows?
             .iter()
             .map(|window| {
@@ -234,7 +258,10 @@ pub(super) fn report(
                 Some(json!({
                     "start_ms": window.start_ms,
                     "net": total(net.iter().copied())?.to_canonical_string(),
-                    "regression": regression(net, references.get(window.rows.clone())?),
+                    "regression": regression(
+                        strategy.as_deref().and_then(|values| values.get(window.rows.clone())),
+                        reference.as_deref().and_then(|values| values.get(window.rows.clone())),
+                    ),
                 }))
             })
             .collect::<Option<Vec<_>>>()
@@ -245,8 +272,9 @@ pub(super) fn report(
         "reference": declared.reference,
         "reference_archive": declared.archive,
         "expected_shortfall_level": declared.expected_shortfall_level,
-        "development": sample(development, development_opens, &level, end_ms(0)),
-        "holdout": sample(holdout, holdout_opens, &level, end_ms(gate.development_bars())),
+        "regression_units": units,
+        "development": sample(units, development, development_opens, &level, end_ms(0)),
+        "holdout": sample(units, holdout, holdout_opens, &level, end_ms(gate.development_bars())),
         "walk_forward_windows": sub_periods,
     })
 }
@@ -256,6 +284,27 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn returns_divide_each_period_by_its_fill_open() {
+        let dec = |values: &[&str]| -> Vec<Dec> {
+            values
+                .iter()
+                .map(|value| Dec::parse(value).unwrap())
+                .collect()
+        };
+        let values = dec(&["1", "-2"]);
+        let opens = dec(&["10", "4", "5", "3"]);
+        assert_eq!(
+            series(Units::PriceMoves, &values, &opens).unwrap(),
+            [1.0, -2.0]
+        );
+        assert_eq!(
+            series(Units::Returns, &values, &opens).unwrap(),
+            [0.25, -0.4]
+        );
+        assert_eq!(series(Units::Returns, &values, &[]), None);
+    }
 
     #[test]
     fn archive_load_rejects_tampered_short_and_nonpositive_rows() {
