@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_UP, Context, Decimal, Inexact, localcontext
@@ -120,6 +121,22 @@ def decide(rows: Sequence[RankBar], universe: Universe, params: Params, grid: Se
 
 
 @dataclass(frozen=True, slots=True)
+class Coverage:
+    counts: Mapping[Status, int]
+    min_rebalances: int
+
+    @property
+    def power_limited(self) -> bool:
+        return self.counts.get("rebalance", 0) < self.min_rebalances
+
+
+def coverage(decisions: Sequence[Decision], *, min_rebalances: int) -> Coverage:
+    if type(min_rebalances) is not int or min_rebalances < 1:
+        raise ValueError("minimum rebalances must be a positive integer")
+    return Coverage(Counter(decision.status for decision in decisions), min_rebalances)
+
+
+@dataclass(frozen=True, slots=True)
 class Trade:
     t_ms: int
     turnover: Decimal
@@ -131,6 +148,7 @@ class Trade:
 class PaperResult:
     trades: tuple[Trade, ...]
     equity: tuple[Decimal, ...]
+    liquidation: Trade | None
     funding_modelled: ClassVar[Literal[False]] = False
     fills_at_signal_close: ClassVar[Literal[True]] = True
     live_eligible: ClassVar[Literal[False]] = False
@@ -173,22 +191,42 @@ def paper(
                     name: _divide(weight * equity, last[name], size_step, ROUND_DOWN)
                     for name, weight in decision.weights
                 }
-                turnover = sum(
-                    (
-                        abs(target.get(name, Decimal(0)) - held.get(name, Decimal(0))) * last[name]
-                        for name in target.keys() | held.keys()
-                    ),
-                    Decimal(0),
-                )
-                fee = _divide(turnover * fee_rate, Decimal(1), quote_step, ROUND_UP)
-                slippage = _divide(turnover * slippage_rate, Decimal(1), quote_step, ROUND_UP)
-                equity -= fee + slippage
+                trade = _resize(decision.t_ms, held, target, last, fee_rate, slippage_rate, quote_step)
+                equity -= trade.fee + trade.slippage
                 if equity <= 0:
                     raise ValueError(f"equity exhausted at {decision.t_ms}")
-                trades.append(Trade(decision.t_ms, turnover, fee, slippage))
+                trades.append(trade)
                 held = {name: quantity for name, quantity in target.items() if quantity}
             curve.append(equity)
-    return PaperResult(tuple(trades), tuple(curve))
+        liquidation = None
+        if held:
+            liquidation = _resize(decisions[-1].t_ms, held, {}, last, fee_rate, slippage_rate, quote_step)
+            equity -= liquidation.fee + liquidation.slippage
+            if equity <= 0:
+                raise ValueError(f"equity exhausted at {liquidation.t_ms}")
+            curve[-1] = equity
+    return PaperResult(tuple(trades), tuple(curve), liquidation)
+
+
+def _resize(
+    t_ms: int,
+    held: Mapping[str, Decimal],
+    target: Mapping[str, Decimal],
+    last: Mapping[str, Decimal],
+    fee_rate: Decimal,
+    slippage_rate: Decimal,
+    quote_step: Decimal,
+) -> Trade:
+    turnover = sum(
+        (
+            abs(target.get(name, Decimal(0)) - held.get(name, Decimal(0))) * last[name]
+            for name in target.keys() | held.keys()
+        ),
+        Decimal(0),
+    )
+    fee = _divide(turnover * fee_rate, Decimal(1), quote_step, ROUND_UP)
+    slippage = _divide(turnover * slippage_rate, Decimal(1), quote_step, ROUND_UP)
+    return Trade(t_ms, turnover, fee, slippage)
 
 
 def _index(rows: Sequence[RankBar], universe: Universe, grid: set[int]) -> dict[tuple[str, int], RankBar]:

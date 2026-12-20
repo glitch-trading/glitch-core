@@ -13,6 +13,7 @@ from glitch.techniques.cross_section import (
     PaperResult,
     Params,
     Universe,
+    coverage,
     decide,
     paper,
 )
@@ -194,6 +195,7 @@ def test_every_rebalance_pays_turnover_fees_and_slippage() -> None:
     assert first.fee == Decimal("0.449996")
     assert first.slippage == Decimal("0.099999")
     assert result.equity[2] == Decimal(1000) - first.fee - first.slippage
+    assert result.liquidation is not None and result.liquidation.t_ms == GRID[-1]
     assert not result.live_eligible and not result.funding_modelled
     assert result.fills_at_signal_close
 
@@ -274,3 +276,72 @@ def test_bars_outside_a_listing_reject(listing: Listing) -> None:
     listings = (listing, *(Listing(name, 0) for name in NAMES[1:]))
     with pytest.raises(ValueError, match="outside its listing"):
         decide(panel(), universe(*listings), params(), GRID)
+
+
+def test_open_book_pays_the_exit_cost_at_the_end_of_the_sample() -> None:
+    book = (("AAA", Decimal("0.5")), ("BBB", Decimal("-0.5")))
+    rows = tuple(Bar(name, t_ms, Decimal(100)) for t_ms in GRID[:2] for name in ("AAA", "BBB"))
+    decisions = (Decision(GRID[0], "rebalance", book), Decision(GRID[1], "hold", book))
+    result = run_paper(rows, decisions)
+    assert result.liquidation is not None
+    assert result.liquidation.t_ms == GRID[1]
+    assert result.liquidation.turnover == Decimal(1000)
+    assert result.liquidation.fee == Decimal("0.45") and result.liquidation.slippage == Decimal("0.1")
+    assert result.equity[-1] == Decimal(1000) - 2 * (Decimal("0.45") + Decimal("0.1"))
+    flat = run_paper(rows, (*decisions[:1], Decision(GRID[1], "below_minimum", ())))
+    assert flat.liquidation is None
+    assert flat.equity[-1] == result.equity[-1]
+    assert run_paper(rows, ()).liquidation is None
+
+
+def test_exit_cost_rounds_against_the_trader() -> None:
+    book = (("AAA", Decimal("0.5")), ("BBB", Decimal("-0.5")))
+    rows = (Bar("AAA", GRID[0], Decimal(1)), Bar("BBB", GRID[0], Decimal(1)))
+    result = paper(
+        rows,
+        (Decision(GRID[0], "rebalance", book),),
+        equity=Decimal(10),
+        fee_rate=Decimal("0.0011"),
+        slippage_rate=Decimal(0),
+        size_step=Decimal(1),
+        quote_step=Decimal("0.01"),
+    )
+    assert result.liquidation is not None
+    assert result.liquidation.turnover == Decimal(10)
+    assert result.liquidation.fee == Decimal("0.02")
+    assert result.equity[-1] == Decimal("9.96")
+
+
+def test_exit_cost_that_exhausts_equity_rejects() -> None:
+    book = (("AAA", Decimal("-0.5")), ("BBB", Decimal("0.5")))
+    rows = (Bar("AAA", GRID[0], Decimal(100)), Bar("BBB", GRID[0], Decimal(100)))
+    with pytest.raises(ValueError, match=f"equity exhausted at {GRID[0]}"):
+        paper(
+            rows,
+            (Decision(GRID[0], "rebalance", book),),
+            equity=Decimal(1000),
+            fee_rate=Decimal("0.5"),
+            slippage_rate=Decimal(0),
+            size_step=Decimal(1),
+            quote_step=Decimal(1),
+        )
+
+
+def test_coverage_counts_statuses_and_flags_a_thin_run() -> None:
+    decisions = decide(panel(), universe(), params(), GRID)
+    report = coverage(decisions, min_rebalances=5)
+    assert report.counts["warmup"] == 2 and report.counts["rebalance"] == 5
+    assert sum(report.counts.values()) == len(GRID)
+    assert not report.power_limited
+    assert coverage(decisions, min_rebalances=6).power_limited
+    late = universe(*(Listing(name, 0 if name < "DDD" else GRID[5]) for name in NAMES))
+    rows = tuple(bar for bar in panel() if bar.instrument < "DDD" or bar.end_ms >= GRID[5])
+    thin = coverage(decide(rows, late, params(), GRID), min_rebalances=3)
+    assert thin.counts["below_minimum"] == 3 and thin.counts["rebalance"] == 2
+    assert thin.power_limited
+
+
+@pytest.mark.parametrize("minimum", [0, -1, True])
+def test_coverage_requires_a_positive_declared_minimum(minimum: int) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        coverage((), min_rebalances=minimum)
