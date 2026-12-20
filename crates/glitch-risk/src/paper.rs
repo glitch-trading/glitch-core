@@ -6,6 +6,8 @@ const QUANTUM: i32 = -24;
 const UP: RoundingMode = RoundingMode::Ceiling;
 const DOWN: RoundingMode = RoundingMode::Floor;
 
+pub const DEFAULT_EWMA_LAMBDA: &str = "0.94";
+
 #[derive(Debug, Clone)]
 pub struct VolatilityTarget {
     target: Dec,
@@ -15,7 +17,7 @@ pub struct VolatilityTarget {
 
 impl VolatilityTarget {
     pub fn new(target: Dec, cap: Dec, lambda: Option<Dec>) -> Result<Self, NumError> {
-        let lambda = lambda.unwrap_or(Dec::parse("0.94")?);
+        let lambda = lambda.unwrap_or(Dec::parse(DEFAULT_EWMA_LAMBDA)?);
         positive(target)?;
         positive(cap)?;
         if cap.compare(&Dec::parse("1")?).is_gt()
@@ -32,15 +34,7 @@ impl VolatilityTarget {
     }
 
     pub fn period_variance(&self, seed_variance: Dec, returns: &[Dec]) -> Result<Dec, NumError> {
-        if seed_variance.compare(&Dec::parse("0")?).is_lt() {
-            return Err(NumError::InvalidFinancialValue);
-        }
-        let innovation_weight = Dec::parse("1")?.checked_sub(&self.lambda)?;
-        returns.iter().try_fold(seed_variance, |variance, sample| {
-            let square = sample.mul_round(sample, QUANTUM, UP)?;
-            let carry = variance.mul_round(&self.lambda, QUANTUM, UP)?;
-            carry.checked_add(&square.mul_round(&innovation_weight, QUANTUM, UP)?)
-        })
+        ewma_variance(self.lambda, seed_variance, returns)
     }
 
     pub fn weight(
@@ -129,6 +123,23 @@ impl ImpactModel {
         self.coefficient
             .mul_round(&ratio.sqrt_ceil(QUANTUM)?, QUANTUM, UP)
     }
+}
+
+// keep: Round every step up so the variance never understates risk.
+pub(crate) fn ewma_variance(
+    lambda: Dec,
+    seed_variance: Dec,
+    returns: &[Dec],
+) -> Result<Dec, NumError> {
+    if seed_variance.compare(&Dec::parse("0")?).is_lt() {
+        return Err(NumError::InvalidFinancialValue);
+    }
+    let innovation_weight = Dec::parse("1")?.checked_sub(&lambda)?;
+    returns.iter().try_fold(seed_variance, |variance, sample| {
+        let square = sample.mul_round(sample, QUANTUM, UP)?;
+        let carry = variance.mul_round(&lambda, QUANTUM, UP)?;
+        carry.checked_add(&square.mul_round(&innovation_weight, QUANTUM, UP)?)
+    })
 }
 
 fn positive(value: Dec) -> Result<(), NumError> {
