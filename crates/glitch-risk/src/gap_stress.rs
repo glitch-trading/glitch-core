@@ -6,14 +6,16 @@ use std::sync::Mutex;
 
 use glitch_num::{Dec, NumError, RoundingMode};
 
-use crate::paper::{DEFAULT_EWMA_LAMBDA, ewma_variance};
+use crate::paper::ewma_variance;
 use crate::paper_reservations::Admission;
 
 const QUANTUM: i32 = -24;
 
 pub const DEFAULT_GAP_SIGMAS: &str = "3";
 // keep: The id binds the estimator's lambda and version; any change needs a new id.
+// keep: Paper sizing has its own lambda, so retuning sizing cannot change sigma under this id.
 pub const DEFAULT_ESTIMATOR: &str = "ewma-lambda-0.94-v1";
+pub const DEFAULT_ESTIMATOR_LAMBDA: &str = "0.94";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GapError {
@@ -135,8 +137,12 @@ impl Volatility {
             return Err(GapError::InvalidVolatility);
         }
         let values: Vec<Dec> = returns.iter().map(|sample| sample.value).collect();
-        let variance = ewma_variance(Dec::parse(DEFAULT_EWMA_LAMBDA)?, seed_variance, &values)
-            .map_err(|_| GapError::InvalidVolatility)?;
+        let lambda = Dec::parse(DEFAULT_ESTIMATOR_LAMBDA)?;
+        let variance =
+            ewma_variance(lambda, seed_variance, &values).map_err(|error| match error {
+                NumError::InvalidFinancialValue => GapError::InvalidVolatility,
+                other => other.into(),
+            })?;
         if !variance.compare(&zero()?).is_gt() {
             return Err(GapError::InvalidVolatility);
         }
