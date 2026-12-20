@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_types, clippy::float_arithmetic)]
 
+mod diagnostics;
 mod ladder;
 
 use std::{fs, ops::Range, path::Path};
@@ -32,12 +33,14 @@ pub(crate) struct Declaration {
     bars: u32,
     development_sha256: String,
     holdout_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<diagnostics::Declaration>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(
-        "expected a single-cell gate declaration with the fixed thresholds and baseline ladder, nonnegative ladder margin, valid proposer metadata, coverage and archive hashes"
+        "expected a single-cell gate declaration with the fixed thresholds and baseline ladder, nonnegative ladder margin, valid proposer metadata, coverage, archive hashes and optional diagnostics"
     )]
     Declaration,
     #[error(transparent)]
@@ -78,18 +81,23 @@ fn declaration(study: &StudyDeclaration) -> Result<&Declaration, Error> {
         || gate.author.trim() != gate.author
         || !gate.has_valid_proposer()
         || gate.bars < 20
-        || [&gate.development_sha256, &gate.holdout_sha256]
-            .iter()
-            .any(|digest| {
-                digest.len() != 64
-                    || !digest
-                        .bytes()
-                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            })
+        || gate
+            .diagnostics
+            .as_ref()
+            .is_some_and(|declared| !declared.is_valid(&gate.source))
+        || !is_digest(&gate.development_sha256)
+        || !is_digest(&gate.holdout_sha256)
     {
         return Err(Error::Declaration);
     }
     Ok(gate)
+}
+
+fn is_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Declaration {
@@ -150,10 +158,19 @@ pub fn run(
     registry_path: &Path,
     development_path: &Path,
     holdout_path: &Path,
+    reference_paths: Option<(&Path, &Path)>,
     at_ms: i64,
 ) -> Result<Value, Error> {
     let declaration = declaration(study)?;
     let margin = declaration.margin()?;
+    let declares_archive = declaration
+        .diagnostics
+        .as_ref()
+        .and_then(diagnostics::Declaration::archive)
+        .is_some();
+    if declares_archive != reference_paths.is_some() {
+        return Err(Error::Declaration);
+    }
     let (development_window, holdout_window) = declaration.windows()?;
     artifacts.get(study.sha256())?;
     let mut inspection = InspectionLedger::open(registry_path, "")?;
@@ -183,6 +200,14 @@ pub fn run(
     } else {
         Err("development_unavailable")
     };
+    let reference_opens = diagnostics::reference_opens(
+        declaration,
+        reference_paths,
+        &mut inspection,
+        &development,
+        &holdout,
+        at_ms,
+    );
     let windows = development
         .as_ref()
         .ok()
@@ -235,7 +260,7 @@ pub fn run(
         "holdout_sha256": declaration.holdout_sha256
     });
     let verdict = json!({
-        "version": 2,
+        "version": 3,
         "status": verdict_status(passes, contamination),
         "author": declaration.author,
         "proposer_model": declaration.proposer_model,
@@ -245,6 +270,13 @@ pub fn run(
         "n_trials_to_date": n,
         "live_eligible": false,
         "gates": gates,
+        "diagnostics": diagnostics::report(
+            declaration,
+            &development,
+            &holdout,
+            &reference_opens,
+            windows.as_ref(),
+        ),
     });
     append_gate(&registry, study.sha256(), at_ms, verdict.clone())?;
     Ok(verdict)

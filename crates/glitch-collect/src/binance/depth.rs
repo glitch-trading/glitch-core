@@ -3,6 +3,8 @@ use std::{cmp::Ordering, collections::BTreeMap};
 use glitch_num::Dec;
 use serde::Deserialize;
 
+use crate::plain_decimal::plain_decimal;
+
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_LEVELS: usize = 10_000;
 
@@ -249,18 +251,7 @@ fn snapshot_side(rows: Rows, limit: usize) -> Result<Side, Gap> {
 }
 
 fn decimal(raw: &str) -> Result<Dec, Gap> {
-    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
-    if !(1..=18).contains(&whole.len())
-        || fraction.len() > 18
-        || raw.ends_with('.')
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|byte| byte.is_ascii_digit())
-    {
-        return Err(Gap::Malformed);
-    }
-    Dec::parse(raw).map_err(|_| Gap::Malformed)
+    plain_decimal(raw, 18, false).ok_or(Gap::Malformed)
 }
 
 fn update(side: &mut Side, rows: Rows, snapshot: bool) -> Result<(), Gap> {
