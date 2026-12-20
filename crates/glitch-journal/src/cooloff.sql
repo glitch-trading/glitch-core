@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS cooloff (
  version TEXT PRIMARY KEY,
  losses INTEGER NOT NULL CHECK(losses>0), hours INTEGER NOT NULL CHECK(hours>0),
  probation_cap TEXT NOT NULL, operators TEXT NOT NULL,
- streak INTEGER NOT NULL CHECK(streak>=0), latch INTEGER, until_ms INTEGER,
+ reset_seq INTEGER NOT NULL CHECK(reset_seq>=0), latch INTEGER, until_ms INTEGER,
  CHECK((latch IS NULL)=(until_ms IS NULL))
 ) STRICT;
 CREATE TABLE IF NOT EXISTS cooloff_closes (

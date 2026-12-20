@@ -308,8 +308,121 @@ fn unknown_instance_blocks_the_win_reset_and_is_reported() -> Result<(), Error> 
 
     j.close_instance(&close(2, 2, "-2"))?;
     let status = j.cooloff(VERSION, 5)?;
-    assert_eq!(status.streak, 2);
+    assert_eq!(
+        status.streak, 0,
+        "the resolved win closed after both losses"
+    );
     assert!(status.unknown.is_empty());
+    Ok(())
+}
+
+#[test]
+fn late_win_cannot_break_a_streak_in_close_order() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let mut j = open(&dir.path().join("journal"))?;
+    for instance in 1..=4 {
+        trade(&mut j, instance, instance)?;
+    }
+    for (instance, closed_ms, gross) in [(1, 10, "-1"), (2, 20, "-1"), (3, 5, "5"), (4, 30, "-1")] {
+        j.close_instance(&close(instance, closed_ms, gross))?;
+    }
+    let status = j.cooloff(VERSION, 31)?;
+    assert_eq!((status.phase, status.streak), (Phase::Latched, 3));
+    assert_eq!(status.next_eligible_ms, Some(30 + 24 * HOUR));
+    Ok(())
+}
+
+#[test]
+fn late_win_after_a_latch_keeps_the_counter_and_probation() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let mut j = open(&dir.path().join("journal"))?;
+    for instance in 1..=4 {
+        trade(&mut j, instance, instance)?;
+    }
+    for instance in 1..=3 {
+        j.close_instance(&close(instance, instance * 10, "-1"))?;
+    }
+    let latch = j.cooloff(VERSION, 31)?.latch;
+    j.close_instance(&close(4, 5, "5"))?;
+    let status = j.cooloff(VERSION, 31)?;
+    assert_eq!(
+        (status.phase, status.streak, status.latch),
+        (Phase::Latched, 3, latch)
+    );
+
+    let expiry = 30 + 24 * HOUR;
+    trade(&mut j, 5, expiry)?;
+    j.close_instance(&close(5, expiry + 1, "-1"))?;
+    let status = j.cooloff(VERSION, expiry + 2)?;
+    assert_eq!((status.phase, status.streak), (Phase::Latched, 4));
+    assert_eq!(status.next_eligible_ms, Some(expiry + 1 + 24 * HOUR));
+    Ok(())
+}
+
+#[test]
+fn a_probation_win_ends_probation_and_a_probation_loss_latches() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let mut j = open(&dir.path().join("journal"))?;
+    for instance in 1..=3 {
+        trade(&mut j, instance, instance)?;
+        j.close_instance(&close(instance, instance * 10, "-1"))?;
+    }
+    let expiry = 30 + 24 * HOUR;
+    for instance in 4..=6 {
+        trade(&mut j, instance, expiry)?;
+    }
+    assert_eq!(j.cooloff(VERSION, expiry)?.phase, Phase::Probation);
+    j.close_instance(&close(4, expiry + 10, "5"))?;
+    j.close_instance(&close(5, expiry + 20, "-1"))?;
+    let status = j.cooloff(VERSION, expiry + 21)?;
+    assert_eq!((status.phase, status.streak), (Phase::Normal, 1));
+    assert_eq!(status.size_cap.to_canonical_string(), "1");
+
+    j.close_instance(&close(6, expiry + 5, "-1"))?;
+    let status = j.cooloff(VERSION, expiry + 21)?;
+    assert_eq!(
+        status.phase,
+        Phase::Latched,
+        "a loss closed during probation latches when reported late"
+    );
+    assert_eq!(status.next_eligible_ms, Some(expiry + 5 + 24 * HOUR));
+    Ok(())
+}
+
+#[test]
+fn removing_an_operator_requires_an_authorized_operator() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let mut j = Journal::open(&dir.path().join("journal"), &binding()?)?;
+    let both = Policy {
+        operators: &["alice", "bob"],
+        ..policy()
+    };
+    j.declare_cooloff(VERSION, &both, None, 0)?;
+    for operator in [None, Some("mallory")] {
+        assert!(matches!(
+            j.declare_cooloff(VERSION, &policy(), operator, 1),
+            Err(Error::Unauthorized)
+        ));
+    }
+    assert!(j.declare_cooloff(VERSION, &policy(), Some("bob"), 2)?);
+    assert!(matches!(
+        j.declare_cooloff(VERSION, &policy(), Some("bob"), 3),
+        Ok(false)
+    ));
+    let actions: Vec<_> = j
+        .cooloff_audit(VERSION)?
+        .into_iter()
+        .map(|e| (e.action, e.operator))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("declare".into(), None),
+            ("denied".into(), None),
+            ("denied".into(), Some("mallory".into())),
+            ("tighten".into(), Some("bob".into())),
+        ]
+    );
     Ok(())
 }
 

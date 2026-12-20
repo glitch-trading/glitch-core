@@ -69,7 +69,7 @@ struct Saved {
     hours: u32,
     cap: Dec,
     operators: String,
-    streak: u32,
+    reset_seq: i64,
     latch: Option<i64>,
     until_ms: Option<i64>,
 }
@@ -89,10 +89,10 @@ fn authorized(saved: &Saved, operator: &str) -> bool {
 }
 
 fn load(db: &Connection, version: &str) -> Result<Saved, Error> {
-    type Row = (u32, u32, String, String, u32, Option<i64>, Option<i64>);
+    type Row = (u32, u32, String, String, i64, Option<i64>, Option<i64>);
     let row: Option<Row> = db
         .query_row(
-            "SELECT losses,hours,probation_cap,operators,streak,latch,until_ms
+            "SELECT losses,hours,probation_cap,operators,reset_seq,latch,until_ms
              FROM cooloff WHERE version=?1",
             [version],
             |r| {
@@ -108,13 +108,14 @@ fn load(db: &Connection, version: &str) -> Result<Saved, Error> {
             },
         )
         .optional()?;
-    let (losses, hours, cap, operators, streak, latch, until_ms) = row.ok_or(Error::Undeclared)?;
+    let (losses, hours, cap, operators, reset_seq, latch, until_ms) =
+        row.ok_or(Error::Undeclared)?;
     Ok(Saved {
         losses,
         hours,
         cap: Dec::parse(&cap)?,
         operators,
-        streak,
+        reset_seq,
         latch,
         until_ms,
     })
@@ -135,16 +136,111 @@ fn audit(
     Ok(db.last_insert_rowid())
 }
 
-fn phase(saved: &Saved, now_ms: i64) -> Phase {
-    match saved.until_ms {
-        None => Phase::Normal,
-        Some(until) if now_ms < until => Phase::Latched,
-        Some(_) => Phase::Probation,
+struct Outcome {
+    seq: i64,
+    closed_ms: i64,
+    loss: Option<bool>,
+}
+
+fn history(db: &Connection, saved: &Saved, version: &str) -> Result<Vec<Outcome>, Error> {
+    let zero = Dec::parse("0")?;
+    let mut stmt = db.prepare(
+        "SELECT seq,closed_ms,net FROM cooloff_closes c WHERE version=?1 AND seq>?2
+         AND (known=1 OR NOT EXISTS(SELECT 1 FROM cooloff_closes k WHERE k.known=1 AND k.run=c.run
+            AND k.version=c.version AND k.group_key=c.group_key AND k.instance=c.instance))
+         ORDER BY closed_ms,seq",
+    )?;
+    let rows: Vec<(i64, i64, Option<String>)> = stmt
+        .query_map(params![version, saved.reset_seq], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(seq, closed_ms, net)| {
+            // keep: breakeven after fees, funding and impact counts as a loss.
+            let loss = net
+                .map(|n| Dec::parse(&n).map(|n| n.compare(&zero).is_le()))
+                .transpose()?;
+            Ok(Outcome {
+                seq,
+                closed_ms,
+                loss,
+            })
+        })
+        .collect()
+}
+
+struct Sequence {
+    rows: Vec<Outcome>,
+    unknown: Vec<InstanceKey>,
+    until: Option<i64>,
+}
+
+impl Sequence {
+    fn load(db: &Connection, saved: &Saved, version: &str) -> Result<Self, Error> {
+        Ok(Self {
+            rows: history(db, saved, version)?,
+            unknown: unknown(db, version)?,
+            until: saved.until_ms,
+        })
+    }
+
+    fn win(&self, row: &Outcome) -> bool {
+        row.loss == Some(false) && self.unknown.is_empty()
+    }
+
+    fn streak(&self) -> u32 {
+        self.rows.iter().fold(0, |n, r| match r.loss {
+            Some(true) => n.saturating_add(1),
+            _ if self.win(r) => 0,
+            _ => n,
+        })
+    }
+
+    fn released(&self) -> Option<i64> {
+        let until = self.until?;
+        self.rows
+            .iter()
+            .find(|r| self.win(r) && r.closed_ms >= until)
+            .map(|r| r.closed_ms)
+    }
+
+    fn phase(&self, now_ms: i64) -> Phase {
+        match self.until {
+            None => Phase::Normal,
+            Some(until) if now_ms < until => Phase::Latched,
+            Some(_) if self.released().is_some() => Phase::Normal,
+            Some(_) => Phase::Probation,
+        }
+    }
+
+    fn trigger(&self, seq: i64, losses: u32) -> Option<i64> {
+        let released = self.released();
+        let probation = |r: &Outcome| {
+            self.until.is_some_and(|u| r.closed_ms >= u) && released.is_none_or(|w| r.closed_ms < w)
+        };
+        let (mut streak, mut seen, mut at) = (0u32, false, None);
+        for r in &self.rows {
+            if self.win(r) {
+                if seen {
+                    break;
+                }
+                streak = 0;
+            } else if r.loss == Some(true) {
+                streak = streak.saturating_add(1);
+                let current = r.seq == seq;
+                seen |= current;
+                if seen && (streak >= losses || current && probation(r)) {
+                    at = Some(r.closed_ms);
+                }
+            }
+        }
+        at
     }
 }
 
 pub(super) fn admit(db: &Connection, version: &str, decision_ms: i64) -> Result<(), Error> {
-    if phase(&load(db, version)?, decision_ms) == Phase::Latched {
+    if load(db, version)?.until_ms.is_some_and(|u| decision_ms < u) {
         return Err(Error::CoolOff);
     }
     Ok(())
@@ -223,9 +319,8 @@ impl Journal {
             .any(|o| !list.split('\n').any(|n| n == o));
         let tighter = policy.losses < saved.losses
             || policy.hours > saved.hours
-            || policy.probation_cap.compare(&saved.cap).is_lt()
-            || removed;
-        if !looser && !tighter {
+            || policy.probation_cap.compare(&saved.cap).is_lt();
+        if !looser && !tighter && !removed {
             return Ok(false);
         }
         let detail = format!(
@@ -236,7 +331,8 @@ impl Journal {
             policy.hours,
             saved.cap.to_canonical_string()
         );
-        if looser && !operator.is_some_and(|o| authorized(&saved, o)) {
+        let action = if looser { "loosen" } else { "tighten" };
+        if (looser || removed) && !operator.is_some_and(|o| authorized(&saved, o)) {
             drop(tx);
             audit(
                 &self.db,
@@ -244,7 +340,7 @@ impl Journal {
                 at_ms,
                 "denied",
                 operator,
-                &format!("loosen {detail}"),
+                &format!("{action} {detail}"),
             )?;
             return Err(Error::Unauthorized);
         }
@@ -252,7 +348,6 @@ impl Journal {
             "UPDATE cooloff SET losses=?2,hours=?3,probation_cap=?4,operators=?5 WHERE version=?1",
             params![version, policy.losses, policy.hours, cap, list],
         )?;
-        let action = if looser { "loosen" } else { "tighten" };
         audit(&tx, version, at_ms, action, operator, &detail)?;
         tx.commit()?;
         Ok(true)
@@ -321,7 +416,6 @@ impl Journal {
             })?
             .collect::<Result<_, _>>()?;
         drop(stmt);
-        let mut resolves = false;
         if let Some((known, closed_ms, values)) = prior.into_iter().next() {
             let mut equal = known == net.is_some() && closed_ms == close.closed_ms;
             for (stored, value) in values.into_iter().zip(&parts) {
@@ -333,7 +427,6 @@ impl Journal {
             if known || net.is_none() {
                 return Err(Error::Mismatch);
             }
-            resolves = true;
         }
         if net.is_some() {
             let open = super::lookup_ids(&tx)?;
@@ -358,37 +451,20 @@ impl Journal {
                 text[4]
             ],
         )?;
-        if let Some(net) = net {
-            // keep: breakeven after fees, funding and impact counts as a loss.
-            if net.compare(&zero).is_le() {
-                let streak = saved.streak.checked_add(1).ok_or(Error::InvalidInput)?;
-                let (mut latch, mut until) = (saved.latch, saved.until_ms);
-                if streak >= saved.losses {
-                    let end = i64::from(saved.hours)
-                        .checked_mul(HOUR_MS)
-                        .and_then(|span| close.closed_ms.checked_add(span))
-                        .ok_or(Error::InvalidInput)?;
-                    let detail = format!("streak={streak} until_ms={end}");
-                    latch = Some(audit(
-                        &tx,
-                        close.version,
-                        close.closed_ms,
-                        "latch",
-                        None,
-                        &detail,
-                    )?);
-                    until = Some(until.map_or(end, |u| u.max(end)));
-                }
-                tx.execute(
-                    "UPDATE cooloff SET streak=?2,latch=?3,until_ms=?4 WHERE version=?1",
-                    params![close.version, streak, latch, until],
-                )?;
-            } else if !resolves && unknown(&tx, close.version)?.is_empty() {
-                tx.execute(
-                    "UPDATE cooloff SET streak=0 WHERE version=?1",
-                    [close.version],
-                )?;
-            }
+        let seq = tx.last_insert_rowid();
+        let at = Sequence::load(&tx, &saved, close.version)?.trigger(seq, saved.losses);
+        if let Some(at) = at {
+            let end = i64::from(saved.hours)
+                .checked_mul(HOUR_MS)
+                .and_then(|span| at.checked_add(span))
+                .ok_or(Error::InvalidInput)?;
+            let until = saved.until_ms.map_or(end, |u| u.max(end));
+            let detail = format!("closed_ms={at} until_ms={until}");
+            let latch = audit(&tx, close.version, close.closed_ms, "latch", None, &detail)?;
+            tx.execute(
+                "UPDATE cooloff SET latch=?2,until_ms=?3 WHERE version=?1",
+                params![close.version, latch, until],
+            )?;
         }
         tx.commit()?;
         Ok(true)
@@ -396,10 +472,11 @@ impl Journal {
 
     pub fn cooloff(&self, version: &str, now_ms: i64) -> Result<CoolOff, Error> {
         let saved = load(&self.db, version)?;
-        let phase = phase(&saved, now_ms);
+        let sequence = Sequence::load(&self.db, &saved, version)?;
+        let phase = sequence.phase(now_ms);
         Ok(CoolOff {
             phase,
-            streak: saved.streak,
+            streak: sequence.streak(),
             losses: saved.losses,
             latch: saved.latch,
             next_eligible_ms: saved.until_ms.filter(|_| phase == Phase::Latched),
@@ -408,7 +485,7 @@ impl Journal {
                 Phase::Latched => Dec::parse("0")?,
                 Phase::Probation => saved.cap,
             },
-            unknown: unknown(&self.db, version)?,
+            unknown: sequence.unknown,
         })
     }
 
@@ -440,7 +517,8 @@ impl Journal {
             return Err(error);
         }
         tx.execute(
-            "UPDATE cooloff SET streak=0,latch=NULL,until_ms=NULL WHERE version=?1",
+            "UPDATE cooloff SET latch=NULL,until_ms=NULL,reset_seq=(SELECT COALESCE(MAX(seq),0)
+             FROM cooloff_closes WHERE version=?1) WHERE version=?1",
             [version],
         )?;
         let detail = format!("latch {reviewed_latch}: {reason}");
