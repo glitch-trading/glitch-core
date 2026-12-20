@@ -3,7 +3,7 @@ use std::{error::Error, fs, path::PathBuf, time::SystemTime};
 use glitch_lab::{evidence::InspectionLedger, gate, study::StudyDeclaration};
 use glitch_store::ArtifactStore;
 
-pub const USAGE: &str = "glitch-lab gate <declaration.toml> <registry.sqlite3> <artifact-dir> <development.json> <holdout.json>
+pub const USAGE: &str = "glitch-lab gate <declaration.toml> <registry.sqlite3> <artifact-dir> <development.json> <holdout.json> [<reference-development.json> <reference-holdout.json>]
        glitch-lab gate freeze <declaration.toml> <registry.sqlite3> <artifact-dir>";
 
 pub fn run(args: &[PathBuf]) -> Result<String, Box<dyn Error>> {
@@ -19,7 +19,20 @@ pub fn run(args: &[PathBuf]) -> Result<String, Box<dyn Error>> {
             InspectionLedger::open(registry, "")?.seal(&gate::holdout_window(&study)?, now)?;
             Ok(digest)
         }
-        [declaration, registry, artifact_dir, development, holdout] => {
+        [
+            declaration,
+            registry,
+            artifact_dir,
+            development,
+            holdout,
+            references @ ..,
+        ] if matches!(references.len(), 0 | 2) => {
+            let reference_paths = match references {
+                [reference_development, reference_holdout] => {
+                    Some((reference_development.as_path(), reference_holdout.as_path()))
+                }
+                _ => None,
+            };
             let study = StudyDeclaration::from_toml(&fs::read_to_string(declaration)?)?;
             let verdict = gate::run(
                 &study,
@@ -27,6 +40,7 @@ pub fn run(args: &[PathBuf]) -> Result<String, Box<dyn Error>> {
                 registry,
                 development,
                 holdout,
+                reference_paths,
                 now,
             )?;
             Ok(verdict.to_string())
