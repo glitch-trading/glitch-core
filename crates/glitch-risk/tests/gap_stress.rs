@@ -6,8 +6,9 @@ use std::thread;
 
 use glitch_num::Dec;
 use glitch_risk::gap_stress::{
-    DEFAULT_ESTIMATOR, DEFAULT_GAP_SIGMAS, GapBudget, GapError, GapLimits, GapRejection,
-    GapRequest, GapScenario, Leg, PeriodReturn, Product, Scope, Side, Volatility,
+    DEFAULT_ESTIMATOR, DEFAULT_ESTIMATOR_LAMBDA, DEFAULT_GAP_SIGMAS, GapBudget, GapError,
+    GapLimits, GapRejection, GapRequest, GapScenario, Leg, PeriodReturn, Product, Scope, Side,
+    Volatility,
 };
 use glitch_risk::paper_reservations::Admission;
 
@@ -640,4 +641,27 @@ fn the_default_estimator_rejects_unusable_history() {
     rejected("0.0001", &[("0.01", NOW - 1), ("0.01", NOW - 2)]);
     rejected("-0.0001", &[("0.01", NOW - 1)]);
     rejected("0", &[("0", NOW - 1)]);
+}
+
+#[test]
+fn the_default_estimator_accepts_a_return_closing_at_the_decision() {
+    let estimate = Volatility::ewma(dec("0.0001"), &returns(&[("0.01", NOW)]), NOW).unwrap();
+    assert_dec(estimate.sigma, "0.01");
+    assert_eq!(estimate.as_of_ms, NOW);
+}
+
+#[test]
+fn the_default_estimator_keeps_an_arithmetic_failure_distinct() {
+    assert_eq!(
+        Volatility::ewma(dec("0.0001"), &returns(&[("1e60", NOW - 1)]), NOW).map(|_| ()),
+        Err(GapError::Arithmetic)
+    );
+}
+
+#[test]
+fn the_default_estimator_id_names_its_lambda() {
+    assert_eq!(
+        DEFAULT_ESTIMATOR,
+        format!("ewma-lambda-{DEFAULT_ESTIMATOR_LAMBDA}-v1")
+    );
 }
