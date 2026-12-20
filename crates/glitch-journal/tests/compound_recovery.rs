@@ -222,6 +222,15 @@ fn compound_legs_hold_partial_success_and_never_double_a_timed_out_leg()
 
     let mut left = Journal::open(&perpetual_path, &perpetual)?;
     let mut right = Journal::open(&outcome_path, &outcome)?;
+    let policy = glitch_journal::cooloff::Policy {
+        losses: 3,
+        hours: 24,
+        probation_cap: Dec::parse("0.5")?,
+        operators: &["fixture-operator"],
+    };
+    for journal in [&mut left, &mut right] {
+        journal.declare_cooloff(leg("perp", 1, None).version, &policy, None, 0)?;
+    }
     assert!(left.attempt(&perpetual, &leg("perp", 1, None), &hedge)?);
     assert!(right.attempt(&outcome, &leg("up", 1, None), &up)?);
     let fill = Fill {
