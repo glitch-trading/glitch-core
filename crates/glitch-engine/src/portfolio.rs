@@ -3,6 +3,8 @@ use std::ops::RangeInclusive;
 use std::sync::Mutex;
 
 use glitch_num::{Dec, NumError};
+use glitch_risk::gap_stress::{GapBudget, GapError, GapRequest};
+use glitch_risk::paper_reservations::Admission;
 
 use crate::position_plan::InstrumentId;
 
@@ -126,10 +128,20 @@ pub enum Rejection {
     },
     #[error("account reservation state is unavailable")]
     Unavailable,
+    #[error("this book has a gap budget; reserve with a gap request")]
+    GapRequestRequired,
+    #[error("gap stress rejected the increase: {0:?}")]
+    Gap(GapError),
     #[error("proposed exposure exceeds {:?}", .0.limit)]
     LimitExceeded(Box<LimitBreach>),
     #[error(transparent)]
     Decimal(#[from] NumError),
+}
+
+impl From<GapError> for Rejection {
+    fn from(error: GapError) -> Self {
+        Self::Gap(error)
+    }
 }
 
 // keep: Two books for the same custody account can admit conflicting reservations.
@@ -140,6 +152,7 @@ pub struct AccountBook {
     pending: Mutex<Vec<PendingExposure>>,
     limits: Vec<Limit>,
     unhedged_limits: Vec<UnhedgedLimit>,
+    gap: Option<GapBudget>,
 }
 
 impl AccountBook {
@@ -170,6 +183,7 @@ impl AccountBook {
             pending: Mutex::new(open_orders),
             limits,
             unhedged_limits: Vec::new(),
+            gap: None,
         })
     }
 
@@ -185,6 +199,12 @@ impl AccountBook {
         }
         self.unhedged_limits.extend(limits);
         Ok(self)
+    }
+
+    // keep: The gap budget must cover the same custody account as this book.
+    pub fn with_gap_budget(mut self, budget: GapBudget) -> Self {
+        self.gap = Some(budget);
+        self
     }
 
     pub fn check_unhedged(&self, now_ms: u64) -> Result<(), Rejection> {
@@ -217,7 +237,46 @@ impl AccountBook {
     }
 
     pub fn reserve(&self, now_ms: u64, proposed: Vec<PendingExposure>) -> Result<(), Rejection> {
+        if self.gap.is_some() {
+            return Err(Rejection::GapRequestRequired);
+        }
         let mut pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
+        self.check(&pending, now_ms, &proposed)?;
+        pending.extend(proposed);
+        Ok(())
+    }
+
+    // keep: Both checks run under the exposure lock; a rejection from either leaves neither a gap hold nor pending exposure.
+    // keep: A replayed id adds no exposure because its first admission already did.
+    pub fn reserve_with_gap(
+        &self,
+        now_ms: u64,
+        proposed: Vec<PendingExposure>,
+        id: u64,
+        request: &GapRequest,
+    ) -> Result<Admission, Rejection> {
+        let gap = self.gap.as_ref().ok_or(Rejection::InvalidPolicy)?;
+        if proposed.iter().any(|row| {
+            row.exposure.strategy != request.strategy || row.exposure.group != request.group
+        }) {
+            return Err(Rejection::InvalidExposure);
+        }
+        let mut pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
+        let admission = gap.reserve_with(id, request, now_ms, || {
+            self.check(&pending, now_ms, &proposed)
+        })?;
+        if admission == Admission::Reserved {
+            pending.extend(proposed);
+        }
+        Ok(admission)
+    }
+
+    fn check(
+        &self,
+        pending: &[PendingExposure],
+        now_ms: u64,
+        proposed: &[PendingExposure],
+    ) -> Result<(), Rejection> {
         self.check_unhedged(now_ms)?;
         if proposed.is_empty() {
             return Err(Rejection::InvalidExposure);
@@ -237,7 +296,6 @@ impl AccountBook {
                 })));
             }
         }
-        pending.extend(proposed);
         Ok(())
     }
 

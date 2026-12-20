@@ -340,14 +340,28 @@ impl GapBudget {
         request: &GapRequest,
         now_ms: u64,
     ) -> Result<Admission, GapError> {
+        self.reserve_with(id, request, now_ms, || Ok(()))
+    }
+
+    // keep: `also` runs under this lock after the gap check passes; its rejection records nothing, so neither budget holds.
+    pub fn reserve_with<E: From<GapError>>(
+        &self,
+        id: u64,
+        request: &GapRequest,
+        now_ms: u64,
+        also: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Admission, E> {
         let mut ledger = self.ledger.lock().map_err(|_| GapError::Unavailable)?;
         if let Some(decision) = ledger.get(&id) {
             if !same_request(&decision.request, request) {
-                return Err(GapError::Conflict);
+                return Err(GapError::Conflict.into());
             }
-            return decision.outcome.clone().map(|_| Admission::Replay);
+            return Ok(decision.outcome.clone().map(|_| Admission::Replay)?);
         }
         let outcome = self.admit(&ledger, request, now_ms);
+        if outcome.is_ok() {
+            also()?;
+        }
         ledger.insert(
             id,
             Reservation {
@@ -358,7 +372,7 @@ impl GapBudget {
                 verified: true,
             },
         );
-        outcome.map(|_| Admission::Reserved)
+        Ok(outcome.map(|_| Admission::Reserved)?)
     }
 
     pub fn revalue(
