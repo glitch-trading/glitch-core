@@ -200,7 +200,7 @@ impl Create {
     pub fn valid(&self) -> bool {
         self.auth_ref.is_none()
             && self.rest_settings.is_none()
-            && self.identified()
+            && valid_identity(&self.id, &self.start)
             && CONNECTORS.iter().any(|connector| {
                 self.connector == connector.kind
                     && match connector.custom_endpoint {
@@ -217,13 +217,10 @@ impl Create {
                     && (connector.kind != BINANCE_FUNDING || self.start.ends_with("-01"))
             })
     }
+}
 
-    fn identified(&self) -> bool {
-        self.id.starts_with(PREFIX)
-            && self.id.len() > PREFIX.len()
-            && valid_id(&self.id)
-            && date(&self.start).is_ok()
-    }
+pub(crate) fn valid_identity(id: &str, start: &str) -> bool {
+    id.starts_with(PREFIX) && id.len() > PREFIX.len() && valid_id(id) && date(start).is_ok()
 }
 
 pub(crate) fn valid_subgraph_endpoint(value: &str) -> bool {

@@ -3,11 +3,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{Connector, RestSettings};
-use crate::{
-    Result,
-    coverage::{date, valid_id},
-    user_feeds::PREFIX,
-};
+use crate::{Result, coverage::date, user_feeds::valid_identity};
 
 const REST: &str = "rest_candles";
 const REST_INTERVALS: &[i64] = &[60, 1440];
@@ -99,20 +95,13 @@ impl RestDefinition {
 
     fn valid(&self) -> bool {
         self.connector == REST
-            && self.identified()
+            && valid_identity(&self.id, &self.start)
             && valid_endpoint(&self.endpoint)
             && self.rest_settings.valid(&self.endpoint)
             && self.auth_ref.as_deref().is_none_or(valid_auth_ref)
             && valid_pair(&self.instrument)
             && REST_INTERVALS.contains(&self.interval_minutes)
             && self.start.as_str() >= REST_EARLIEST
-    }
-
-    fn identified(&self) -> bool {
-        self.id.starts_with(PREFIX)
-            && self.id.len() > PREFIX.len()
-            && valid_id(&self.id)
-            && date(&self.start).is_ok()
     }
 }
 
