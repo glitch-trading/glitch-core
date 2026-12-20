@@ -23,6 +23,8 @@ pub enum Error {
     UnknownDecision(String),
     #[error("decision {0} was already resolved differently")]
     ResolutionConflict(String),
+    #[error("decision {0} uses its own probability as its reference")]
+    Reference(String),
     #[error("resolution of {0} precedes its forecast")]
     Chronology(String),
     #[error("track record is open in another process")]
@@ -178,7 +180,7 @@ impl TrackRecord {
             }
             report.decisions += 1;
             let outcome = match resolution {
-                Some(resolution) if resolution.resolved_at_ms <= as_of_ms => resolution.outcome,
+                Some(resolution) if resolution.resolved_at_ms < as_of_ms => resolution.outcome,
                 _ => {
                     report.unresolved += 1;
                     continue;
@@ -250,8 +252,13 @@ impl TrackRecord {
             .decisions
             .get(decision_id)
             .ok_or_else(|| Error::UnknownDecision(decision_id.to_owned()))?;
-        let report = self.report(&decision.strategy_version, config, decision.forecast_at_ms)?;
-        let weight = report.shrinkage_weight;
+        // keep: A reference equal to p would switch shrinkage off.
+        if decision.probability.compare(&decision.reference).is_eq() {
+            return Err(Error::Reference(decision_id.to_owned()));
+        }
+        let weight = self
+            .report(&decision.strategy_version, config, decision.forecast_at_ms)?
+            .shrinkage_weight;
         let zero = zero()?;
         let p = &decision.probability;
         let deviation = p.checked_sub(&decision.reference)?;
@@ -263,7 +270,8 @@ impl TrackRecord {
         // keep: The margin applies below both p and its shrunk value, so the edge never exceeds the raw edge.
         let humble = max(min(shrunk, *p).checked_sub(&config.humility_margin)?, zero);
         let raw_edge = max(p.checked_sub(cost)?, zero);
-        let edge = if report.proven {
+        // keep: Weight is positive only for a proven version that beats its references.
+        let edge = if weight.compare(&zero).is_gt() {
             max(humble.checked_sub(cost)?, zero)
         } else {
             zero

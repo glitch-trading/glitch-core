@@ -180,10 +180,12 @@ fn a_version_worse_than_its_references_has_no_edge() {
     assert!(report.proven);
     assert_eq!(text(&report.brier.unwrap()), "0.810000000000000000");
     assert_eq!(text(&report.shrinkage_weight), "0");
-    let correction = correct(&mut record, 200, "0.9", "0.5", "0.5");
-    assert_eq!(text(&correction.raw_edge), "0.4");
-    assert_eq!(text(&correction.edge), "0");
-    assert_eq!(text(&correction.cap_size(&dec("100"), 0).unwrap()), "0");
+    for (id, reference) in (200..).zip(["0.5", "0.6", "0.89", "0.91"]) {
+        let correction = correct(&mut record, id, "0.9", reference, "0.5");
+        assert_eq!(text(&correction.raw_edge), "0.4");
+        assert_eq!(text(&correction.edge), "0", "reference {reference}");
+        assert_eq!(text(&correction.cap_size(&dec("100"), 0).unwrap()), "0");
+    }
 }
 
 #[test]
@@ -193,8 +195,11 @@ fn correction_reads_the_journaled_reference_at_forecast_time() {
         record.correct("decision-404", &config(), &dec("0.5")),
         Err(Error::UnknownDecision(_))
     ));
-    let own = correct(&mut record, 200, "0.9", "0.9", "0.5");
-    assert_eq!(text(&own.probability), "0.880000000000000000");
+    record.apply(&forecast(200, "0.9", "0.90")).unwrap();
+    assert!(matches!(
+        record.correct("decision-200", &config(), &dec("0.5")),
+        Err(Error::Reference(_))
+    ));
     let market = correct(&mut record, 201, "0.9", "0.5", "0.5");
     assert_eq!(text(&market.probability), "0.532000000000000000");
     let mut early = forecast(202, "0.9", "0.5");
@@ -228,12 +233,42 @@ fn below_minimum_and_voided_markets_leave_edge_at_zero() {
 #[test]
 fn resolutions_after_the_decision_time_do_not_count() {
     let record = record(&fixture(20));
-    let before_last = record.report(VERSION, &config(), 1_018).unwrap();
+    let before_last = record.report(VERSION, &config(), 1_019).unwrap();
     assert_eq!((before_last.resolved, before_last.unresolved), (19, 3));
     assert!(!before_last.proven);
+    let same_millisecond = record.report(VERSION, &config(), 1_018).unwrap();
+    assert_eq!(
+        (same_millisecond.resolved, same_millisecond.unresolved),
+        (18, 4)
+    );
     let other = record.report("strategy-v2", &config(), 10_000).unwrap();
     assert_eq!((other.decisions, other.resolved), (0, 0));
     assert!(other.brier.is_none());
+}
+
+#[test]
+fn a_decision_never_counts_toward_its_own_correction() {
+    let mut record = record(&fixture(19));
+    let mut own = forecast(200, "0.9", "0.5");
+    if let Event::Decision(decision) = &mut own {
+        decision.forecast_at_ms = 5_000;
+    }
+    record.apply(&own).unwrap();
+    record
+        .apply(&Event::Resolution(Resolution {
+            decision_id: "decision-200".to_owned(),
+            outcome: Outcome::Yes,
+            resolved_at_ms: 5_000,
+        }))
+        .unwrap();
+    let report = record.report(VERSION, &config(), 5_000).unwrap();
+    assert_eq!((report.resolved, report.unresolved), (19, 2));
+    assert!(!report.proven);
+    let correction = record
+        .correct("decision-200", &config(), &dec("0.5"))
+        .unwrap();
+    assert_eq!(text(&correction.shrinkage_weight), "0");
+    assert_eq!(text(&correction.edge), "0");
 }
 
 #[test]
