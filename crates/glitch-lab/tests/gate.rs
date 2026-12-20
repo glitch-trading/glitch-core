@@ -547,7 +547,7 @@ fn declared_diagnostics_report_exposure_without_changing_gates() {
     for window in windows {
         let tails = &window["tails"];
         assert_eq!(tails["expected_shortfall_level"], "0.05", "{window}");
-        assert!(tails["worst_month"]["net"].is_string(), "{window}");
+        assert_eq!(tails["worst_month"]["net"], window["net"], "{window}");
         assert!(tails["expected_shortfall"].is_string(), "{window}");
         assert!(
             !depth(tails).compare(&development_depth).is_gt(),
