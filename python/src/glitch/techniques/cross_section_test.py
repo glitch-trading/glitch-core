@@ -6,12 +6,14 @@ from random import Random
 import pytest
 
 from glitch.techniques.cross_section import (
+    Coverage,
     Decision,
     Factor,
     Listing,
     MissingRule,
     PaperResult,
     Params,
+    Status,
     Universe,
     coverage,
     decide,
@@ -294,6 +296,28 @@ def test_open_book_pays_the_exit_cost_at_the_end_of_the_sample() -> None:
     assert run_paper(rows, ()).liquidation is None
 
 
+def test_open_book_exits_a_name_without_a_final_bar_at_its_last_close() -> None:
+    book = (("AAA", Decimal("0.5")), ("BBB", Decimal("-0.5")))
+    rows = (
+        Bar("AAA", GRID[0], Decimal(100)),
+        Bar("BBB", GRID[0], Decimal(100)),
+        Bar("AAA", GRID[1], Decimal(100)),
+        Bar("BBB", GRID[1], Decimal(120)),
+        Bar("AAA", GRID[2], Decimal(110)),
+    )
+    decisions = (
+        Decision(GRID[0], "rebalance", book),
+        Decision(GRID[1], "hold", book),
+        Decision(GRID[2], "hold", book),
+    )
+    result = run_paper(rows, decisions)
+    assert result.liquidation is not None and result.liquidation.t_ms == GRID[2]
+    assert result.liquidation.turnover == 5 * Decimal(110) + 5 * Decimal(120)
+    assert result.liquidation.fee == Decimal("0.5175") and result.liquidation.slippage == Decimal("0.115")
+    entry = Decimal("0.45") + Decimal("0.1")
+    assert result.equity[-1] == Decimal(1000) - entry - 5 * 20 + 5 * 10 - Decimal("0.6325")
+
+
 def test_exit_cost_rounds_against_the_trader() -> None:
     book = (("AAA", Decimal("0.5")), ("BBB", Decimal("-0.5")))
     rows = (Bar("AAA", GRID[0], Decimal(1)), Bar("BBB", GRID[0], Decimal(1)))
@@ -339,6 +363,16 @@ def test_coverage_counts_statuses_and_flags_a_thin_run() -> None:
     thin = coverage(decide(rows, late, params(), GRID), min_rebalances=3)
     assert thin.counts["below_minimum"] == 3 and thin.counts["rebalance"] == 2
     assert thin.power_limited
+    with pytest.raises(TypeError):
+        report.counts["rebalance"] = 99  # type: ignore[index]
+    assert report.counts["rebalance"] == 5
+
+
+def test_coverage_copies_and_freezes_caller_counts() -> None:
+    counts: dict[Status, int] = {"rebalance": 1}
+    report = Coverage(counts, min_rebalances=1)
+    counts["rebalance"] = 0
+    assert report.counts["rebalance"] == 1 and not report.power_limited
 
 
 @pytest.mark.parametrize("minimum", [0, -1, True])

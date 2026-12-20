@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_UP, Context, Decimal, Inexact, localcontext
+from types import MappingProxyType
 from typing import ClassVar, Literal, Protocol
 
 type Factor = Literal["momentum", "volume"]
@@ -124,6 +125,9 @@ def decide(rows: Sequence[RankBar], universe: Universe, params: Params, grid: Se
 class Coverage:
     counts: Mapping[Status, int]
     min_rebalances: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "counts", MappingProxyType(dict(self.counts)))
 
     @property
     def power_limited(self) -> bool:
