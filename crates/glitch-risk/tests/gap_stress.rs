@@ -6,8 +6,8 @@ use std::thread;
 
 use glitch_num::Dec;
 use glitch_risk::gap_stress::{
-    DEFAULT_GAP_SIGMAS, GapBudget, GapError, GapLimits, GapRejection, GapRequest, GapScenario, Leg,
-    Product, Scope, Side, Volatility,
+    DEFAULT_ESTIMATOR, DEFAULT_GAP_SIGMAS, GapBudget, GapError, GapLimits, GapRejection,
+    GapRequest, GapScenario, Leg, PeriodReturn, Product, Scope, Side, Volatility,
 };
 use glitch_risk::paper_reservations::Admission;
 
@@ -550,4 +550,94 @@ fn rejects_invalid_budgets() {
         ));
     }
     assert!(GapBudget::new(scenario(), dec("10000"), limits("100", "100")).is_ok());
+}
+
+fn returns(samples: &[(&str, u64)]) -> Vec<PeriodReturn> {
+    samples
+        .iter()
+        .map(|(value, closed_ms)| PeriodReturn {
+            value: dec(value),
+            closed_ms: *closed_ms,
+        })
+        .collect()
+}
+
+#[test]
+fn the_default_estimator_feeds_the_scenario_from_completed_returns() {
+    let closed = NOW - 60_000;
+    let estimate = Volatility::ewma(dec("0.0001"), &returns(&[("0.01", closed)]), NOW).unwrap();
+    assert_dec(estimate.sigma, "0.01");
+    assert_eq!(estimate.estimator, DEFAULT_ESTIMATOR);
+    assert_eq!(estimate.as_of_ms, closed);
+
+    let default = GapScenario::new(
+        "gap-v1",
+        DEFAULT_ESTIMATOR,
+        dec(DEFAULT_GAP_SIGMAS),
+        MAX_AGE,
+    )
+    .unwrap();
+    let leg = |volatility: Volatility| Leg::Linear {
+        product: Product::Perpetual,
+        side: Side::Long,
+        notional: dec("1000"),
+        stop: Some(dec("0.02")),
+        volatility: Some(volatility),
+        max_loss: None,
+    };
+    assert_dec(
+        default.group_loss(&[leg(estimate.clone())], NOW).unwrap(),
+        "50",
+    );
+    assert_eq!(
+        default
+            .group_loss(&[leg(estimate.clone())], closed + MAX_AGE + 1)
+            .err(),
+        Some(GapError::StaleVolatility(0))
+    );
+    assert_eq!(
+        scenario().group_loss(&[leg(estimate)], NOW).err(),
+        Some(GapError::MissingVolatility(0))
+    );
+}
+
+#[test]
+fn the_default_estimator_rounds_sigma_up() {
+    let samples = returns(&[("0.02", NOW - 2), ("-0.01", NOW - 1)]);
+    let sigma = Volatility::ewma(dec("0.0001"), &samples, NOW)
+        .unwrap()
+        .sigma;
+    let variance = dec("0.00011692");
+    let below = sigma.checked_sub(&dec("1e-24")).unwrap();
+    assert!(
+        sigma
+            .checked_mul(&sigma)
+            .unwrap()
+            .compare(&variance)
+            .is_ge()
+    );
+    assert!(
+        below
+            .checked_mul(&below)
+            .unwrap()
+            .compare(&variance)
+            .is_lt()
+    );
+}
+
+#[test]
+fn the_default_estimator_rejects_unusable_history() {
+    let rejected = |seed: &str, samples: &[(&str, u64)]| {
+        assert_eq!(
+            Volatility::ewma(dec(seed), &returns(samples), NOW).map(|_| ()),
+            Err(GapError::InvalidVolatility),
+            "seed {seed}, samples {samples:?}"
+        );
+    };
+    rejected("0.0001", &[]);
+    rejected("0.0001", &[("0.01", NOW + 1)]);
+    rejected("0.0001", &[("0.01", NOW - 1), ("0.01", NOW - 1)]);
+    rejected("0.0001", &[("0.01", NOW - 1), ("0.01", NOW - 2)]);
+    rejected("-0.0001", &[("0.01", NOW - 1)]);
+    rejected("0", &[("0", NOW - 1)]);
 }

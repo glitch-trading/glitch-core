@@ -6,11 +6,14 @@ use std::sync::Mutex;
 
 use glitch_num::{Dec, NumError, RoundingMode};
 
+use crate::paper::{DEFAULT_EWMA_LAMBDA, ewma_variance};
 use crate::paper_reservations::Admission;
 
 const QUANTUM: i32 = -24;
 
 pub const DEFAULT_GAP_SIGMAS: &str = "3";
+// keep: The id binds the estimator's lambda and version; any change needs a new id.
+pub const DEFAULT_ESTIMATOR: &str = "ewma-lambda-0.94-v1";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GapError {
@@ -18,6 +21,7 @@ pub enum GapError {
     InvalidLimit,
     InvalidLeg(usize),
     MissingVolatility(usize),
+    InvalidVolatility,
     StaleVolatility(usize),
     Exceeded(Box<GapRejection>),
     Conflict,
@@ -107,6 +111,41 @@ pub struct Volatility {
     pub sigma: Dec,
     pub estimator: String,
     pub as_of_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PeriodReturn {
+    pub value: Dec,
+    pub closed_ms: u64,
+}
+
+impl Volatility {
+    // keep: Use completed returns only; a return closing after the decision fails closed instead of being dropped.
+    pub fn ewma(
+        seed_variance: Dec,
+        returns: &[PeriodReturn],
+        now_ms: u64,
+    ) -> Result<Self, GapError> {
+        let last = returns.last().ok_or(GapError::InvalidVolatility)?;
+        let ordered = returns
+            .iter()
+            .zip(returns.iter().skip(1))
+            .all(|(earlier, later)| earlier.closed_ms < later.closed_ms);
+        if !ordered || last.closed_ms > now_ms {
+            return Err(GapError::InvalidVolatility);
+        }
+        let values: Vec<Dec> = returns.iter().map(|sample| sample.value).collect();
+        let variance = ewma_variance(Dec::parse(DEFAULT_EWMA_LAMBDA)?, seed_variance, &values)
+            .map_err(|_| GapError::InvalidVolatility)?;
+        if !variance.compare(&zero()?).is_gt() {
+            return Err(GapError::InvalidVolatility);
+        }
+        Ok(Self {
+            sigma: variance.sqrt_ceil(QUANTUM)?,
+            estimator: DEFAULT_ESTIMATOR.into(),
+            as_of_ms: last.closed_ms,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
