@@ -426,6 +426,8 @@ def test_funding_rounds_against_the_trader() -> None:
     received = funded({"AAA": hourly("0", "-0.000018", "0"), "BBB": hourly("0", "0", "0")}, quote_step=Decimal("0.01"))
     assert paid.funding == (FundingCharge(GRID[1], Decimal("-0.01")), FundingCharge(GRID[2], Decimal(0)))
     assert received.funding == (FundingCharge(GRID[1], Decimal(0)), FundingCharge(GRID[2], Decimal(0)))
+    below_step = funded({"AAA": hourly("0", "0.0004", "0"), "BBB": hourly("0", "0", "0")}, quote_step=Decimal(1))
+    assert below_step.funding == (FundingCharge(GRID[1], Decimal(-1)), FundingCharge(GRID[2], Decimal(0)))
 
 
 def test_flat_book_accrues_no_funding_and_unmodelled_runs_say_so() -> None:
@@ -452,8 +454,25 @@ def test_flat_book_accrues_no_funding_and_unmodelled_runs_say_so() -> None:
         ({"AAA": hourly("0", "0", "0"), "BBB": hourly("0", "0", "0")[::2]}, "one chronologically ordered event"),
         ({"AAA": hourly("0", "NaN", "0"), "BBB": hourly("0", "0", "0")}, "finite rates"),
         ({"AAA": (), "BBB": hourly("0", "0", "0")}, "non-empty"),
+        ({"AAA": hourly("0", "0", "0"), "BBB": hourly("0", "0", "0"), "ZZZ": hourly("0", "0", "0")}, "ZZZ has no bars"),
     ],
 )
 def test_incomplete_or_malformed_funding_rejects(funding: Mapping[str, Sequence[Rate]], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         funded(funding)
+
+
+@pytest.mark.parametrize("order", [(0, 2, 1), (0, 1, 1)])
+def test_paper_rejects_decisions_that_are_not_strictly_increasing(order: tuple[int, ...]) -> None:
+    decisions = tuple(Decision(GRID[index], "hold", HELD) for index in order)
+    with pytest.raises(ValueError, match="decisions must be strictly increasing in time"):
+        paper(
+            FLAT_ROWS,
+            decisions,
+            equity=Decimal(1000),
+            fee_rate=Decimal(0),
+            slippage_rate=Decimal(0),
+            size_step=Decimal("0.0001"),
+            quote_step=Decimal("0.000001"),
+            funding=None,
+        )

@@ -7,7 +7,7 @@ from decimal import ROUND_DOWN, ROUND_FLOOR, ROUND_UP, Context, Decimal, Inexact
 from types import MappingProxyType
 from typing import ClassVar, Literal, Protocol
 
-from ._inputs import FundingEvent
+from ._inputs import FundingEvent, consecutive_hours
 
 type Factor = Literal["momentum", "volume"]
 type MissingRule = Literal["skip", "reject"]
@@ -15,7 +15,6 @@ type Status = Literal["warmup", "rebalance", "hold", "skipped_missing", "skipped
 type Weights = tuple[tuple[str, Decimal], ...]
 
 WEIGHT_STEP = Decimal("0.00000001")
-HOUR_MS = 3_600_000
 _TRADING: frozenset[Status] = frozenset({"rebalance", "below_minimum", "delisting"})
 
 
@@ -187,8 +186,10 @@ def paper(
             raise ValueError("paper amounts must be finite and non-negative")
     if equity == 0 or size_step == 0 or quote_step == 0:
         raise ValueError("equity and precision steps must be positive")
+    if any(right.t_ms <= left.t_ms for left, right in zip(decisions, decisions[1:], strict=False)):
+        raise ValueError("decisions must be strictly increasing in time")
     if funding is not None:
-        _validate_funding(funding)
+        _validate_funding(funding, {bar.instrument for bar in rows})
     closes: Mapping[tuple[str, int], Decimal] = {(bar.instrument, bar.end_ms): bar.close for bar in rows}
     last: dict[str, Decimal] = {}
     held: dict[str, Decimal] = {}
@@ -235,14 +236,13 @@ def paper(
     return PaperResult(tuple(trades), tuple(curve), liquidation, None if funding is None else tuple(charges))
 
 
-def _validate_funding(funding: Mapping[str, Sequence[FundingEvent]]) -> None:
+def _validate_funding(funding: Mapping[str, Sequence[FundingEvent]], instruments: set[str]) -> None:
     for name, events in funding.items():
+        if name not in instruments:
+            raise ValueError(f"funding for {name} has no bars")
         if not events or any(not event.rate.is_finite() for event in events):
             raise ValueError(f"funding for {name} must be non-empty with finite rates")
-        if any(
-            right.time_ms // HOUR_MS != left.time_ms // HOUR_MS + 1
-            for left, right in zip(events, events[1:], strict=False)
-        ):
+        if not consecutive_hours(events):
             raise ValueError(f"funding for {name} must contain one chronologically ordered event per consecutive hour")
 
 
