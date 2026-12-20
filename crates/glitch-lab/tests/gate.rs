@@ -537,7 +537,25 @@ fn declared_diagnostics_report_exposure_without_changing_gates() {
     assert_eq!(report["holdout"]["periods"], 118);
     let windows = report["walk_forward_windows"].as_array().unwrap();
     assert_eq!(windows.len(), 6);
+    let depth = |tails: &Value| {
+        tails["max_drawdown"]["depth"]
+            .as_str()
+            .and_then(|depth| glitch_num::Dec::parse(depth).ok())
+            .unwrap()
+    };
+    let development_depth = depth(&report["development"]["tails"]);
+    for window in windows {
+        let tails = &window["tails"];
+        assert_eq!(tails["expected_shortfall_level"], "0.05", "{window}");
+        assert!(tails["worst_month"]["net"].is_string(), "{window}");
+        assert!(tails["expected_shortfall"].is_string(), "{window}");
+        assert!(
+            !depth(tails).compare(&development_depth).is_gt(),
+            "a window drawdown cannot exceed the full development drawdown: {window}"
+        );
+    }
     let html = funnel_html(&declared.path().join("registry.sqlite3")).unwrap();
+    assert!(!html.contains("<td colspan=\"4\">"), "window tails render");
     assert!(html.contains("Reference traded_instrument · Expected shortfall level 0.05"));
     assert!(html.contains("<th scope=\"row\">Holdout</th>"));
     assert!(html.contains("<th scope=\"row\">Window 6</th>"));
