@@ -9,6 +9,7 @@ from glitch.techniques.cross_section import (
     Coverage,
     Decision,
     Factor,
+    FundingCharge,
     Listing,
     MissingRule,
     PaperResult,
@@ -182,6 +183,7 @@ def run_paper(rows: Sequence[Bar], decisions: Sequence[Decision]) -> PaperResult
         slippage_rate=Decimal("0.0001"),
         size_step=Decimal("0.0001"),
         quote_step=Decimal("0.000001"),
+        funding=None,
     )
 
 
@@ -220,7 +222,7 @@ def test_paper_rejects_invalid_amounts(field: str, value: Decimal, message: str)
         "quote_step": Decimal(1),
     }
     with pytest.raises(ValueError, match=message):
-        paper(panel(), (), **(amounts | {field: value}))
+        paper(panel(), (), **(amounts | {field: value}), funding=None)
 
 
 def test_paper_rejects_a_target_without_an_observed_price() -> None:
@@ -256,6 +258,7 @@ def test_paper_stops_when_costs_exhaust_equity(fee_rate: Decimal) -> None:
             slippage_rate=Decimal(0),
             size_step=Decimal(1),
             quote_step=Decimal(1),
+            funding=None,
         )
 
 
@@ -329,6 +332,7 @@ def test_exit_cost_rounds_against_the_trader() -> None:
         slippage_rate=Decimal(0),
         size_step=Decimal(1),
         quote_step=Decimal("0.01"),
+        funding=None,
     )
     assert result.liquidation is not None
     assert result.liquidation.turnover == Decimal(10)
@@ -348,6 +352,7 @@ def test_exit_cost_that_exhausts_equity_rejects() -> None:
             slippage_rate=Decimal(0),
             size_step=Decimal(1),
             quote_step=Decimal(1),
+            funding=None,
         )
 
 
@@ -379,3 +384,76 @@ def test_coverage_copies_and_freezes_caller_counts() -> None:
 def test_coverage_requires_a_positive_declared_minimum(minimum: int) -> None:
     with pytest.raises(ValueError, match="positive integer"):
         coverage((), min_rebalances=minimum)
+
+
+@dataclass(frozen=True)
+class Rate:
+    time_ms: int
+    rate: Decimal
+
+
+def hourly(*rates: str) -> tuple[Rate, ...]:
+    return tuple(Rate(t_ms, Decimal(rate)) for t_ms, rate in zip(GRID, rates, strict=False))
+
+
+HELD = (("AAA", Decimal("0.5")), ("BBB", Decimal("-0.5")))
+FLAT_ROWS = tuple(Bar(name, t_ms, Decimal(100)) for t_ms in GRID[:3] for name in ("AAA", "BBB"))
+
+
+def funded(funding: Mapping[str, Sequence[Rate]], *, quote_step: Decimal = Decimal("0.000001")) -> PaperResult:
+    decisions = (Decision(GRID[0], "rebalance", HELD), Decision(GRID[1], "hold", HELD), Decision(GRID[2], "hold", HELD))
+    return paper(
+        FLAT_ROWS,
+        decisions,
+        equity=Decimal(1000),
+        fee_rate=Decimal(0),
+        slippage_rate=Decimal(0),
+        size_step=Decimal("0.0001"),
+        quote_step=quote_step,
+        funding=funding,
+    )
+
+
+def test_held_legs_pay_and_receive_funding_after_entry() -> None:
+    result = funded({"AAA": hourly("0.5", "0.0001", "0.0001"), "BBB": hourly("0.5", "0.0002", "-0.0001")})
+    assert result.funding == (FundingCharge(GRID[1], Decimal("0.05")), FundingCharge(GRID[2], Decimal("-0.1")))
+    assert result.funding_modelled
+    assert result.equity == (Decimal(1000), Decimal("1000.05"), Decimal("999.95"))
+
+
+def test_funding_rounds_against_the_trader() -> None:
+    paid = funded({"AAA": hourly("0", "0.00002", "0"), "BBB": hourly("0", "0", "0")}, quote_step=Decimal("0.01"))
+    received = funded({"AAA": hourly("0", "-0.000018", "0"), "BBB": hourly("0", "0", "0")}, quote_step=Decimal("0.01"))
+    assert paid.funding == (FundingCharge(GRID[1], Decimal("-0.01")), FundingCharge(GRID[2], Decimal(0)))
+    assert received.funding == (FundingCharge(GRID[1], Decimal(0)), FundingCharge(GRID[2], Decimal(0)))
+
+
+def test_flat_book_accrues_no_funding_and_unmodelled_runs_say_so() -> None:
+    flat = paper(
+        FLAT_ROWS,
+        (Decision(GRID[0], "below_minimum", ()),),
+        equity=Decimal(1000),
+        fee_rate=Decimal(0),
+        slippage_rate=Decimal(0),
+        size_step=Decimal(1),
+        quote_step=Decimal(1),
+        funding={},
+    )
+    assert flat.funding == () and flat.funding_modelled
+    assert run_paper(panel(), ()).funding is None
+
+
+@pytest.mark.parametrize(
+    ("funding", "message"),
+    [
+        ({"AAA": hourly("0", "0", "0")}, "funding for BBB does not cover"),
+        ({"AAA": hourly("0", "0", "0"), "BBB": hourly("0", "0")}, "funding for BBB does not cover"),
+        ({"AAA": hourly("0", "0", "0"), "BBB": hourly("0", "0", "0")[1:]}, "funding for BBB does not cover"),
+        ({"AAA": hourly("0", "0", "0"), "BBB": hourly("0", "0", "0")[::2]}, "one chronologically ordered event"),
+        ({"AAA": hourly("0", "NaN", "0"), "BBB": hourly("0", "0", "0")}, "finite rates"),
+        ({"AAA": (), "BBB": hourly("0", "0", "0")}, "non-empty"),
+    ],
+)
+def test_incomplete_or_malformed_funding_rejects(funding: Mapping[str, Sequence[Rate]], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        funded(funding)
