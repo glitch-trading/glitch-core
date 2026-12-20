@@ -3,10 +3,10 @@ use std::ops::RangeInclusive;
 use std::sync::Mutex;
 
 use glitch_num::{Dec, NumError};
-use glitch_risk::gap_stress::{GapBudget, GapError, GapRequest};
+use glitch_risk::gap_stress::{self, GapBudget, GapError, GapRequest, Leg, Side};
 use glitch_risk::paper_reservations::Admission;
 
-use crate::position_plan::InstrumentId;
+use crate::position_plan::{InstrumentId, Product};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -130,6 +130,8 @@ pub enum Rejection {
     Unavailable,
     #[error("this book has a gap budget; reserve with a gap request")]
     GapRequestRequired,
+    #[error("a gap budget needs a book without positions or open orders; they carry no gap hold")]
+    UnseededGapBudget,
     #[error("gap stress rejected the increase: {0:?}")]
     Gap(GapError),
     #[error("proposed exposure exceeds {:?}", .0.limit)]
@@ -149,7 +151,7 @@ pub struct AccountBook {
     window: RangeInclusive<u64>,
     valuations: BTreeMap<InstrumentId, Valuation>,
     confirmed: Vec<Exposure>,
-    pending: Mutex<Vec<PendingExposure>>,
+    pending: Mutex<Reservations>,
     limits: Vec<Limit>,
     unhedged_limits: Vec<UnhedgedLimit>,
     gap: Option<GapBudget>,
@@ -180,7 +182,10 @@ impl AccountBook {
             window,
             valuations,
             confirmed,
-            pending: Mutex::new(open_orders),
+            pending: Mutex::new(Reservations {
+                rows: open_orders,
+                admitted: BTreeMap::new(),
+            }),
             limits,
             unhedged_limits: Vec::new(),
             gap: None,
@@ -201,10 +206,13 @@ impl AccountBook {
         Ok(self)
     }
 
-    // keep: The gap budget must cover the same custody account as this book.
-    pub fn with_gap_budget(mut self, budget: GapBudget) -> Self {
+    pub fn with_gap_budget(mut self, budget: GapBudget) -> Result<Self, Rejection> {
+        let pending = self.pending.get_mut().map_err(|_| Rejection::Unavailable)?;
+        if !self.confirmed.is_empty() || !pending.rows.is_empty() {
+            return Err(Rejection::UnseededGapBudget);
+        }
         self.gap = Some(budget);
-        self
+        Ok(self)
     }
 
     pub fn check_unhedged(&self, now_ms: u64) -> Result<(), Rejection> {
@@ -241,13 +249,13 @@ impl AccountBook {
             return Err(Rejection::GapRequestRequired);
         }
         let mut pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
-        self.check(&pending, now_ms, &proposed)?;
-        pending.extend(proposed);
+        self.check(&pending.rows, now_ms, &proposed)?;
+        pending.rows.extend(proposed);
         Ok(())
     }
 
     // keep: Both checks run under the exposure lock; a rejection from either leaves neither a gap hold nor pending exposure.
-    // keep: A replayed id adds no exposure because its first admission already did.
+    // keep: A replayed id adds no exposure because its first admission already did; it must repeat that exposure.
     pub fn reserve_with_gap(
         &self,
         now_ms: u64,
@@ -262,21 +270,28 @@ impl AccountBook {
             return Err(Rejection::InvalidExposure);
         }
         let mut pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
+        if let Some(admitted) = pending.admitted.get(&id)
+            && !same_exposures(admitted, &proposed)
+        {
+            return Err(GapError::Conflict.into());
+        }
         let admission = gap.reserve_with(id, request, now_ms, || {
-            self.check(&pending, now_ms, &proposed)
+            let additions = self.check(&pending.rows, now_ms, &proposed)?;
+            bind_legs(&additions, &request.legs)
         })?;
         if admission == Admission::Reserved {
-            pending.extend(proposed);
+            pending.admitted.insert(id, proposed.clone());
+            pending.rows.extend(proposed);
         }
         Ok(admission)
     }
 
-    fn check(
+    fn check<'a>(
         &self,
         pending: &[PendingExposure],
         now_ms: u64,
-        proposed: &[PendingExposure],
-    ) -> Result<(), Rejection> {
+        proposed: &'a [PendingExposure],
+    ) -> Result<Vec<Priced<'a>>, Rejection> {
         self.check_unhedged(now_ms)?;
         if proposed.is_empty() {
             return Err(Rejection::InvalidExposure);
@@ -296,7 +311,7 @@ impl AccountBook {
                 })));
             }
         }
-        Ok(())
+        Ok(additions)
     }
 
     fn price<'a>(
@@ -350,6 +365,52 @@ impl AccountBook {
 
 fn pending_price(row: &PendingExposure) -> (&Exposure, Option<Dec>) {
     (&row.exposure, Some(row.fill_price_ceiling))
+}
+
+struct Reservations {
+    rows: Vec<PendingExposure>,
+    admitted: BTreeMap<u64, Vec<PendingExposure>>,
+}
+
+// keep: Each gap leg must state the side and product of its row, with notional at least the row's priced gross.
+fn bind_legs(additions: &[Priced<'_>], legs: &[Leg]) -> Result<(), Rejection> {
+    let zero = Dec::parse("0")?;
+    let bound = additions.len() == legs.len()
+        && additions.iter().zip(legs).all(|(row, leg)| {
+            let product = match row.exposure.instrument.product {
+                Product::Spot {} => gap_stress::Product::Spot,
+                Product::Perpetual {} => gap_stress::Product::Perpetual,
+                Product::Future { .. } | Product::Binary { .. } => return false,
+            };
+            let side = match row.signed.compare(&zero) {
+                std::cmp::Ordering::Less => Side::Short,
+                std::cmp::Ordering::Greater => Side::Long,
+                std::cmp::Ordering::Equal => return false,
+            };
+            matches!(leg, Leg::Linear { product: leg_product, side: leg_side, notional, .. }
+                if *leg_product == product && *leg_side == side && notional.compare(&row.gross).is_ge())
+        });
+    if bound {
+        Ok(())
+    } else {
+        Err(Rejection::InvalidExposure)
+    }
+}
+
+fn same_exposures(first: &[PendingExposure], second: &[PendingExposure]) -> bool {
+    let same = |left: &Dec, right: &Dec| left.compare(right).is_eq();
+    first.len() == second.len()
+        && first.iter().zip(second).all(|(left, right)| {
+            let (one, other) = (&left.exposure, &right.exposure);
+            one.instrument == other.instrument
+                && one.strategy == other.strategy
+                && one.group == other.group
+                && one.leg == other.leg
+                && same(&one.quantity, &other.quantity)
+                && same(&one.margin, &other.margin)
+                && same(&one.committed_cash, &other.committed_cash)
+                && same(&left.fill_price_ceiling, &right.fill_price_ceiling)
+        })
 }
 
 struct Priced<'a> {
