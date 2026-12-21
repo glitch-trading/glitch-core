@@ -2,7 +2,7 @@ use std::{fs, path::Path};
 
 use glitch_canon::{Strict, sha256_hex};
 use glitch_num::Dec;
-use glitch_stats::exposure::{regress, tails};
+use glitch_stats::exposure::{Tails, regress, tails};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -191,6 +191,13 @@ fn regression(strategy: Option<&[f64]>, reference: Option<&[f64]>) -> Value {
     }
 }
 
+fn tails_value(tails: Option<Tails>) -> Value {
+    tails.map_or_else(
+        || json!({"unavailable_reason": "undefined_tails"}),
+        |tails| json!(tails),
+    )
+}
+
 fn traded_opens(replay: &Replay) -> Vec<Dec> {
     replay.prices.iter().map(|(open, _)| *open).collect()
 }
@@ -221,7 +228,7 @@ fn sample(
             series(units, &net, &traded_opens(replay)).as_deref(),
             series(units, &references, opens).as_deref(),
         ),
-        "tails": tails.map_or_else(|| json!({"unavailable_reason": "undefined_tails"}), |tails| json!(tails)),
+        "tails": tails_value(tails),
     })
 }
 
@@ -251,10 +258,15 @@ pub(super) fn report(
         let net: Vec<Dec> = replay.baseline.iter().map(|period| period.net).collect();
         let strategy = series(units, &net, &traded_opens(replay));
         let reference = series(units, &moves(opens)?, opens);
+        let ends = (0..net.len()).map(end_ms(0)).collect::<Option<Vec<_>>>();
         windows?
             .iter()
             .map(|window| {
                 let net = net.get(window.rows.clone())?;
+                let tails = ends
+                    .as_deref()
+                    .and_then(|ends| ends.get(window.rows.clone()))
+                    .and_then(|ends| tails(net, ends, &level).ok());
                 Some(json!({
                     "start_ms": window.start_ms,
                     "net": total(net.iter().copied())?.to_canonical_string(),
@@ -262,6 +274,7 @@ pub(super) fn report(
                         strategy.as_deref().and_then(|values| values.get(window.rows.clone())),
                         reference.as_deref().and_then(|values| values.get(window.rows.clone())),
                     ),
+                    "tails": tails_value(tails),
                 }))
             })
             .collect::<Option<Vec<_>>>()

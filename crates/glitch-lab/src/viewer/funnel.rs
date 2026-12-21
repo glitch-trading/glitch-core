@@ -313,17 +313,44 @@ fn render_ladder(rows: &mut String, gate: &serde_json::Value) -> std::fmt::Resul
     Ok(())
 }
 
+fn cell(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => html_text(text),
+        serde_json::Value::Null => "—".to_owned(),
+        other => html_text(&other.to_string()),
+    }
+}
+
+fn tail_cells(tails: &serde_json::Value) -> String {
+    if tails.is_null() {
+        return "<td colspan=\"4\">—</td>".to_owned();
+    }
+    if let Some(reason) = tails["unavailable_reason"].as_str() {
+        return format!("<td colspan=\"4\">{}</td>", html_text(reason));
+    }
+    let drawdown = &tails["max_drawdown"];
+    let recovered = if drawdown["recovered"] == true {
+        ""
+    } else {
+        " · not recovered"
+    };
+    let pointer = |path| cell(tails.pointer(path).unwrap_or(&serde_json::Value::Null));
+    format!(
+        "<td>{}</td><td>{}{recovered}</td><td>{} {}</td><td>{}</td>",
+        cell(&drawdown["depth"]),
+        cell(&drawdown["underwater_bars"]),
+        pointer("/worst_month/month"),
+        pointer("/worst_month/net"),
+        cell(&tails["expected_shortfall"])
+    )
+}
+
 fn render_diagnostics(rows: &mut String, report: &serde_json::Value) -> std::fmt::Result {
     rows.push_str("<h4>Exposure and tails · information only, not a gate</h4>");
     if report["status"] != "REPORTED" {
         rows.push_str("<p>No reference asset or expected shortfall level was declared.</p>");
         return Ok(());
     }
-    let cell = |value: &serde_json::Value| match value {
-        serde_json::Value::String(text) => html_text(text),
-        serde_json::Value::Null => "—".to_owned(),
-        other => html_text(&other.to_string()),
-    };
     let fit = |sample: &serde_json::Value, key: &str| {
         let regression = &sample["regression"];
         format!(
@@ -360,33 +387,13 @@ fn render_diagnostics(rows: &mut String, report: &serde_json::Value) -> std::fmt
             )?;
             continue;
         }
-        let tails = &sample["tails"];
-        let drawdown = &tails["max_drawdown"];
-        let recovered = if drawdown["recovered"] == true {
-            ""
-        } else {
-            " · not recovered"
-        };
         write!(
             rows,
-            "<tr><th scope=\"row\">{label}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
-             <td>{}{recovered}</td><td>{} {}</td><td>{}</td></tr>",
+            "<tr><th scope=\"row\">{label}</th><td>{}</td><td>{}</td><td>{}</td>{}</tr>",
             cell(&sample["net"]),
             fit(sample, "beta"),
             fit(sample, "alpha"),
-            cell(&drawdown["depth"]),
-            cell(&drawdown["underwater_bars"]),
-            cell(
-                tails
-                    .pointer("/worst_month/month")
-                    .unwrap_or(&serde_json::Value::Null)
-            ),
-            cell(
-                tails
-                    .pointer("/worst_month/net")
-                    .unwrap_or(&serde_json::Value::Null)
-            ),
-            cell(&tails["expected_shortfall"])
+            tail_cells(&sample["tails"])
         )?;
     }
     for (index, window) in report["walk_forward_windows"]
@@ -397,14 +404,39 @@ fn render_diagnostics(rows: &mut String, report: &serde_json::Value) -> std::fmt
     {
         write!(
             rows,
-            "<tr><th scope=\"row\">Window {}</th><td>{}</td><td>{}</td><td>{}</td>\
-             <td colspan=\"4\">—</td></tr>",
+            "<tr><th scope=\"row\">Window {}</th><td>{}</td><td>{}</td><td>{}</td>{}</tr>",
             index + 1,
             cell(&window["net"]),
             fit(window, "beta"),
-            fit(window, "alpha")
+            fit(window, "alpha"),
+            tail_cells(&window["tails"])
         )?;
     }
     rows.push_str("</tbody></table>");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::tail_cells;
+
+    #[test]
+    fn window_tail_cells_cover_legacy_unavailable_and_unrecovered_rows() {
+        assert_eq!(tail_cells(&json!(null)), "<td colspan=\"4\">—</td>");
+        assert_eq!(
+            tail_cells(&json!({"unavailable_reason": "undefined_tails"})),
+            "<td colspan=\"4\">undefined_tails</td>"
+        );
+        let tails = json!({
+            "max_drawdown": {"depth": "3", "underwater_bars": 2, "recovered": false},
+            "worst_month": {"month": "1970-01", "net": "-3"},
+            "expected_shortfall": "-2",
+        });
+        assert_eq!(
+            tail_cells(&tails),
+            "<td>3</td><td>2 · not recovered</td><td>1970-01 -3</td><td>-2</td>"
+        );
+    }
 }
