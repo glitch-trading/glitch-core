@@ -17,7 +17,7 @@ from typing import NotRequired, TypedDict, Unpack
 
 from glitch.engine import replay_hourly
 
-from ._events import read_event, reject_legacy_format
+from ._events import declarations, read_event, reject_legacy_format
 from ._events import trigger as trigger
 from ._protocol import (
     COMPOUND_TAG,
@@ -312,4 +312,10 @@ def backtest(
                 raise LookaheadViolation(prefix, index)
     if cancel.is_set():
         raise SandboxCancelled("Strategy run cancelled")
+    levels = declarations(ast.parse(source))[1].exit_levels()
+    if levels:
+        models = json.loads(config.get("paper_models_json", "{}"))
+        if "exit_limits" in models:
+            raise SandboxError("Declare stop_loss and take_profit in the strategy, not in paper models")
+        config["paper_models_json"] = json.dumps({**models, "exit_limits": levels}, separators=(",", ":"))
     return replay_hourly(bars, funding, signals, statistics=True, **config)

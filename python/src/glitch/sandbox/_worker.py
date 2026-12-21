@@ -380,6 +380,7 @@ def _signals(source: str, batch: Batch, params: object, events: list[Event] | No
     for event in events:
         if event.time_ns < previous:
             raise ValueError("Expected chronological events")
+        observed = event
         if hourly and schedule.kind != "candle":
             matched = schedule.due(event.time_ns)
             event = Event(event.time_ns, "clock", "", event.price)
@@ -389,6 +390,8 @@ def _signals(source: str, batch: Batch, params: object, events: list[Event] | No
             matched = event.time_ns != last_tick
             last_tick = event.time_ns
         previous = event.time_ns
+        if hourly or matched:
+            position = limits.touch(observed, position)
         if not matched:
             result.append(position if hourly else 2)
             continue
@@ -415,7 +418,7 @@ def _signals(source: str, batch: Batch, params: object, events: list[Event] | No
         target = local.get("target")
         if type(target) is not int or target not in (-1, 0, 1):
             raise ValueError("Set target to -1, 0 or 1 on every trigger")
-        position = limits.apply(event, position, target)
+        position = limits.apply(observed, position, target)
         result.append(position)
     return result
 

@@ -1,11 +1,14 @@
+import json
 import os
 import socket
 import struct
 from collections.abc import Iterator
 from contextlib import contextmanager
+from decimal import Decimal
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 import pytest
 from glitch.sandbox import (
@@ -113,3 +116,59 @@ def test_frame_rejects_oversized_declaration_before_reading_body() -> None:
         os.write(client.fileno(), struct.pack("!I", 1024))
         with pytest.raises(ValueError, match="exceeds its budget"):
             read_frame(server, 4, lambda: None)
+
+
+def _replay(monkeypatch: pytest.MonkeyPatch, source: str, bars: list[Bar]) -> dict[str, Any]:
+    from glitch.sandbox import _worker
+    from glitch.techniques._inputs import Batch
+
+    def in_process(
+        source: str, bars: list[Bar], funding: list[object], params: object, *_: object, **__: object
+    ) -> list[int]:
+        candles = tuple(_worker.Candle(t, t + HOUR_MS, *map(Decimal, prices)) for t, *prices in bars)
+        return list(_worker._signals(source, Batch(candles, (), "BTC", "venue"), params))
+
+    monkeypatch.setattr("glitch.sandbox._run", in_process)
+    replay: dict[str, Any] = json.loads(backtest(source, bars, [], None, cancel=Event(), **CONFIG))
+    return replay
+
+
+WICK: list[Bar] = [
+    (0, "100", "100.5", "99.5", "100"),
+    (HOUR_MS, "100", "100.5", "95", "99.5"),
+    (2 * HOUR_MS, "96", "97", "95", "96"),
+    (3 * HOUR_MS, "100", "100.5", "99.5", "100"),
+]
+
+
+def test_backtest_fills_intrabar_stop_at_the_level_and_stays_flat(monkeypatch: pytest.MonkeyPatch) -> None:
+    replay = _replay(monkeypatch, 'trigger("candle", "1h")\nrisk("stop_loss", 2)\ntarget = 1', WICK)
+    assert replay["engine_id"] == "hourly-paper-v3"
+    fills = replay["fills"]
+    assert isinstance(fills, list)
+    assert [(f["time_ms"], f["direction"], Decimal(f["price"]), f["exit"]) for f in fills] == [
+        (HOUR_MS, 1, Decimal(100), None),
+        (HOUR_MS, -1, Decimal(98), "stop_loss"),
+    ]
+    assert replay["stop_and_target_bars"] == 0
+
+
+def test_backtest_counts_bars_touching_stop_and_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    bars = [*WICK[:1], (HOUR_MS, "100", "104", "97", "101"), *WICK[2:]]
+    source = 'trigger("candle", "1h")\nrisk("stop_loss", 2)\nrisk("take_profit", 3)\ntarget = 1'
+    replay = _replay(monkeypatch, source, bars)
+    fills = replay["fills"]
+    assert isinstance(fills, list)
+    assert [(Decimal(f["price"]), f["exit"]) for f in fills[1:]] == [(Decimal(98), "stop_loss")]
+    statistics = replay["statistics"]
+    assert isinstance(statistics, dict)
+    assert replay["stop_and_target_bars"] == statistics["stop_and_target_bars"] == 1
+
+
+def test_backtest_without_price_limits_keeps_the_close_to_open_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
+    replay = _replay(monkeypatch, 'trigger("candle", "1h")\nrisk("max_hold", 1)\ntarget = 1', WICK)
+    assert replay["engine_id"] == "hourly-paper-v1"
+    assert "stop_and_target_bars" not in replay
+    fills = replay["fills"]
+    assert isinstance(fills, list)
+    assert all(set(fill) == {"time_ms", "direction", "quantity", "price", "fee", "reduce_only"} for fill in fills)

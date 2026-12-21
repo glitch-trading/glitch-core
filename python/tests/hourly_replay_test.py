@@ -111,6 +111,24 @@ def test_hourly_models_reject_invalid_declarations(section: str, field: str, val
         modeled_replay(models)
 
 
+@pytest.mark.parametrize(
+    "limits",
+    [{}, {"stop_loss_pct": "0"}, {"take_profit_pct": "100"}, {"stop_loss_pct": "x"}, {"trailing_pct": "1"}],
+)
+def test_hourly_exit_limits_reject_invalid_declarations(limits: dict[str, str]) -> None:
+    with pytest.raises(ValueError):
+        modeled_replay({"exit_limits": limits})
+
+
+def test_hourly_exit_limits_fill_inside_the_bar_under_a_new_engine_id() -> None:
+    result = json.loads(modeled_replay({**paper_models(), "exit_limits": {"take_profit_pct": "5"}}))
+    assert result["engine_id"] == "hourly-paper-v3"
+    exits = [(fill["time_ms"], Decimal(fill["price"]), fill["exit"]) for fill in result["fills"] if fill["exit"]]
+    assert exits == [(HOUR, Decimal(105), "take_profit")]
+    assert "impact_cost" in result["fills"][0]
+    assert result["stop_and_target_bars"] == result["statistics"]["stop_and_target_bars"] == 0
+
+
 def paper_models() -> dict[str, dict[str, str]]:
     return {
         "volatility_target": {"target": "0.01", "seed_variance": "0.000001", "annual_excess_return": "0.1"},
