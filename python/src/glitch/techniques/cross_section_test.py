@@ -430,6 +430,25 @@ def test_funding_rounds_against_the_trader() -> None:
     assert below_step.funding == (FundingCharge(GRID[1], Decimal(-1)), FundingCharge(GRID[2], Decimal(0)))
 
 
+def test_sparse_decisions_pay_every_hourly_event_since_the_previous_decision() -> None:
+    times = (GRID[0], GRID[3], GRID[6])
+    result = paper(
+        tuple(Bar(name, t_ms, Decimal(100)) for t_ms in times for name in ("AAA", "BBB")),
+        tuple(Decision(t_ms, "rebalance" if t_ms == times[0] else "hold", HELD) for t_ms in times),
+        equity=Decimal(1000),
+        fee_rate=Decimal(0),
+        slippage_rate=Decimal(0),
+        size_step=Decimal("0.0001"),
+        quote_step=Decimal("0.000001"),
+        funding={
+            "AAA": hourly("0.5", "0.0001", "0.0002", "0.0004", "0.0008", "0.0016", "0.0032", "0.5"),
+            "BBB": hourly(*["0"] * 8),
+        },
+    )
+    assert result.funding == (FundingCharge(times[1], Decimal("-0.35")), FundingCharge(times[2], Decimal("-2.8")))
+    assert result.equity == (Decimal(1000), Decimal("999.65"), Decimal("996.85"))
+
+
 def test_flat_book_accrues_no_funding_and_unmodelled_runs_say_so() -> None:
     flat = paper(
         FLAT_ROWS,
