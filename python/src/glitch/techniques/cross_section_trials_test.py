@@ -1,25 +1,37 @@
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from decimal import Decimal
 
 import pytest
 
+from glitch.techniques._inputs import FundingEvent
 from glitch.techniques.cross_section import Listing, Universe, coverage, decide
 from glitch.techniques.cross_section_test import GRID, NAMES, Bar, hourly, panel, params, run_paper, universe
-from glitch.techniques.cross_section_trials import Costs, TrialPlan, Variant, declare, evaluate
+from glitch.techniques.cross_section_trials import (
+    Costs,
+    Evaluated,
+    Ledger,
+    Rejected,
+    TrialPlan,
+    Variant,
+    declare,
+    evaluate,
+)
 
 COSTS = Costs(Decimal(1000), Decimal("0.00045"), Decimal("0.0001"), Decimal("0.0001"), Decimal("0.000001"))
 SMALL = Universe("small", tuple(Listing(name, 0) for name in NAMES[:4]), 4)
 GRID_PARAMS = (params(), params(factor="volume"), params(missing="reject"))
 
 
-def plan(min_rebalances: int = 3) -> TrialPlan:
-    return declare((universe(), SMALL), GRID_PARAMS, costs=COSTS, min_rebalances=min_rebalances)
+def plan(min_rebalances: int = 3, *, funded: bool = False) -> TrialPlan:
+    return declare(
+        (universe(), SMALL), GRID_PARAMS, grid=GRID, funded=funded, costs=COSTS, min_rebalances=min_rebalances
+    )
 
 
 def test_every_universe_and_parameter_variant_is_a_trial() -> None:
     declared = plan()
-    ledger = evaluate(declared, panel(), GRID, funding=None)
+    ledger = evaluate(declared, panel(), funding=None)
     assert ledger.n_trials == len(declared.variants) == 6
     assert [trial.variant for trial in ledger.trials] == list(declared.variants)
     assert {trial.outcome for trial in ledger.trials} == {"completed"}
@@ -28,7 +40,8 @@ def test_every_universe_and_parameter_variant_is_a_trial() -> None:
 
 
 def test_trial_matches_a_direct_run_on_its_own_universe() -> None:
-    trial = evaluate(plan(), panel(), GRID, funding=None).trials[3]
+    trial = evaluate(plan(), panel(), funding=None).trials[3]
+    assert isinstance(trial, Evaluated)
     assert trial.variant == Variant(SMALL, params())
     rows = tuple(bar for bar in panel() if bar.instrument in NAMES[:4])
     decisions = decide(rows, SMALL, params(), GRID)
@@ -38,56 +51,102 @@ def test_trial_matches_a_direct_run_on_its_own_universe() -> None:
 
 def test_rejected_variant_stays_in_the_ledger_with_its_reason() -> None:
     rows = tuple(bar for bar in panel() if (bar.instrument, bar.end_ms) != ("CCC", GRID[4]))
-    ledger = evaluate(plan(), rows, GRID, funding=None)
+    ledger = evaluate(plan(), rows, funding=None)
     outcomes = [trial.outcome for trial in ledger.trials]
     assert outcomes == ["completed", "completed", "rejected"] * 2
     rejected = ledger.trials[2]
-    assert rejected.result is None and rejected.coverage is None
+    assert isinstance(rejected, Rejected)
     assert rejected.reason == f"eligible name missing a bar in the window ending {GRID[4]}"
 
 
 def test_thin_runs_are_power_limited_not_completed() -> None:
-    ledger = evaluate(plan(min_rebalances=6), panel(), GRID, funding=None)
+    ledger = evaluate(plan(min_rebalances=6), panel(), funding=None)
     assert {trial.outcome for trial in ledger.trials} == {"power_limited"}
     late = Universe("late", tuple(Listing(name, GRID[6] if name == "EEE" else 0) for name in NAMES), 5)
     rows = tuple(bar for bar in panel() if bar.instrument != "EEE" or bar.end_ms >= GRID[6])
-    thin = evaluate(declare((late,), (params(),), costs=COSTS, min_rebalances=3), rows, GRID, funding=None)
-    (trial,) = thin.trials
-    assert trial.outcome == "power_limited"
-    assert trial.coverage is not None and trial.coverage.counts["below_minimum"] > 0
+    thin_plan = declare((late,), (params(),), grid=GRID, funded=False, costs=COSTS, min_rebalances=3)
+    (trial,) = evaluate(thin_plan, rows, funding=None).trials
+    assert isinstance(trial, Evaluated) and trial.outcome == "power_limited"
+    assert trial.coverage.counts["below_minimum"] > 0
 
 
 def test_funding_is_limited_to_each_universe_and_must_cover_held_legs() -> None:
     rates = hourly(*["0.0001"] * len(GRID))
-    funded = evaluate(plan(), panel(), GRID, funding={name: rates for name in NAMES})
-    assert all(trial.result is not None and trial.result.funding_modelled for trial in funded.trials[:2])
-    partial = evaluate(plan(), panel(), GRID, funding={"AAA": rates})
-    assert partial.trials[0].outcome == "rejected"
-    assert partial.trials[0].reason is not None and partial.trials[0].reason.startswith("funding for EEE")
+    funded = evaluate(plan(funded=True), panel(), funding={name: rates for name in NAMES})
+    assert all(isinstance(trial, Evaluated) and trial.result.funding_modelled for trial in funded.trials[:2])
+    (first, *_) = evaluate(plan(funded=True), panel(), funding={"AAA": rates}).trials
+    assert isinstance(first, Rejected) and first.reason.startswith("funding for EEE")
+
+
+@pytest.mark.parametrize(
+    ("declared", "funding", "message"),
+    [
+        (plan(), {name: hourly("0.0001") for name in NAMES}, "declared funding mode"),
+        (plan(funded=True), None, "declared funding mode"),
+        (plan(funded=True), {"AAA": ()}, "non-empty"),
+        (plan(funded=True), {"ZZZ": hourly("0.0001")}, "no bars"),
+    ],
+)
+def test_caller_errors_raise_before_any_trial(
+    declared: TrialPlan, funding: Mapping[str, Sequence[FundingEvent]] | None, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        evaluate(declared, panel(), funding=funding)
+
+
+def test_ledger_must_hold_every_declared_variant_in_order() -> None:
+    ledger = evaluate(plan(), panel(), funding=None)
+    assert ledger.n_trials == 6
+    for trials in (ledger.trials[:1], (), ledger.trials[::-1]):
+        with pytest.raises(ValueError, match="one trial per declared variant"):
+            replace(ledger, trials=trials)
+    with pytest.raises(ValueError, match="one trial per declared variant"):
+        Ledger(plan(), ())
 
 
 def test_digest_changes_with_any_declared_input() -> None:
-    base = plan().sha256
+    base = plan()
     wider = Universe("small", (*SMALL.listings, Listing("EEE", 0)), 4)
-    assert declare((universe(), wider), GRID_PARAMS, costs=COSTS, min_rebalances=3).sha256 != base
-    assert declare((universe(), SMALL), GRID_PARAMS[:2], costs=COSTS, min_rebalances=3).sha256 != base
-    assert plan(min_rebalances=4).sha256 != base
-    costlier = replace(COSTS, fee_rate=Decimal("0.0005"))
-    assert declare((universe(), SMALL), GRID_PARAMS, costs=costlier, min_rebalances=3).sha256 != base
+    delisted = Universe("small", (*SMALL.listings[:3], Listing(NAMES[3], 0, GRID[-1])), 4)
+    changed = (
+        replace(
+            base, variants=tuple(Variant(wider if v.universe == SMALL else v.universe, v.params) for v in base.variants)
+        ),
+        replace(
+            base,
+            variants=tuple(Variant(delisted if v.universe == SMALL else v.universe, v.params) for v in base.variants),
+        ),
+        replace(base, variants=base.variants[:4]),
+        replace(base, variants=tuple(replace(v, params=replace(v.params, lookback=3)) for v in base.variants)),
+        replace(base, grid=GRID[:-3]),
+        replace(base, funded=True),
+        replace(base, min_rebalances=4),
+        replace(base, costs=replace(COSTS, fee_rate=Decimal("0.0005"))),
+    )
+    digests = {base.sha256, *(other.sha256 for other in changed)}
+    assert len(digests) == len(changed) + 1
+    assert evaluate(base, panel(), funding=None).plan_sha256 != evaluate(changed[4], panel(), funding=None).plan_sha256
 
 
 @pytest.mark.parametrize(
     ("build", "message"),
     [
-        (lambda: declare((), GRID_PARAMS, costs=COSTS, min_rebalances=3), "unique variants"),
-        (lambda: declare((SMALL,), (params(), params()), costs=COSTS, min_rebalances=3), "unique variants"),
+        (lambda: replace(plan(), variants=()), "unique variants"),
+        (lambda: replace(plan(), variants=(Variant(SMALL, params()),) * 2), "unique variants"),
         (
-            lambda: declare((SMALL, replace(SMALL, min_names=3)), GRID_PARAMS, costs=COSTS, min_rebalances=3),
+            lambda: replace(
+                plan(), variants=(Variant(SMALL, params()), Variant(replace(SMALL, min_names=3), params()))
+            ),
             "one universe",
         ),
-        (lambda: declare((SMALL,), (params(bucket=3),), costs=COSTS, min_rebalances=3), "both buckets"),
-        (lambda: declare((SMALL,), GRID_PARAMS, costs=COSTS, min_rebalances=0), "positive integer"),
-        (lambda: declare((SMALL,), GRID_PARAMS, costs=COSTS, min_rebalances=True), "positive integer"),
+        (lambda: replace(plan(), variants=(Variant(SMALL, params(bucket=3)),)), "both buckets"),
+        (lambda: replace(plan(), grid=()), "non-empty integer"),
+        (lambda: replace(plan(), grid=(GRID[0], Decimal(GRID[1]))), "non-empty integer"),  # type: ignore[arg-type]
+        (lambda: replace(plan(), grid=(GRID[1], GRID[0])), "strictly increasing"),
+        (lambda: replace(plan(), grid=(GRID[0], GRID[0])), "strictly increasing"),
+        (lambda: replace(plan(), funded=1), "boolean"),  # type: ignore[arg-type]
+        (lambda: plan(min_rebalances=0), "positive integer"),
+        (lambda: plan(min_rebalances=True), "positive integer"),
         (lambda: replace(COSTS, fee_rate=Decimal(-1)), "non-negative"),
         (lambda: replace(COSTS, equity=Decimal("NaN")), "non-negative"),
         (lambda: replace(COSTS, quote_step=Decimal(0)), "positive"),
@@ -100,4 +159,4 @@ def test_invalid_plans_reject_before_evaluation(build: Callable[[], object], mes
 
 def test_bars_outside_every_universe_are_ignored_per_variant() -> None:
     extra = (*panel(), Bar("ZZZ", GRID[0], Decimal(1)))
-    assert evaluate(plan(), extra, GRID, funding=None) == evaluate(plan(), panel(), GRID, funding=None)
+    assert evaluate(plan(), extra, funding=None) == evaluate(plan(), panel(), funding=None)

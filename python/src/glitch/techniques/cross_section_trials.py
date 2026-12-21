@@ -3,15 +3,23 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, is_dataclass
 from decimal import Decimal
 from itertools import product
 from typing import ClassVar, Literal
 
 from ._inputs import FundingEvent
-from .cross_section import Coverage, PaperResult, Params, RankBar, Universe, coverage, decide, paper
-
-type Outcome = Literal["completed", "power_limited", "rejected"]
+from .cross_section import (
+    Coverage,
+    PaperResult,
+    Params,
+    RankBar,
+    Universe,
+    _validate_funding,
+    coverage,
+    decide,
+    paper,
+)
 
 TECHNIQUE = "cross_section"
 VERSION = 1
@@ -42,6 +50,8 @@ class Variant:
 @dataclass(frozen=True, slots=True)
 class TrialPlan:
     variants: tuple[Variant, ...]
+    grid: tuple[int, ...]
+    funded: bool
     costs: Costs
     min_rebalances: int
 
@@ -53,6 +63,12 @@ class TrialPlan:
             raise ValueError("each universe name must declare one universe")
         if any(variant.params.bucket * 2 > variant.universe.min_names for variant in self.variants):
             raise ValueError("universe minimum must cover both buckets in every variant")
+        if not self.grid or any(type(t_ms) is not int for t_ms in self.grid):
+            raise ValueError("decision grid must be non-empty integer timestamps")
+        if any(right <= left for left, right in zip(self.grid, self.grid[1:], strict=False)):
+            raise ValueError("decision grid must be strictly increasing")
+        if type(self.funded) is not bool:
+            raise ValueError("funding mode must be declared as a boolean")
         if type(self.min_rebalances) is not int or self.min_rebalances < 1:
             raise ValueError("minimum rebalances must be a positive integer")
 
@@ -61,51 +77,79 @@ class TrialPlan:
         return hashlib.sha256(_canonical(self).encode()).hexdigest()
 
 
-def declare(universes: Sequence[Universe], grid: Sequence[Params], *, costs: Costs, min_rebalances: int) -> TrialPlan:
-    return TrialPlan(tuple(Variant(u, p) for u, p in product(universes, grid)), costs, min_rebalances)
+def declare(
+    universes: Sequence[Universe],
+    params: Sequence[Params],
+    *,
+    grid: Sequence[int],
+    funded: bool,
+    costs: Costs,
+    min_rebalances: int,
+) -> TrialPlan:
+    variants = tuple(Variant(u, p) for u, p in product(universes, params))
+    return TrialPlan(variants, tuple(grid), funded, costs, min_rebalances)
 
 
 @dataclass(frozen=True, slots=True)
-class Trial:
+class Evaluated:
     variant: Variant
-    outcome: Outcome
-    coverage: Coverage | None
-    result: PaperResult | None
-    reason: str | None
+    coverage: Coverage
+    result: PaperResult
+
+    @property
+    def outcome(self) -> Literal["completed", "power_limited"]:
+        return "power_limited" if self.coverage.power_limited else "completed"
+
+
+@dataclass(frozen=True, slots=True)
+class Rejected:
+    variant: Variant
+    reason: str
+    outcome: ClassVar[Literal["rejected"]] = "rejected"
+
+
+type Trial = Evaluated | Rejected
 
 
 @dataclass(frozen=True, slots=True)
 class Ledger:
-    plan_sha256: str
+    plan: TrialPlan
     trials: tuple[Trial, ...]
     live_eligible: ClassVar[Literal[False]] = False
 
+    def __post_init__(self) -> None:
+        if tuple(trial.variant for trial in self.trials) != self.plan.variants:
+            raise ValueError("ledger must hold one trial per declared variant in plan order")
+
+    @property
+    def plan_sha256(self) -> str:
+        return self.plan.sha256
+
     @property
     def n_trials(self) -> int:
-        return len(self.trials)
+        return len(self.plan.variants)
 
 
 def evaluate(
-    plan: TrialPlan,
-    rows: Sequence[RankBar],
-    grid: Sequence[int],
-    *,
-    funding: Mapping[str, Sequence[FundingEvent]] | None,
+    plan: TrialPlan, rows: Sequence[RankBar], *, funding: Mapping[str, Sequence[FundingEvent]] | None
 ) -> Ledger:
-    return Ledger(plan.sha256, tuple(_trial(plan, variant, rows, grid, funding) for variant in plan.variants))
+    if (funding is not None) != plan.funded:
+        raise ValueError("funding input must match the declared funding mode")
+    if funding is not None:
+        _validate_funding(funding, {bar.instrument for bar in rows})
+    return Ledger(plan, tuple(_trial(plan, variant, rows, funding) for variant in plan.variants))
 
 
 def _trial(
     plan: TrialPlan,
     variant: Variant,
     rows: Sequence[RankBar],
-    grid: Sequence[int],
     funding: Mapping[str, Sequence[FundingEvent]] | None,
 ) -> Trial:
     names = {listing.instrument for listing in variant.universe.listings}
     members = tuple(bar for bar in rows if bar.instrument in names)
     try:
-        decisions = decide(members, variant.universe, variant.params, grid)
+        decisions = decide(members, variant.universe, variant.params, plan.grid)
         result = paper(
             members,
             decisions,
@@ -117,38 +161,22 @@ def _trial(
             funding=None if funding is None else {name: funding[name] for name in names if name in funding},
         )
     except ValueError as error:
-        return Trial(variant, "rejected", None, None, str(error))
-    counts = coverage(decisions, min_rebalances=plan.min_rebalances)
-    return Trial(variant, "power_limited" if counts.power_limited else "completed", counts, result, None)
+        return Rejected(variant, str(error))
+    return Evaluated(variant, coverage(decisions, min_rebalances=plan.min_rebalances), result)
 
 
 def _canonical(plan: TrialPlan) -> str:
-    variants = [
-        {
-            "universe": {
-                "name": variant.universe.name,
-                "min_names": variant.universe.min_names,
-                "listings": [
-                    [listing.instrument, listing.listed_ms, listing.delisted_ms]
-                    for listing in variant.universe.listings
-                ],
-            },
-            "params": {
-                "factor": variant.params.factor,
-                "lookback": variant.params.lookback,
-                "rebalance_every": variant.params.rebalance_every,
-                "bucket": variant.params.bucket,
-                "missing": variant.params.missing,
-            },
-        }
-        for variant in plan.variants
-    ]
-    costs = {field.name: str(getattr(plan.costs, field.name)) for field in fields(Costs)}
-    body = {
-        "technique": TECHNIQUE,
-        "version": VERSION,
-        "costs": costs,
-        "min_rebalances": plan.min_rebalances,
-        "variants": variants,
-    }
+    body = {"technique": TECHNIQUE, "version": VERSION, "plan": _encode(plan)}
     return json.dumps(body, sort_keys=True, separators=(",", ":"))
+
+
+def _encode(value: object) -> object:
+    if is_dataclass(value) and not isinstance(value, type):
+        return {field.name: _encode(getattr(value, field.name)) for field in fields(value)}
+    if isinstance(value, tuple):
+        return [_encode(item) for item in value]
+    if isinstance(value, Decimal):
+        return str(value)
+    if value is None or isinstance(value, str | int):
+        return value
+    raise TypeError(f"cannot encode {type(value).__name__} in a trial plan digest")
