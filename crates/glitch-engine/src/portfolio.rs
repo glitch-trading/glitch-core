@@ -132,7 +132,7 @@ pub enum Rejection {
     GapRequestRequired,
     #[error("another live book already holds the gap budget for this custody account")]
     AccountInUse,
-    #[error("gap stress supports spot buys and perpetuals only, not {0:?}")]
+    #[error("gap stress supports spot and perpetual rows only, not {0:?}")]
     UnsupportedGapLeg(Box<InstrumentId>),
     #[error("gap stress rejected the increase: {0:?}")]
     Gap(GapError),
@@ -149,6 +149,7 @@ impl From<GapError> for Rejection {
 }
 
 // keep: Two plain books for the same custody account can admit conflicting reservations; a gap budget claims the account.
+// keep: Plain books do not check the claim, so wiring must not build one for an account that has a live gap book.
 pub struct AccountBook {
     window: RangeInclusive<u64>,
     valuations: BTreeMap<InstrumentId, Valuation>,
@@ -223,7 +224,7 @@ impl AccountBook {
         Ok(self)
     }
 
-    // keep: Seed every position and open order so a rebuilt snapshot keeps the gap held by earlier fills.
+    // keep: Seed every position and open order so a rebuilt snapshot keeps the gap held by earlier fills; flat rows hold nothing.
     pub fn with_gap_budget(mut self, policy: GapPolicy) -> Result<Self, Rejection> {
         if !self.window.contains(&policy.now_ms) {
             return Err(Rejection::StaleAccount);
@@ -239,8 +240,12 @@ impl AccountBook {
         if held.len() != policy.held_stops.len() {
             return Err(Rejection::InvalidExposure);
         }
+        let zero = Dec::parse("0")?;
         let mut groups: BTreeMap<_, (Vec<_>, Vec<_>)> = BTreeMap::new();
         for (row, stop) in held.into_iter().zip(policy.held_stops) {
+            if row.gross.compare(&zero).is_eq() {
+                continue;
+            }
             let key = (row.exposure.strategy.clone(), row.exposure.group.clone());
             let (rows, stops) = groups.entry(key).or_default();
             rows.push(row);
@@ -248,6 +253,9 @@ impl AccountBook {
         }
         for ((strategy, group), (rows, stops)) in groups {
             let legs = gap_legs(&rows, &stops, &policy.volatility)?;
+            if legs.is_empty() {
+                continue;
+            }
             let request = GapRequest {
                 strategy,
                 group,
@@ -305,7 +313,8 @@ impl AccountBook {
 
     // keep: Both checks run under the exposure lock; a rejection from either leaves neither a gap hold nor pending exposure.
     // keep: A replayed id adds no exposure because its first admission already did; it must repeat that exposure.
-    // keep: The book derives each leg from its priced row and its own volatility feed; callers declare only stops.
+    // keep: The book derives each leg from its priced row and its own volatility feed; callers declare only stops, which wiring must bind to resting orders.
+    // keep: A request of only spot sells has no gap leg, so it passes the exposure check without a gap hold.
     pub fn reserve_with_gap(
         &self,
         now_ms: u64,
@@ -329,14 +338,23 @@ impl AccountBook {
             return Err(GapError::Conflict.into());
         }
         let priced = self.price(proposed.iter().map(pending_price), now_ms, Dec::parse("0")?)?;
-        let request = GapRequest {
-            strategy: first.strategy.clone(),
-            group: first.group.clone(),
-            legs: gap_legs(&priced, stops, &gap.volatility)?,
+        let legs = gap_legs(&priced, stops, &gap.volatility)?;
+        let admission = if legs.is_empty() {
+            if pending.admitted.contains_key(&id) {
+                return Ok(Admission::Replay);
+            }
+            self.check(&pending.rows, now_ms, &proposed)?;
+            Admission::Reserved
+        } else {
+            let request = GapRequest {
+                strategy: first.strategy.clone(),
+                group: first.group.clone(),
+                legs,
+            };
+            gap.budget.reserve_with(id, &request, now_ms, || {
+                self.check(&pending.rows, now_ms, &proposed)
+            })?
         };
-        let admission = gap.budget.reserve_with(id, &request, now_ms, || {
-            self.check(&pending.rows, now_ms, &proposed)
-        })?;
         if admission == Admission::Reserved {
             pending.admitted.insert(id, proposed.clone());
             pending.rows.extend(proposed);
@@ -458,37 +476,37 @@ impl Drop for AccountClaim {
     }
 }
 
-// keep: A spot sell, future or binary row has no gap leg here, so it is rejected rather than approximated.
+// keep: A spot sell only lowers loss, so it has no leg; a future or binary row is rejected rather than approximated.
 fn gap_legs(
     rows: &[Priced<'_>],
     stops: &[Option<Dec>],
     volatility: &BTreeMap<InstrumentId, Volatility>,
 ) -> Result<Vec<Leg>, Rejection> {
     let zero = Dec::parse("0")?;
-    rows.iter()
-        .zip(stops)
-        .map(|(row, stop)| {
-            let id = &row.exposure.instrument;
-            let side = if row.signed.compare(&zero).is_lt() {
-                Side::Short
-            } else {
-                Side::Long
-            };
-            let product = match (&id.product, side) {
-                (Product::Spot {}, Side::Long) => gap_stress::Product::Spot,
-                (Product::Perpetual {}, _) => gap_stress::Product::Perpetual,
-                _ => return Err(Rejection::UnsupportedGapLeg(Box::new(id.clone()))),
-            };
-            Ok(Leg::Linear {
-                product,
-                side,
-                notional: row.gross,
-                stop: *stop,
-                volatility: volatility.get(id).cloned(),
-                max_loss: None,
-            })
-        })
-        .collect()
+    let mut legs = Vec::new();
+    for (row, stop) in rows.iter().zip(stops) {
+        let id = &row.exposure.instrument;
+        let side = if row.signed.compare(&zero).is_lt() {
+            Side::Short
+        } else {
+            Side::Long
+        };
+        let product = match (&id.product, side) {
+            (Product::Spot {}, Side::Short) => continue,
+            (Product::Spot {}, Side::Long) => gap_stress::Product::Spot,
+            (Product::Perpetual {}, _) => gap_stress::Product::Perpetual,
+            _ => return Err(Rejection::UnsupportedGapLeg(Box::new(id.clone()))),
+        };
+        legs.push(Leg::Linear {
+            product,
+            side,
+            notional: row.gross,
+            stop: *stop,
+            volatility: volatility.get(id).cloned(),
+            max_loss: None,
+        });
+    }
+    Ok(legs)
 }
 
 fn same_exposures(first: &[PendingExposure], second: &[PendingExposure]) -> bool {

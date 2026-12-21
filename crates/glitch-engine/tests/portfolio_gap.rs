@@ -291,7 +291,7 @@ fn callers_cannot_shrink_the_gap_loss_below_the_book_feed() {
 }
 
 #[test]
-fn short_perpetuals_and_spot_buys_are_supported_but_other_rows_are_rejected() {
+fn short_perpetuals_spot_buys_and_spot_sells_are_supported_but_other_rows_are_rejected() {
     let book = book("products", "100000");
     let short = book.reserve_with_gap(NOW, pending("first", "-4000"), 1, &stops(STOP));
     assert_eq!(short.unwrap(), Admission::Reserved);
@@ -304,7 +304,6 @@ fn short_perpetuals_and_spot_buys_are_supported_but_other_rows_are_rejected() {
     );
     assert_eq!(buy.unwrap(), Admission::Reserved);
     let unsupported = [
-        on(spot.clone(), "second", "-1"),
         on(
             instrument(Product::Future { expiry_ms: 100 }),
             "second",
@@ -327,9 +326,38 @@ fn short_perpetuals_and_spot_buys_are_supported_but_other_rows_are_rejected() {
             "{result:?}"
         );
     }
-    let open_sell = plain_book("100000", vec![], vec![on(spot, "first", "-1")])
-        .with_gap_budget(policy("products-seed", Some(14), stops(STOP)));
-    assert!(matches!(open_sell, Err(Rejection::UnsupportedGapLeg(_))));
+}
+
+// keep: Seeds hold 5% of the 6000 spot long (300 of the 500 account limit); the sell and flat row hold nothing.
+#[test]
+fn spot_sells_reduce_without_a_gap_hold_and_flat_rows_seed_nothing() {
+    let spot = instrument(Product::Spot {});
+    let long = on(spot.clone(), "first", "6000").exposure;
+    let flat = on(perp(), "second", "0").exposure;
+    let resting_stop = on(spot.clone(), "first", "-6000");
+    let book = plain_book("20000", vec![long, flat], vec![resting_stop])
+        .with_gap_budget(policy("spot-reduce", Some(14), vec![STOP.map(dec); 3]))
+        .unwrap();
+    let breach = exceeded(book.reserve_with_gap(NOW, pending("second", "6000"), 1, &stops(STOP)));
+    assert_dec(breach.current, "300");
+
+    let sell = vec![on(spot.clone(), "first", "-1000")];
+    for expected in [Admission::Reserved, Admission::Replay] {
+        let admission = book.reserve_with_gap(NOW, sell.clone(), 2, &stops(None));
+        assert_eq!(admission.unwrap(), expected);
+    }
+    let changed = vec![on(spot.clone(), "first", "-2000")];
+    assert_eq!(
+        gap_error(book.reserve_with_gap(NOW, changed, 2, &stops(None))),
+        GapError::Conflict
+    );
+    let oversized = vec![on(spot, "first", "-100000")];
+    assert!(matches!(
+        book.reserve_with_gap(NOW, oversized, 3, &stops(None)),
+        Err(Rejection::LimitExceeded(_))
+    ));
+    let rest = book.reserve_with_gap(NOW, pending("second", "4000"), 4, &stops(STOP));
+    assert_eq!(rest.unwrap(), Admission::Reserved);
 }
 
 #[test]
