@@ -4,36 +4,40 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Barrier};
 
 use glitch_engine::portfolio::{
-    AccountBook, Exposure, Limit, Metric, PendingExposure, Rejection, Scope, Valuation,
+    AccountBook, Exposure, GapPolicy, Limit, Metric, PendingExposure, Rejection, Scope, Valuation,
 };
 use glitch_engine::position_plan::{InstrumentId, Product};
 use glitch_num::Dec;
 use glitch_risk::gap_stress::{
-    self, DEFAULT_GAP_SIGMAS, GapBudget, GapError, GapLimits, GapRequest, GapScenario, Leg, Side,
-    Volatility,
+    self, DEFAULT_GAP_SIGMAS, GapBudget, GapError, GapLimits, GapScenario, Volatility,
 };
 use glitch_risk::paper_reservations::Admission;
 
 const NOW: u64 = 15;
 const ESTIMATOR: &str = "ewma-0.94-hourly";
+const STOP: Option<&str> = Some("0.02");
 
 fn dec(value: &str) -> Dec {
     Dec::parse(value).unwrap()
 }
 
-fn instrument() -> InstrumentId {
+fn instrument(product: Product) -> InstrumentId {
     InstrumentId {
         venue: "paper".into(),
         network: "simulation".into(),
         native_id: "asset".into(),
-        product: Product::Perpetual {},
+        product,
     }
 }
 
-fn pending(strategy: &str, quantity: &str) -> Vec<PendingExposure> {
-    vec![PendingExposure {
+fn perp() -> InstrumentId {
+    instrument(Product::Perpetual {})
+}
+
+fn on(id: InstrumentId, strategy: &str, quantity: &str) -> PendingExposure {
+    PendingExposure {
         exposure: Exposure {
-            instrument: instrument(),
+            instrument: id,
             strategy: strategy.into(),
             group: "group".into(),
             leg: "leg".into(),
@@ -42,27 +46,16 @@ fn pending(strategy: &str, quantity: &str) -> Vec<PendingExposure> {
             committed_cash: dec("0"),
         },
         fill_price_ceiling: dec("1"),
-    }]
+    }
 }
 
-// keep: Notional 6000, stop 0.02 and 3 x sigma 0.01 model a gap loss of 300.
-fn gap(strategy: &str, notional: &str, as_of_ms: u64) -> GapRequest {
-    GapRequest {
-        strategy: strategy.into(),
-        group: "group".into(),
-        legs: vec![Leg::Linear {
-            product: gap_stress::Product::Perpetual,
-            side: Side::Long,
-            notional: dec(notional),
-            stop: Some(dec("0.02")),
-            volatility: Some(Volatility {
-                sigma: dec("0.01"),
-                estimator: ESTIMATOR.into(),
-                as_of_ms,
-            }),
-            max_loss: None,
-        }],
-    }
+// keep: Price 1 makes notional equal quantity; with stop 0.02 and 3 x feed sigma 0.01 the gap loss is 5% of it.
+fn pending(strategy: &str, quantity: &str) -> Vec<PendingExposure> {
+    vec![on(perp(), strategy, quantity)]
+}
+
+fn stops(stop: Option<&str>) -> Vec<Option<Dec>> {
+    vec![stop.map(dec)]
 }
 
 // keep: Equity 10000: each strategy may hold 400 of gap loss, group "tight" 200, the account 500.
@@ -84,16 +77,32 @@ fn budget() -> GapBudget {
     .unwrap()
 }
 
-fn plain_book(account_gross: &str, open_orders: Vec<PendingExposure>) -> AccountBook {
-    let valuation = Valuation {
-        quote_price: dec("1"),
-        quote_to_account_fx: Some(dec("1")),
-        observed_ms: 10,
-    };
+fn plain_book(
+    account_gross: &str,
+    confirmed: Vec<Exposure>,
+    open_orders: Vec<PendingExposure>,
+) -> AccountBook {
+    let products = [
+        Product::Perpetual {},
+        Product::Spot {},
+        Product::Future { expiry_ms: 100 },
+        Product::Binary {
+            condition_id: "condition".into(),
+            outcome_token: "yes".into(),
+        },
+    ];
+    let valuations = products.map(|product| {
+        let valuation = Valuation {
+            quote_price: dec("1"),
+            quote_to_account_fx: Some(dec("1")),
+            observed_ms: 10,
+        };
+        (instrument(product), valuation)
+    });
     AccountBook::new(
         10..=20,
-        BTreeMap::from([(instrument(), valuation)]),
-        vec![],
+        BTreeMap::from(valuations),
+        confirmed,
         open_orders,
         vec![Limit {
             scope: Scope::Account,
@@ -104,22 +113,35 @@ fn plain_book(account_gross: &str, open_orders: Vec<PendingExposure>) -> Account
     .unwrap()
 }
 
-fn book(account_gross: &str) -> AccountBook {
-    plain_book(account_gross, vec![])
-        .with_gap_budget(budget())
+fn policy(account: &str, as_of_ms: Option<u64>, held_stops: Vec<Option<Dec>>) -> GapPolicy {
+    let feed = as_of_ms.map(|as_of_ms| {
+        let sigma = Volatility {
+            sigma: dec("0.01"),
+            estimator: ESTIMATOR.into(),
+            as_of_ms,
+        };
+        [perp(), instrument(Product::Spot {})].map(|id| (id, sigma.clone()))
+    });
+    GapPolicy {
+        account: account.into(),
+        budget: budget(),
+        volatility: feed.map(BTreeMap::from).unwrap_or_default(),
+        held_stops,
+        now_ms: NOW,
+    }
+}
+
+fn book(account: &str, account_gross: &str) -> AccountBook {
+    plain_book(account_gross, vec![], vec![])
+        .with_gap_budget(policy(account, Some(14), vec![]))
         .unwrap()
 }
 
-fn in_group(
-    group: &str,
-    mut rows: Vec<PendingExposure>,
-    mut request: GapRequest,
-) -> (Vec<PendingExposure>, GapRequest) {
+fn in_group(group: &str, mut rows: Vec<PendingExposure>) -> Vec<PendingExposure> {
     for row in &mut rows {
         row.exposure.group = group.into();
     }
-    request.group = group.into();
-    (rows, request)
+    rows
 }
 
 fn gap_error(result: Result<Admission, Rejection>) -> GapError {
@@ -129,51 +151,54 @@ fn gap_error(result: Result<Admission, Rejection>) -> GapError {
     }
 }
 
+fn exceeded(result: Result<Admission, Rejection>) -> gap_stress::GapRejection {
+    match gap_error(result) {
+        GapError::Exceeded(breach) => *breach,
+        other => unreachable!("expected a gap limit breach, got {other:?}"),
+    }
+}
+
+fn assert_dec(actual: Dec, expected: &str) {
+    assert!(actual.compare(&dec(expected)).is_eq(), "{actual:?}");
+}
+
 #[test]
 fn strategies_within_their_own_gap_limits_share_one_account_gap_limit() {
-    let book = book("100");
+    let book = book("shared", "100000");
     let start = Arc::new(Barrier::new(2));
     std::thread::scope(|threads| {
         let run = |id, strategy| {
             let (start, book) = (Arc::clone(&start), &book);
             threads.spawn(move || {
                 start.wait();
-                book.reserve_with_gap(NOW, pending(strategy, "1"), id, &gap(strategy, "6000", 14))
+                book.reserve_with_gap(NOW, pending(strategy, "6000"), id, &stops(STOP))
             })
         };
         let results = [run(1, "first"), run(2, "second")].map(|worker| worker.join().unwrap());
         assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        let rejection = results.into_iter().find(Result::is_err).unwrap();
-        let GapError::Exceeded(breach) = gap_error(rejection) else {
-            unreachable!("expected the shared gap limit");
-        };
+        let breach = exceeded(results.into_iter().find(Result::is_err).unwrap());
         assert_eq!(breach.scope, gap_stress::Scope::Account);
         assert_eq!(breach.scenario, "gap-v1");
-        for (actual, expected) in [
-            (breach.limit, "500"),
-            (breach.current, "300"),
-            (breach.computed, "300"),
-        ] {
-            assert!(actual.compare(&dec(expected)).is_eq(), "{actual:?}");
-        }
+        assert_dec(breach.limit, "500");
+        assert_dec(breach.current, "300");
+        assert_dec(breach.computed, "300");
     });
 }
 
 #[test]
 fn an_exposure_rejection_leaves_no_gap_hold() {
-    let book = book("10");
-    let request = gap("first", "6000", 14);
+    let book = book("exposure-rejection", "10000");
     assert!(matches!(
-        book.reserve_with_gap(NOW, pending("first", "11"), 1, &request),
+        book.reserve_with_gap(NOW, pending("first", "11000"), 1, &stops(Some("0.0001"))),
         Err(Rejection::LimitExceeded(_))
     ));
     assert_eq!(
-        book.reserve_with_gap(NOW, pending("first", "5"), 1, &request)
+        book.reserve_with_gap(NOW, pending("first", "6000"), 1, &stops(STOP))
             .unwrap(),
         Admission::Reserved
     );
     assert_eq!(
-        book.reserve_with_gap(NOW, pending("second", "5"), 2, &gap("second", "4000", 14))
+        book.reserve_with_gap(NOW, pending("second", "4000"), 2, &stops(STOP))
             .unwrap(),
         Admission::Reserved
     );
@@ -181,13 +206,12 @@ fn an_exposure_rejection_leaves_no_gap_hold() {
 
 #[test]
 fn a_gap_rejection_leaves_no_pending_exposure() {
-    let book = book("10");
-    assert!(matches!(
-        gap_error(book.reserve_with_gap(NOW, pending("first", "10"), 1, &gap("first", "8020", 14))),
-        GapError::Exceeded(breach) if breach.scope == gap_stress::Scope::Strategy("first".into())
-    ));
+    let book = book("gap-rejection", "8000");
+    let breach =
+        exceeded(book.reserve_with_gap(NOW, pending("first", "7000"), 1, &stops(Some("0.03"))));
+    assert_eq!(breach.scope, gap_stress::Scope::Strategy("first".into()));
     assert_eq!(
-        book.reserve_with_gap(NOW, pending("first", "10"), 2, &gap("first", "8000", 14))
+        book.reserve_with_gap(NOW, pending("first", "8000"), 2, &stops(STOP))
             .unwrap(),
         Admission::Reserved
     );
@@ -195,127 +219,189 @@ fn a_gap_rejection_leaves_no_pending_exposure() {
 
 #[test]
 fn a_replayed_reservation_adds_no_exposure() {
-    let book = book("10");
-    let request = gap("first", "2000", 14);
+    let book = book("replay", "10000");
     for expected in [Admission::Reserved, Admission::Replay] {
-        let admission = book.reserve_with_gap(NOW, pending("first", "6"), 1, &request);
+        let admission = book.reserve_with_gap(NOW, pending("first", "4000"), 1, &stops(STOP));
         assert_eq!(admission.unwrap(), expected);
     }
-    let next = gap("second", "2000", 14);
-    assert!(
-        book.reserve_with_gap(NOW, pending("second", "4"), 2, &next)
-            .is_ok()
+    assert_eq!(
+        book.reserve_with_gap(NOW, pending("second", "6000"), 2, &stops(STOP))
+            .unwrap(),
+        Admission::Reserved
     );
-    assert!(matches!(
-        book.reserve_with_gap(NOW, pending("second", "1"), 3, &next),
-        Err(Rejection::LimitExceeded(_))
-    ));
 }
 
 #[test]
 fn stale_volatility_and_bypasses_fail_closed() {
-    let book = book("10");
+    let book = plain_book("10000", vec![], vec![])
+        .with_gap_budget(policy("stale", Some(11), vec![]))
+        .unwrap();
     assert_eq!(
-        gap_error(book.reserve_with_gap(NOW, pending("first", "1"), 1, &gap("first", "6000", 11))),
+        gap_error(book.reserve_with_gap(NOW, pending("first", "100"), 1, &stops(STOP))),
         GapError::StaleVolatility(0)
     );
     assert!(matches!(
         book.reserve(NOW, pending("first", "1")),
         Err(Rejection::GapRequestRequired)
     ));
+    let mut mixed = pending("first", "1");
+    mixed.extend(pending("second", "1"));
+    let rejected = [
+        book.reserve_with_gap(NOW, mixed, 2, &[None, None]),
+        book.reserve_with_gap(NOW, pending("first", "1"), 3, &[]),
+        book.reserve_with_gap(NOW, vec![], 4, &[]),
+    ];
+    for result in rejected {
+        assert!(
+            matches!(result, Err(Rejection::InvalidExposure)),
+            "{result:?}"
+        );
+    }
+    let plain = plain_book("10000", vec![], vec![]);
     assert!(matches!(
-        book.reserve_with_gap(NOW, pending("second", "1"), 2, &gap("first", "6000", 14)),
-        Err(Rejection::InvalidExposure)
-    ));
-    let plain = AccountBook::new(10..=20, BTreeMap::new(), vec![], vec![], book_limits()).unwrap();
-    assert!(matches!(
-        plain.reserve_with_gap(NOW, pending("first", "1"), 3, &gap("first", "6000", 14)),
+        plain.reserve_with_gap(NOW, pending("first", "1"), 5, &stops(STOP)),
         Err(Rejection::InvalidPolicy)
     ));
 }
 
-fn book_limits() -> Vec<Limit> {
-    vec![Limit {
-        scope: Scope::Account,
-        metric: Metric::Gross,
-        maximum: dec("10"),
-    }]
+#[test]
+fn callers_cannot_shrink_the_gap_loss_below_the_book_feed() {
+    let book = book("understated", "1000000");
+    let breach = exceeded(book.reserve_with_gap(
+        NOW,
+        pending("first", "900000"),
+        1,
+        &stops(Some("0.000001")),
+    ));
+    assert_dec(breach.computed, "27000.9");
+    assert_dec(breach.limit, "400");
+    let breach = exceeded(book.reserve_with_gap(NOW, pending("first", "900000"), 2, &stops(None)));
+    assert_dec(breach.computed, "900000");
+    assert_eq!(
+        gap_error(book.reserve_with_gap(NOW, pending("first", "-100"), 3, &stops(Some("0")))),
+        GapError::InvalidLeg(0)
+    );
+    let unfed = plain_book("10000", vec![], vec![])
+        .with_gap_budget(policy("unfed", None, vec![]))
+        .unwrap();
+    assert_eq!(
+        gap_error(unfed.reserve_with_gap(NOW, pending("first", "100"), 1, &stops(STOP))),
+        GapError::MissingVolatility(0)
+    );
 }
 
 #[test]
-fn gap_legs_must_cover_the_proposed_exposure() {
-    let book = book("1000000");
-    let understated =
-        book.reserve_with_gap(NOW, pending("first", "900000"), 1, &gap("first", "1", 14));
-    assert!(matches!(understated, Err(Rejection::InvalidExposure)));
-    let short = book.reserve_with_gap(NOW, pending("first", "-100"), 2, &gap("first", "6000", 14));
-    assert!(matches!(short, Err(Rejection::InvalidExposure)));
-    let mut two_rows = pending("first", "100");
-    two_rows.extend(pending("first", "100"));
-    let missing_leg = book.reserve_with_gap(NOW, two_rows, 3, &gap("first", "6000", 14));
-    assert!(matches!(missing_leg, Err(Rejection::InvalidExposure)));
-    let mut spot = gap("first", "6000", 14);
-    for leg in &mut spot.legs {
-        if let Leg::Linear { product, .. } = leg {
-            *product = gap_stress::Product::Spot;
-        }
-    }
-    let wrong_product = book.reserve_with_gap(NOW, pending("first", "100"), 4, &spot);
-    assert!(matches!(wrong_product, Err(Rejection::InvalidExposure)));
-    // keep: Rejected bindings hold neither budget, so the exact exposure still fits the full strategy limit.
-    assert_eq!(
-        book.reserve_with_gap(NOW, pending("first", "8000"), 1, &gap("first", "8000", 14))
-            .unwrap(),
-        Admission::Reserved
+fn short_perpetuals_and_spot_buys_are_supported_but_other_rows_are_rejected() {
+    let book = book("products", "100000");
+    let short = book.reserve_with_gap(NOW, pending("first", "-4000"), 1, &stops(STOP));
+    assert_eq!(short.unwrap(), Admission::Reserved);
+    let spot = instrument(Product::Spot {});
+    let buy = book.reserve_with_gap(
+        NOW,
+        vec![on(spot.clone(), "second", "4000")],
+        2,
+        &stops(STOP),
     );
+    assert_eq!(buy.unwrap(), Admission::Reserved);
+    let unsupported = [
+        on(spot.clone(), "second", "-1"),
+        on(
+            instrument(Product::Future { expiry_ms: 100 }),
+            "second",
+            "1",
+        ),
+        on(
+            instrument(Product::Binary {
+                condition_id: "condition".into(),
+                outcome_token: "yes".into(),
+            }),
+            "second",
+            "1",
+        ),
+    ];
+    for (id, row) in (3..).zip(unsupported) {
+        let expected = row.exposure.instrument.clone();
+        let result = book.reserve_with_gap(NOW, vec![row], id, &stops(STOP));
+        assert!(
+            matches!(&result, Err(Rejection::UnsupportedGapLeg(id)) if **id == expected),
+            "{result:?}"
+        );
+    }
+    let open_sell = plain_book("100000", vec![], vec![on(spot, "first", "-1")])
+        .with_gap_budget(policy("products-seed", Some(14), stops(STOP)));
+    assert!(matches!(open_sell, Err(Rejection::UnsupportedGapLeg(_))));
 }
 
 #[test]
 fn a_replay_with_different_exposure_conflicts() {
-    let book = book("10000");
-    let request = gap("first", "6000", 14);
+    let book = book("conflict", "100000");
     assert_eq!(
-        book.reserve_with_gap(NOW, pending("first", "6000"), 1, &request)
+        book.reserve_with_gap(NOW, pending("first", "6000"), 1, &stops(STOP))
             .unwrap(),
         Admission::Reserved
     );
+    for (quantity, stop) in [("500000", STOP), ("6000", Some("0.01"))] {
+        let replay = book.reserve_with_gap(NOW, pending("first", quantity), 1, &stops(stop));
+        assert_eq!(gap_error(replay), GapError::Conflict);
+    }
     assert_eq!(
-        gap_error(book.reserve_with_gap(NOW, pending("first", "500000"), 1, &request)),
-        GapError::Conflict
-    );
-    assert_eq!(
-        book.reserve_with_gap(
-            NOW,
-            pending("second", "4000"),
-            2,
-            &gap("second", "4000", 14)
-        )
-        .unwrap(),
+        book.reserve_with_gap(NOW, pending("second", "4000"), 2, &stops(STOP))
+            .unwrap(),
         Admission::Reserved
     );
-}
-
-#[test]
-fn a_gap_budget_refuses_a_book_with_existing_exposure() {
-    let refused = plain_book("10000", pending("first", "1")).with_gap_budget(budget());
-    assert!(matches!(refused, Err(Rejection::UnseededGapBudget)));
 }
 
 #[test]
 fn the_group_gap_limit_applies_through_the_book() {
-    let book = book("100000");
-    let (rows, request) = in_group("tight", pending("first", "3000"), gap("first", "3000", 14));
+    let book = book("group", "100000");
+    let rows = in_group("tight", pending("first", "3000"));
     assert_eq!(
-        book.reserve_with_gap(NOW, rows, 1, &request).unwrap(),
+        book.reserve_with_gap(NOW, rows, 1, &stops(STOP)).unwrap(),
         Admission::Reserved
     );
-    let (rows, request) = in_group(
-        "tight",
-        pending("second", "2000"),
-        gap("second", "2000", 14),
-    );
-    assert!(matches!(
-        gap_error(book.reserve_with_gap(NOW, rows, 2, &request)),
-        GapError::Exceeded(breach) if breach.scope == gap_stress::Scope::Group("tight".into())
+    let rows = in_group("tight", pending("second", "2000"));
+    let breach = exceeded(book.reserve_with_gap(NOW, rows, 2, &stops(STOP)));
+    assert_eq!(breach.scope, gap_stress::Scope::Group("tight".into()));
+}
+
+#[test]
+fn one_live_gap_book_per_account_and_rebuilt_snapshots_seed_existing_exposure() {
+    let account = "lifecycle";
+    let first = book(account, "100000");
+    let fill = pending("first", "6000");
+    let admitted = first.reserve_with_gap(NOW, fill.clone(), 1, &stops(STOP));
+    assert_eq!(admitted.unwrap(), Admission::Reserved);
+    let second =
+        plain_book("100000", vec![], vec![]).with_gap_budget(policy(account, Some(14), vec![]));
+    assert!(matches!(second, Err(Rejection::AccountInUse)));
+    drop(first);
+
+    let mismatched = plain_book("100000", vec![], fill.clone()).with_gap_budget(policy(
+        account,
+        Some(14),
+        vec![],
     ));
+    assert!(matches!(mismatched, Err(Rejection::InvalidExposure)));
+
+    let open = plain_book("100000", vec![], fill.clone())
+        .with_gap_budget(policy(account, Some(14), stops(STOP)))
+        .unwrap();
+    let breach = exceeded(open.reserve_with_gap(NOW, pending("second", "6000"), 1, &stops(STOP)));
+    assert_eq!(breach.scope, gap_stress::Scope::Account);
+    assert_dec(breach.current, "300");
+    let rest = open.reserve_with_gap(NOW, pending("second", "4000"), 2, &stops(STOP));
+    assert_eq!(rest.unwrap(), Admission::Reserved);
+    drop(open);
+
+    let position = fill.into_iter().map(|row| row.exposure).collect();
+    let unstopped = plain_book("100000", position, vec![])
+        .with_gap_budget(policy(account, Some(14), stops(None)))
+        .unwrap();
+    let breach = exceeded(unstopped.reserve_with_gap(NOW, pending("second", "1"), 1, &stops(STOP)));
+    assert_dec(breach.current, "6000");
+    drop(unstopped);
+
+    let flat = book(account, "100000");
+    let admitted = flat.reserve_with_gap(NOW, pending("first", "6000"), 1, &stops(STOP));
+    assert_eq!(admitted.unwrap(), Admission::Reserved);
 }

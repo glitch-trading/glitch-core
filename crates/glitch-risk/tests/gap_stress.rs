@@ -448,6 +448,27 @@ fn revalues_on_volatility_change_and_blocks_further_increases() {
 }
 
 #[test]
+fn a_seed_above_the_limit_is_held_and_blocks_increases_without_an_id() {
+    let budget = budget("1", &[("s", "100")], &[("g", "100")]);
+    let held = request("s", "g", vec![perp(Side::Long, "4000", "0.02", "0.01")]);
+    assert_dec(budget.seed(&held, NOW).unwrap(), "200");
+    let small = request("s", "g", vec![perp(Side::Long, "100", "0.02", "0.01")]);
+    let rejection = exceeded(budget.reserve(1, &small, NOW));
+    assert_eq!(rejection.scope, Scope::Account);
+    assert_dec(rejection.current, "200");
+    assert_eq!(
+        err(budget.revalue(0, &[vol("0.01", NOW)], NOW)),
+        GapError::UnknownDecision
+    );
+    assert_eq!(budget.release(0), Err(GapError::UnknownDecision));
+    let stale = request("s", "g", vec![perp(Side::Long, "1", "0.02", "0.01")]);
+    assert_eq!(
+        err(budget.seed(&stale, NOW + MAX_AGE)),
+        GapError::StaleVolatility(0)
+    );
+}
+
+#[test]
 fn an_unverified_hold_blocks_increases_until_revalued_or_released() {
     let budget = budget("5", &[("s", "5"), ("t", "5")], &[("g", "5"), ("h", "5")]);
     let held = request("s", "g", vec![perp(Side::Long, "1000", "0.02", "0.01")]);
