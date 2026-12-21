@@ -16,6 +16,7 @@ pub mod gate;
 pub mod hour_drift_study;
 pub mod lead_lag;
 pub mod maker_report;
+pub mod promotion;
 pub mod proxy_archive;
 pub mod registry_command;
 pub mod relative_drift_study;

@@ -72,11 +72,13 @@ def test_lab_entrypoint_offline(tmp_path: Path) -> None:
     assert commands == {
         "compare",
         "declare",
+        "eligibility",
         "init",
         "leaderboard",
         "ledger",
         "link-strategy",
         "plan",
+        "promote",
         "replay-binary-book",
         "report",
         "research-polymarket",

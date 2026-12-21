@@ -93,7 +93,7 @@ fn declaration(study: &StudyDeclaration) -> Result<&Declaration, Error> {
     Ok(gate)
 }
 
-fn is_digest(digest: &str) -> bool {
+pub(crate) fn is_digest(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()
