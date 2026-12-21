@@ -168,6 +168,9 @@ fn moves(opens: &[Dec]) -> Option<Vec<Dec>> {
 }
 
 fn series(units: Units, values: &[Dec], opens: &[Dec]) -> Option<Vec<f64>> {
+    if opens.len() != values.len().checked_add(2)? {
+        return None;
+    }
     values
         .iter()
         .zip(opens.get(1..)?)
@@ -317,6 +320,10 @@ mod tests {
             [0.25, -0.4]
         );
         assert_eq!(series(Units::Returns, &values, &[]), None);
+        for opens in [dec(&["10", "4", "5"]), dec(&["10", "4", "5", "3", "6"])] {
+            assert_eq!(series(Units::PriceMoves, &values, &opens), None);
+            assert_eq!(series(Units::Returns, &values, &opens), None);
+        }
     }
 
     #[test]
