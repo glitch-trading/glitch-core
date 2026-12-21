@@ -3,9 +3,11 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, ROUND_UP, Context, Decimal, Inexact, localcontext
+from decimal import ROUND_DOWN, ROUND_FLOOR, ROUND_UP, Context, Decimal, Inexact, localcontext
 from types import MappingProxyType
 from typing import ClassVar, Literal, Protocol
+
+from ._inputs import FundingEvent, consecutive_hours
 
 type Factor = Literal["momentum", "volume"]
 type MissingRule = Literal["skip", "reject"]
@@ -149,13 +151,23 @@ class Trade:
 
 
 @dataclass(frozen=True, slots=True)
+class FundingCharge:
+    t_ms: int
+    amount: Decimal
+
+
+@dataclass(frozen=True, slots=True)
 class PaperResult:
     trades: tuple[Trade, ...]
     equity: tuple[Decimal, ...]
     liquidation: Trade | None
-    funding_modelled: ClassVar[Literal[False]] = False
+    funding: tuple[FundingCharge, ...] | None
     fills_at_signal_close: ClassVar[Literal[True]] = True
     live_eligible: ClassVar[Literal[False]] = False
+
+    @property
+    def funding_modelled(self) -> bool:
+        return self.funding is not None
 
 
 def paper(
@@ -167,17 +179,24 @@ def paper(
     slippage_rate: Decimal,
     size_step: Decimal,
     quote_step: Decimal,
+    funding: Mapping[str, Sequence[FundingEvent]] | None,
 ) -> PaperResult:
     for value in (equity, fee_rate, slippage_rate, size_step, quote_step):
         if not value.is_finite() or value < 0:
             raise ValueError("paper amounts must be finite and non-negative")
     if equity == 0 or size_step == 0 or quote_step == 0:
         raise ValueError("equity and precision steps must be positive")
+    if any(right.t_ms <= left.t_ms for left, right in zip(decisions, decisions[1:], strict=False)):
+        raise ValueError("decisions must be strictly increasing in time")
+    if funding is not None:
+        _validate_funding(funding, {bar.instrument for bar in rows})
     closes: Mapping[tuple[str, int], Decimal] = {(bar.instrument, bar.end_ms): bar.close for bar in rows}
     last: dict[str, Decimal] = {}
     held: dict[str, Decimal] = {}
     trades: list[Trade] = []
     curve: list[Decimal] = []
+    charges: list[FundingCharge] = []
+    previous = 0
     with localcontext(Context(prec=60, traps=[Inexact])):
         for decision in decisions:
             for name in {name for name, _ in decision.weights} | held.keys():
@@ -186,6 +205,10 @@ def paper(
                     if name in held:
                         equity += held[name] * (price - last[name])
                     last[name] = price
+            if funding is not None and held:
+                charge = _accrue(funding, held, last, previous, decision.t_ms, quote_step)
+                equity += charge.amount
+                charges.append(charge)
             if equity <= 0:
                 raise ValueError(f"equity exhausted at {decision.t_ms}")
             if decision.status in _TRADING:
@@ -202,6 +225,7 @@ def paper(
                 trades.append(trade)
                 held = {name: quantity for name, quantity in target.items() if quantity}
             curve.append(equity)
+            previous = decision.t_ms
         liquidation = None
         if held:
             liquidation = _resize(decisions[-1].t_ms, held, {}, last, fee_rate, slippage_rate, quote_step)
@@ -209,7 +233,36 @@ def paper(
             if equity <= 0:
                 raise ValueError(f"equity exhausted at {liquidation.t_ms}")
             curve[-1] = equity
-    return PaperResult(tuple(trades), tuple(curve), liquidation)
+    return PaperResult(tuple(trades), tuple(curve), liquidation, None if funding is None else tuple(charges))
+
+
+def _validate_funding(funding: Mapping[str, Sequence[FundingEvent]], instruments: set[str]) -> None:
+    for name, events in funding.items():
+        if name not in instruments:
+            raise ValueError(f"funding for {name} has no bars")
+        if not events or any(not event.rate.is_finite() for event in events):
+            raise ValueError(f"funding for {name} must be non-empty with finite rates")
+        if not consecutive_hours(events):
+            raise ValueError(f"funding for {name} must contain one chronologically ordered event per consecutive hour")
+
+
+def _accrue(
+    series: Mapping[str, Sequence[FundingEvent]],
+    held: Mapping[str, Decimal],
+    last: Mapping[str, Decimal],
+    start_ms: int,
+    end_ms: int,
+    quote_step: Decimal,
+) -> FundingCharge:
+    amount = Decimal(0)
+    for name, quantity in held.items():
+        events = series.get(name)
+        if events is None or events[0].time_ms > start_ms or events[-1].time_ms < end_ms:
+            raise ValueError(f"funding for {name} does not cover {start_ms} to {end_ms}")
+        for event in events:
+            if start_ms < event.time_ms <= end_ms:
+                amount -= quantity * last[name] * event.rate
+    return FundingCharge(end_ms, _divide(amount, Decimal(1), quote_step, ROUND_FLOOR))
 
 
 def _resize(

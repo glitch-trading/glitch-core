@@ -4,19 +4,15 @@ from array import array
 from collections import deque
 from decimal import Decimal
 
-from ._inputs import Batch, FundingEvent
+from ._inputs import HOUR_MS, Batch, FundingEvent, consecutive_hours
 
 
 def targets(batch: Batch, params: None, /) -> array[int]:
     batch.validate_closes()
-    hour_ms = 3_600_000
     funding = batch.funding
     if any(not event.rate.is_finite() for event in funding):
         raise ValueError("funding rates must be finite")
-    if any(
-        right.time_ms // hour_ms != left.time_ms // hour_ms + 1
-        for left, right in zip(funding, funding[1:], strict=False)
-    ):
+    if not consecutive_hours(funding):
         raise ValueError("funding must contain one chronologically ordered event per consecutive hour")
     signals = array("b")
     observed: deque[FundingEvent] = deque(maxlen=24)
@@ -25,7 +21,7 @@ def targets(batch: Batch, params: None, /) -> array[int]:
         while cursor < len(funding) and funding[cursor].time_ms < candle.end_ms:
             observed.append(funding[cursor])
             cursor += 1
-        if len(observed) < 24 or observed[-1].time_ms // hour_ms != (candle.end_ms - 1) // hour_ms:
+        if len(observed) < 24 or observed[-1].time_ms // HOUR_MS != (candle.end_ms - 1) // HOUR_MS:
             signals.append(0)
             continue
         average = sum((event.rate for event in observed), Decimal(0)) / 24

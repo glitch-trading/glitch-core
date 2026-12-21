@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol
 
+HOUR_MS = 3_600_000
+
 
 class Bar(Protocol):
     @property
@@ -24,6 +26,12 @@ class FundingEvent(Protocol):
 
     @property
     def rate(self) -> Decimal: ...
+
+
+def consecutive_hours(events: Sequence[FundingEvent]) -> bool:
+    return all(
+        right.time_ms // HOUR_MS == left.time_ms // HOUR_MS + 1 for left, right in zip(events, events[1:], strict=False)
+    )
 
 
 @dataclass(frozen=True, slots=True)
