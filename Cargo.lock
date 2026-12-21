@@ -588,6 +588,7 @@ dependencies = [
 name = "glitch-exec-hl"
 version = "0.1.0"
 dependencies = [
+ "glitch-indicators",
  "glitch-journal",
  "glitch-num",
  "glitch-risk",
@@ -644,6 +645,13 @@ dependencies = [
  "reqwest",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "glitch-indicators"
+version = "0.1.0"
+dependencies = [
+ "glitch-num",
 ]
 
 [[package]]

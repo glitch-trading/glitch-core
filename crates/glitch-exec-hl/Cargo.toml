@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+glitch-indicators = { path = "../glitch-indicators", version = "=0.1.0" }
 glitch-num = { path = "../glitch-num", version = "0.1.0" }
 glitch-journal = { version = "0.1.0", path = "../glitch-journal" }
 glitch-risk = { path = "../glitch-risk", version = "0.1.0" }
