@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Period, Queue, Registry, Result, coinbase,
-    coverage::{ArchiveCoverage, AssetClass, Buckets, Feed, FetcherName, valid_id},
+    coverage::{ArchiveCoverage, AssetClass, Buckets, Feed, FetcherName, merge_spans, valid_id},
     custom_candles::{Connector, RestDefinition},
     freshness::{FetchedWindow, Freshness, calculate, history},
     queue::{Cancel, Job, Noop},
@@ -1012,23 +1012,14 @@ fn ledger_coverage(
     windows: &[FetchedWindow],
 ) -> Result<ArchiveCoverage> {
     let expected = feed.expected_at(period, now)?;
-    let mut spans: Vec<_> = windows
-        .iter()
-        .filter(|window| feed.monthly_sync() || window.last_candle_end_ms.is_some())
-        .map(|window| (window.start, window.end))
-        .collect();
-    spans.sort_unstable();
-    let mut merged: Vec<(i64, i64)> = Vec::new();
-    for (start, end) in spans {
-        if let Some((_, previous_end)) = merged.last_mut()
-            && start <= *previous_end
-        {
-            *previous_end = (*previous_end).max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    let mut spans = merged.into_iter().peekable();
+    let mut spans = merge_spans(
+        windows
+            .iter()
+            .filter(|window| feed.monthly_sync() || window.last_candle_end_ms.is_some())
+            .map(|window| (window.start, window.end)),
+    )
+    .into_iter()
+    .peekable();
     let (covered, gaps) = expected.iter().copied().partition(|minute| {
         while spans.peek().is_some_and(|(_, end)| end <= minute) {
             spans.next();
@@ -1318,6 +1309,45 @@ fn reply(mut output: impl Write, (code, body): Response) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::freshness::Policy;
+
+    #[test]
+    fn ledger_coverage_merges_unsorted_overlapping_and_touching_windows() -> Result<()> {
+        let registry = Registry::parse(include_str!("../../../config/data-feeds.toml"))?;
+        let feed = registry.0.get("hl-btc-1h").ok_or("missing feed")?;
+        let period = Period::selection("2026-03-01..2026-03-01")?;
+        let day = crate::coverage::date("2026-03-01")?;
+        let window = |start: i64, end: i64, closed: bool| FetchedWindow {
+            start: day + start,
+            end: day + end,
+            retrieved_at_ms: 0,
+            source_rtt_ms: 0,
+            last_candle_end_ms: closed.then_some(0),
+        };
+        let windows = [
+            window(600, 900, true),
+            window(0, 300, true),
+            window(200, 400, true),
+            window(400, 480, true),
+            window(1000, 1300, false),
+        ];
+        let coverage = ledger_coverage(feed, period, i64::MAX, &windows)?;
+        let hours = |values: &[i64]| -> Vec<i64> {
+            values.iter().map(|minute| (minute - day) / 60).collect()
+        };
+        assert_eq!(
+            hours(&coverage.buckets.expected),
+            (0..24).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            hours(&coverage.buckets.covered),
+            [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14]
+        );
+        assert_eq!(
+            hours(&coverage.buckets.gaps),
+            [8, 9, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+        );
+        Ok(())
+    }
 
     #[test]
     fn connector_definitions_share_the_bounded_request_size() {

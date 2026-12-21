@@ -4,7 +4,7 @@ use serde_json::json;
 use super::{Archive, HOUR_MS, Request};
 use crate::{
     Result,
-    coverage::{AssetClass, Feed, FetcherName},
+    coverage::{AssetClass, Feed, FetcherName, merge_spans},
     freshness::MINUTE_MS,
     http::{Api, Response},
 };
@@ -73,18 +73,7 @@ fn spot_ranges(api: &Api, id: &str) -> Result<Vec<(i64, i64)>> {
 }
 
 fn ranges(spans: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
-    let mut spans: Vec<_> = spans.into_iter().collect();
-    spans.sort_unstable();
-    let mut merged: Vec<(i64, i64)> = Vec::new();
-    for (start, end) in spans {
-        if let Some((_, previous_end)) = merged.last_mut()
-            && start <= *previous_end
-        {
-            *previous_end = (*previous_end).max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
+    let mut merged = merge_spans(spans);
     merged.retain(|(start, end)| end - start >= 2 * HOUR);
     merged
 }
@@ -163,6 +152,23 @@ pub(crate) fn catalog(api: &Api) -> Result<Response> {
 mod tests {
     use super::*;
     use crate::coverage::Registry;
+
+    #[test]
+    fn ranges_merge_overlapping_spans_and_drop_short_ones() {
+        assert_eq!(
+            ranges([
+                (500, 560),
+                (0, 90),
+                (60, 120),
+                (120, 130),
+                (200, 319),
+                (400, 520)
+            ]),
+            [(0, 130), (400, 560)]
+        );
+        assert!(ranges([(0, 119), (200, 300)]).is_empty());
+        assert_eq!(ranges([(0, 60), (60, 120)]), [(0, 120)]);
+    }
 
     #[test]
     fn archive_carries_the_feed_venue() -> Result<()> {
