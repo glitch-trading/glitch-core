@@ -302,7 +302,12 @@ struct Reservation {
     verified: bool,
 }
 
-type Ledger = BTreeMap<u64, Reservation>;
+// keep: Seeded holds are exposure the account already carries; they have no id to replay, revalue or release.
+#[derive(Default)]
+struct Ledger {
+    decisions: BTreeMap<u64, Reservation>,
+    seeded: Vec<Reservation>,
+}
 
 // keep: Use one budget per custody account and serialize check and reserve under one lock.
 // keep: The ledger keeps every id, released or rejected, so retries replay; a budget lives for one session.
@@ -330,7 +335,7 @@ impl GapBudget {
             scenario,
             equity,
             limits,
-            ledger: Mutex::new(BTreeMap::new()),
+            ledger: Mutex::new(Ledger::default()),
         })
     }
 
@@ -346,15 +351,29 @@ impl GapBudget {
         request: &GapRequest,
         now_ms: u64,
     ) -> Result<Admission, GapError> {
+        self.reserve_with(id, request, now_ms, || Ok(()))
+    }
+
+    // keep: `also` runs under this lock after the gap check passes; its rejection records nothing, so neither budget holds.
+    pub fn reserve_with<E: From<GapError>>(
+        &self,
+        id: u64,
+        request: &GapRequest,
+        now_ms: u64,
+        also: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Admission, E> {
         let mut ledger = self.ledger.lock().map_err(|_| GapError::Unavailable)?;
-        if let Some(decision) = ledger.get(&id) {
+        if let Some(decision) = ledger.decisions.get(&id) {
             if !same_request(&decision.request, request) {
-                return Err(GapError::Conflict);
+                return Err(GapError::Conflict.into());
             }
-            return decision.outcome.clone().map(|_| Admission::Replay);
+            return Ok(decision.outcome.clone().map(|_| Admission::Replay)?);
         }
         let outcome = self.admit(&ledger, request, now_ms);
-        ledger.insert(
+        if outcome.is_ok() {
+            also()?;
+        }
+        ledger.decisions.insert(
             id,
             Reservation {
                 request: request.clone(),
@@ -364,7 +383,21 @@ impl GapBudget {
                 verified: true,
             },
         );
-        outcome.map(|_| Admission::Reserved)
+        Ok(outcome.map(|_| Admission::Reserved)?)
+    }
+
+    // keep: A seed is held even above the limits because the exposure already exists; it only blocks later increases.
+    pub fn seed(&self, request: &GapRequest, now_ms: u64) -> Result<Dec, GapError> {
+        let mut ledger = self.ledger.lock().map_err(|_| GapError::Unavailable)?;
+        let computed = self.scenario.group_loss(&request.legs, now_ms)?;
+        ledger.seeded.push(Reservation {
+            request: request.clone(),
+            legs: request.legs.clone(),
+            outcome: Ok(computed),
+            released: false,
+            verified: true,
+        });
+        Ok(computed)
     }
 
     pub fn revalue(
@@ -375,6 +408,7 @@ impl GapBudget {
     ) -> Result<Dec, GapError> {
         let mut ledger = self.ledger.lock().map_err(|_| GapError::Unavailable)?;
         let held = ledger
+            .decisions
             .get(&id)
             .filter(|decision| decision.outcome.is_ok() && !decision.released)
             .ok_or(GapError::UnknownDecision)?;
@@ -394,7 +428,10 @@ impl GapBudget {
             Ok(computed) => self.check(&ledger, &request, computed, Some(id)),
             Err(_) => Ok(()),
         };
-        let decision = ledger.get_mut(&id).ok_or(GapError::UnknownDecision)?;
+        let decision = ledger
+            .decisions
+            .get_mut(&id)
+            .ok_or(GapError::UnknownDecision)?;
         // keep: A failed revalue keeps the last hold but marks it unverified until a revalue succeeds.
         decision.verified = valued.is_ok();
         let computed = valued?;
@@ -406,6 +443,7 @@ impl GapBudget {
     pub fn release(&self, id: u64) -> Result<(), GapError> {
         let mut ledger = self.ledger.lock().map_err(|_| GapError::Unavailable)?;
         let decision = ledger
+            .decisions
             .get_mut(&id)
             .filter(|decision| decision.outcome.is_ok())
             .ok_or(GapError::UnknownDecision)?;
@@ -416,6 +454,7 @@ impl GapBudget {
     fn admit(&self, ledger: &Ledger, request: &GapRequest, now_ms: u64) -> Result<Dec, GapError> {
         // keep: Every hold is in the account scope, so any unverified hold blocks every increase.
         if let Some((id, _)) = ledger
+            .decisions
             .iter()
             .find(|(_, decision)| !decision.released && !decision.verified)
         {
@@ -452,11 +491,13 @@ impl GapBudget {
                 .mul_round(pct, QUANTUM, RoundingMode::Floor)?
                 .div_round(&hundred, QUANTUM, RoundingMode::Floor)?;
             let current = ledger
+                .decisions
                 .iter()
-                .filter(|(id, decision)| {
-                    Some(**id) != exclude && !decision.released && in_scope(&scope, decision)
-                })
-                .filter_map(|(_, decision)| decision.outcome.as_ref().ok())
+                .filter(|(id, _)| Some(**id) != exclude)
+                .map(|(_, decision)| decision)
+                .chain(&ledger.seeded)
+                .filter(|decision| !decision.released && in_scope(&scope, decision))
+                .filter_map(|decision| decision.outcome.as_ref().ok())
                 .try_fold(zero()?, |total, held| total.checked_add(held))?;
             if current.checked_add(computed)?.compare(&limit).is_gt() {
                 return Err(GapError::Exceeded(Box::new(GapRejection {
