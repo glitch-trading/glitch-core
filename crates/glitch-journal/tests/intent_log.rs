@@ -5,7 +5,7 @@
     reason = "test failures should identify their assertion"
 )]
 
-use glitch_journal::intent_log::{IntentLog, RECORD_BYTES};
+use glitch_journal::intent_log::{IntentLog, MAX_CAPACITY, RECORD_BYTES};
 use glitch_journal::{Binding, Error, Intent, Market, Side};
 use glitch_num::Dec;
 use std::fs;
@@ -180,6 +180,11 @@ fn full_oversized_existing_and_locked_logs_are_refused() -> Result<(), Error> {
         IntentLog::create(&path, &binding(), 0),
         Err(Error::InvalidInput)
     ));
+    assert!(matches!(
+        IntentLog::create(&path, &binding(), MAX_CAPACITY + 1),
+        Err(Error::InvalidInput)
+    ));
+    assert!(!path.exists());
     let mut log = IntentLog::create(&path, &binding(), 1)?;
     assert!(matches!(
         IntentLog::create(&path, &binding(), 1),
@@ -201,5 +206,30 @@ fn full_oversized_existing_and_locked_logs_are_refused() -> Result<(), Error> {
     ));
     drop(log);
     assert_eq!(ids(&IntentLog::open(&path, &binding())?), ["client-1"]);
+    Ok(())
+}
+
+#[test]
+fn zeroing_a_torn_final_slot_rolls_forward() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let path = dir.path().join("intent.log");
+    let mut log = IntentLog::create(&path, &binding(), 4)?;
+    log.append(&order("client-1", Side::Buy, false))?;
+    log.append(&order("client-2", Side::Buy, false))?;
+    drop(log);
+    overwrite(&path, slot(2) - 4, &[0; 4]);
+    assert!(matches!(
+        IntentLog::open(&path, &binding()),
+        Err(Error::TornRecord)
+    ));
+    overwrite(&path, slot(1), &[0; RECORD_BYTES]);
+    let mut log = IntentLog::open(&path, &binding())?;
+    assert_eq!(ids(&log), ["client-1"]);
+    assert!(matches!(
+        log.append(&order("client-1", Side::Buy, false)),
+        Err(Error::Duplicate)
+    ));
+    log.append(&order("client-3", Side::Buy, false))?;
+    assert_eq!(ids(&log), ["client-1", "client-3"]);
     Ok(())
 }
