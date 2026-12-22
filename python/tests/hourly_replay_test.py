@@ -113,7 +113,7 @@ def test_hourly_models_reject_invalid_declarations(section: str, field: str, val
 
 @pytest.mark.parametrize(
     "limits",
-    [{}, {"stop_loss_pct": "0"}, {"take_profit_pct": "100"}, {"stop_loss_pct": "x"}, {"trailing_pct": "1"}],
+    [{}, {"stop_loss_pct": "0"}, {"take_profit_pct": "100.01"}, {"stop_loss_pct": "x"}, {"trailing_pct": "1"}],
 )
 def test_hourly_exit_limits_reject_invalid_declarations(limits: dict[str, str]) -> None:
     with pytest.raises(ValueError):

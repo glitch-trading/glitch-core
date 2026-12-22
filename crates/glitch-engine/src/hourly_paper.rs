@@ -448,7 +448,7 @@ fn simulate_recorded(
             || pcts
                 .iter()
                 .flatten()
-                .any(|pct| pct.compare(&zero).is_le() || pct.compare(&hundred).is_ge())
+                .any(|pct| pct.compare(&zero).is_le() || pct.compare(&hundred).is_gt())
         {
             return Err(Error::InvalidInput);
         }

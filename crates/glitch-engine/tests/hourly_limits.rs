@@ -181,13 +181,26 @@ fn untouched_limits_match_the_close_to_open_ledger() -> Result<(), Error> {
 }
 
 #[test]
+fn accepts_limits_at_one_hundred_percent() -> Result<(), Error> {
+    let rows = [FLAT, FLAT, FLAT];
+    for (signals, stop, target) in [
+        ([1, 1, 0], None, Some("100")),
+        ([-1, -1, 0], Some("100"), None),
+    ] {
+        let replay = run(&rows, &signals, stop, target)?;
+        assert!(replay.fills.iter().all(|fill| fill.exit.is_none()));
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_missing_or_out_of_range_limits() -> Result<(), Error> {
     let rows = [FLAT, FLAT, FLAT];
     for (stop, target) in [
         (None, None),
         (Some("0"), None),
         (None, Some("-1")),
-        (Some("100"), Some("5")),
+        (Some("100.01"), Some("5")),
     ] {
         assert!(matches!(
             run(&rows, &[1, 1, 0], stop, target),

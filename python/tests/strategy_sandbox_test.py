@@ -165,6 +165,17 @@ def test_backtest_counts_bars_touching_stop_and_target(monkeypatch: pytest.Monke
     assert replay["stop_and_target_bars"] == statistics["stop_and_target_bars"] == 1
 
 
+@pytest.mark.parametrize(("target", "limit"), [(1, "take_profit"), (-1, "stop_loss")])
+def test_backtest_accepts_limits_at_one_hundred_percent(
+    monkeypatch: pytest.MonkeyPatch, target: int, limit: str
+) -> None:
+    replay = _replay(monkeypatch, f'trigger("candle", "1h")\nrisk("{limit}", 100)\ntarget = {target}', WICK)
+    assert replay["engine_id"] == "hourly-paper-v3"
+    fills = replay["fills"]
+    assert isinstance(fills, list)
+    assert [fill["exit"] for fill in fills] == [None, None]
+
+
 def test_backtest_without_price_limits_keeps_the_close_to_open_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
     replay = _replay(monkeypatch, 'trigger("candle", "1h")\nrisk("max_hold", 1)\ntarget = 1', WICK)
     assert replay["engine_id"] == "hourly-paper-v1"
