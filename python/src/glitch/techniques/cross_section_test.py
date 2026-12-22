@@ -441,8 +441,8 @@ def test_sparse_decisions_pay_every_hourly_event_since_the_previous_decision() -
         size_step=Decimal("0.0001"),
         quote_step=Decimal("0.000001"),
         funding={
-            "AAA": hourly("0.5", "0.0001", "0.0002", "0.0004", "0.0008", "0.0016", "0.0032", "0.5"),
-            "BBB": hourly(*["0"] * 8),
+            "AAA": hourly("0.5", "0.0001", "0.0002", "0.0004", "0.0008", "0.0016", "0.0032"),
+            "BBB": hourly(*["0"] * 7),
         },
     )
     assert result.funding == (FundingCharge(times[1], Decimal("-0.35")), FundingCharge(times[2], Decimal("-2.8")))
@@ -486,10 +486,35 @@ def test_missing_close_at_a_funding_event_rejects_instead_of_using_the_window_en
         moving(rows)
 
 
+SKEW = f"funding event {GRID[2] + 1} for AAA is not a bar end_ms; funding event times must exactly equal a bar end_ms"
+
+
+def skewed(events: Sequence[Rate]) -> tuple[Rate, ...]:
+    return tuple(replace(event, time_ms=event.time_ms + 1) if event.time_ms == GRID[2] else event for event in events)
+
+
 def test_funding_event_one_ms_off_a_bar_end_rejects_with_the_exact_match_rule() -> None:
-    skewed = (*MOVING_FUNDING[:2], replace(MOVING_FUNDING[2], time_ms=GRID[2] + 1), MOVING_FUNDING[3])
-    with pytest.raises(ValueError, match=f"no AAA close at funding event {GRID[2] + 1}; .* exactly equal a bar end_ms"):
-        moving(MOVING_ROWS, skewed)
+    with pytest.raises(ValueError, match=SKEW):
+        moving(MOVING_ROWS, skewed(MOVING_FUNDING))
+
+
+def test_skewed_funding_rejects_up_front_when_no_leg_is_held_across_it() -> None:
+    with pytest.raises(ValueError, match=SKEW):
+        paper(
+            FLAT_ROWS,
+            (Decision(GRID[0], "below_minimum", ()), Decision(GRID[2], "below_minimum", ())),
+            equity=Decimal(1000),
+            fee_rate=Decimal(0),
+            slippage_rate=Decimal(0),
+            size_step=Decimal(1),
+            quote_step=Decimal(1),
+            funding={"AAA": skewed(hourly("0", "0", "0")), "BBB": hourly("0", "0", "0")},
+        )
+
+
+def test_skewed_final_event_of_a_held_window_rejects_instead_of_going_uncharged() -> None:
+    with pytest.raises(ValueError, match=SKEW):
+        funded({"AAA": skewed(hourly("0", "0.01", "0.01")), "BBB": hourly("0", "0", "0")})
 
 
 @pytest.mark.parametrize(
