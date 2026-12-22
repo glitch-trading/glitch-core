@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 use glitch_num::Dec;
 use glitch_risk::account::Side;
 use glitch_risk::leverage::{
-    InstrumentMargin, LeverageError, LeverageGate, LeverageLimits, LeverageSetting, MarginMode,
-    Projection, check_liquidation_drift, check_pre_trade,
+    AcceptedLeverage, InstrumentMargin, LeverageError, LeverageGate, LeverageLimits,
+    LeverageSetting, MarginMode, Projection, check_liquidation_drift, check_pre_trade,
 };
 
 fn d(value: &str) -> Dec {
@@ -32,17 +32,21 @@ fn cross(leverage: u32) -> LeverageSetting {
     }
 }
 
+fn accepted(setting: LeverageSetting) -> AcceptedLeverage {
+    open_limits().accept_target(setting, &instrument()).unwrap()
+}
+
 #[test]
 fn target_up_to_venue_max_sizes_at_that_leverage() {
-    let accepted = open_limits()
-        .accept_target(cross(20), &instrument())
-        .unwrap();
-    assert_eq!(accepted, cross(20));
-    equal(&accepted.notional_capacity(&d("1000")).unwrap(), "20000");
+    let setting = accepted(cross(20)).setting();
+    assert_eq!(setting, cross(20));
+    equal(&setting.notional_capacity(&d("1000")).unwrap(), "20000");
+    equal(&setting.notional_capacity(&d("0")).unwrap(), "0");
     assert_eq!(
-        open_limits().accept_target(cross(40), &instrument()),
-        Ok(cross(40))
+        setting.notional_capacity(&d("-0.01")).err(),
+        Some(LeverageError::InvalidProjection)
     );
+    assert_eq!(accepted(cross(40)).setting(), cross(40));
 }
 
 #[test]
@@ -64,7 +68,7 @@ fn target_above_venue_max_is_rejected_before_any_order() {
         open_limits().accept_target(cross(0), &instrument()),
         Err(LeverageError::InvalidTarget)
     );
-    assert!(gate.request("BTC", cross(20), 10).is_ok());
+    assert_eq!(gate.request("BTC", accepted(cross(20)), 10), Ok(cross(20)));
 }
 
 #[test]
@@ -78,7 +82,9 @@ fn operator_cap_lowers_the_venue_max() {
         })
     );
     assert_eq!(
-        limits.accept_target(cross(10), &instrument()),
+        limits
+            .accept_target(cross(10), &instrument())
+            .map(|target| target.setting()),
         Ok(cross(10))
     );
     assert_eq!(
@@ -99,9 +105,40 @@ fn operator_cap_lowers_the_venue_max() {
 }
 
 #[test]
+fn limits_reject_non_positive_margin_usage_and_negative_liquidation_distance() {
+    for usage in ["0", "-0.5"] {
+        assert_eq!(
+            LeverageLimits::new(None, d(usage), d("0")).err(),
+            Some(LeverageError::InvalidLimits)
+        );
+    }
+    assert_eq!(
+        LeverageLimits::new(None, d("1"), d("-0.01")).err(),
+        Some(LeverageError::InvalidLimits)
+    );
+    assert!(LeverageLimits::new(None, d("0.000001"), d("0")).is_ok());
+}
+
+#[test]
+fn maintenance_must_stay_below_initial_margin_at_the_venue_max() {
+    assert_eq!(
+        InstrumentMargin::new(40, d("0.025")).err(),
+        Some(LeverageError::InvalidInstrument)
+    );
+    assert!(InstrumentMargin::new(40, d("0.024999")).is_ok());
+    for at_max in ["0.333333333333333333333333", "0.3333333333333333333333334"] {
+        assert_eq!(
+            InstrumentMargin::new(3, d(at_max)).err(),
+            Some(LeverageError::InvalidInstrument)
+        );
+    }
+    assert!(InstrumentMargin::new(3, d("0.333333333333333333333332")).is_ok());
+}
+
+#[test]
 fn entry_requires_a_fresh_matching_snapshot_after_the_set_request() {
     let mut gate = LeverageGate::default();
-    let setting = gate.request("BTC", cross(20), 100).unwrap();
+    let setting = gate.request("BTC", accepted(cross(20)), 100).unwrap();
     assert_eq!(setting, cross(20));
     assert_eq!(
         gate.admit_entry("BTC"),
@@ -126,7 +163,7 @@ fn entry_requires_a_fresh_matching_snapshot_after_the_set_request() {
 #[test]
 fn snapshot_with_different_leverage_or_mode_halts_the_instrument() {
     let mut gate = LeverageGate::default();
-    gate.request("BTC", cross(20), 100).unwrap();
+    gate.request("BTC", accepted(cross(20)), 100).unwrap();
     let halted = LeverageError::Halted {
         instrument: "BTC".into(),
         expected: cross(20),
@@ -134,10 +171,13 @@ fn snapshot_with_different_leverage_or_mode_halts_the_instrument() {
     };
     assert_eq!(gate.observe("BTC", cross(10), 101), Err(halted.clone()));
     assert_eq!(gate.admit_entry("BTC"), Err(halted.clone()));
-    assert_eq!(gate.request("BTC", cross(10), 200), Err(halted.clone()));
+    assert_eq!(
+        gate.request("BTC", accepted(cross(10)), 200),
+        Err(halted.clone())
+    );
     assert_eq!(gate.observe("BTC", cross(20), 201), Err(halted));
 
-    gate.request("ETH", cross(5), 100).unwrap();
+    gate.request("ETH", accepted(cross(5)), 100).unwrap();
     let isolated = LeverageSetting {
         mode: MarginMode::Isolated,
         leverage: 5,
@@ -146,7 +186,7 @@ fn snapshot_with_different_leverage_or_mode_halts_the_instrument() {
         gate.observe("ETH", isolated, 101),
         Err(LeverageError::Halted { .. })
     ));
-    gate.request("SOL", cross(3), 100).unwrap();
+    gate.request("SOL", accepted(cross(3)), 100).unwrap();
     gate.observe("SOL", cross(3), 101).unwrap();
     assert_eq!(gate.admit_entry("SOL"), Ok(cross(3)));
 }
@@ -154,9 +194,9 @@ fn snapshot_with_different_leverage_or_mode_halts_the_instrument() {
 #[test]
 fn verified_setting_is_superseded_by_a_new_request() {
     let mut gate = LeverageGate::default();
-    gate.request("BTC", cross(20), 100).unwrap();
+    gate.request("BTC", accepted(cross(20)), 100).unwrap();
     gate.observe("BTC", cross(20), 101).unwrap();
-    gate.request("BTC", cross(10), 200).unwrap();
+    gate.request("BTC", accepted(cross(10)), 200).unwrap();
     assert_eq!(
         gate.admit_entry("BTC"),
         Err(LeverageError::Unverified("BTC".into()))
@@ -261,6 +301,20 @@ fn pre_trade_rejects_margin_usage_and_liquidation_distance_beyond_limits() {
         check_pre_trade(&invalid, cross(20), &instrument(), &open_limits()),
         Err(LeverageError::InvalidProjection)
     ));
+    let maintenance_above_margin = Projection {
+        margin_used: d("2"),
+        maintenance_used: d("2.01"),
+        ..long_projection()
+    };
+    assert!(matches!(
+        check_pre_trade(
+            &maintenance_above_margin,
+            cross(20),
+            &instrument(),
+            &open_limits()
+        ),
+        Err(LeverageError::InvalidProjection)
+    ));
     assert!(matches!(
         check_pre_trade(&long_projection(), cross(50), &instrument(), &open_limits()),
         Err(LeverageError::AboveVenueMax {
@@ -268,6 +322,33 @@ fn pre_trade_rejects_margin_usage_and_liquidation_distance_beyond_limits() {
             venue_max: 40
         })
     ));
+}
+
+#[test]
+fn pre_trade_rejects_a_position_with_no_maintenance_buffer() {
+    let dust = Projection {
+        size: d("0.000000000001"),
+        mark: d("0.000000000001"),
+        ..long_projection()
+    };
+    let isolated = LeverageSetting {
+        mode: MarginMode::Isolated,
+        leverage: 20,
+    };
+    assert_eq!(
+        check_pre_trade(&dust, isolated, &instrument(), &open_limits()).err(),
+        Some(LeverageError::Liquidatable)
+    );
+    let full = Projection {
+        equity: d("1"),
+        margin_used: d("0.999999999999999999999999"),
+        maintenance_used: d("0.999999999999999999999999"),
+        ..dust
+    };
+    assert_eq!(
+        check_pre_trade(&full, cross(20), &instrument(), &open_limits()).err(),
+        Some(LeverageError::Liquidatable)
+    );
 }
 
 #[test]
@@ -283,5 +364,13 @@ fn reconciliation_flags_liquidation_drift_beyond_tolerance() {
     assert_eq!(
         check_liquidation_drift(&d("0"), &d("97"), &d("0.001")),
         Err(LeverageError::InvalidProjection)
+    );
+    assert_eq!(
+        check_liquidation_drift(&d("96.2"), &d("96.2"), &d("-0.001")),
+        Err(LeverageError::InvalidProjection)
+    );
+    assert_eq!(
+        check_liquidation_drift(&d("96.2"), &d("96.2"), &d("0")),
+        Ok(())
     );
 }

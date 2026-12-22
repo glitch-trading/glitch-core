@@ -1,5 +1,3 @@
-// keep: The connector sets leverage and reads snapshots; entry waits for a fresh matching snapshot.
-
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -27,6 +25,15 @@ impl LeverageSetting {
             return Err(LeverageError::InvalidProjection);
         }
         Ok(collateral.mul_round(&integer(self.leverage)?, QUANTUM, RoundingMode::Floor)?)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcceptedLeverage(LeverageSetting);
+
+impl AcceptedLeverage {
+    pub fn setting(&self) -> LeverageSetting {
+        self.0
     }
 }
 
@@ -89,7 +96,7 @@ impl LeverageLimits {
         &self,
         target: LeverageSetting,
         instrument: &InstrumentMargin,
-    ) -> Result<LeverageSetting, LeverageError> {
+    ) -> Result<AcceptedLeverage, LeverageError> {
         if target.leverage == 0 {
             return Err(LeverageError::InvalidTarget);
         }
@@ -105,7 +112,7 @@ impl LeverageLimits {
                 operator_max,
             });
         }
-        Ok(target)
+        Ok(AcceptedLeverage(target))
     }
 }
 
@@ -128,12 +135,13 @@ impl LeverageGate {
     pub fn request(
         &mut self,
         instrument: &str,
-        setting: LeverageSetting,
+        target: AcceptedLeverage,
         at_ms: u64,
     ) -> Result<LeverageSetting, LeverageError> {
         if let Some(GateState::Halted(error)) = self.instruments.get(instrument) {
             return Err(error.clone());
         }
+        let setting = target.setting();
         self.instruments.insert(
             instrument.to_owned(),
             GateState::Requested { setting, at_ms },
@@ -166,7 +174,7 @@ impl LeverageGate {
         };
         let result = match &next {
             GateState::Halted(error) => Err(error.clone()),
-            _ => Ok(()),
+            GateState::Requested { .. } | GateState::Verified(_) => Ok(()),
         };
         self.instruments.insert(instrument.to_owned(), next);
         result
@@ -176,7 +184,9 @@ impl LeverageGate {
         match self.instruments.get(instrument) {
             Some(GateState::Verified(setting)) => Ok(*setting),
             Some(GateState::Halted(error)) => Err(error.clone()),
-            _ => Err(LeverageError::Unverified(instrument.to_owned())),
+            None | Some(GateState::Requested { .. }) => {
+                Err(LeverageError::Unverified(instrument.to_owned()))
+            }
         }
     }
 }
@@ -198,14 +208,13 @@ pub struct PreTrade {
     pub liquidation_distance: Dec,
 }
 
-// keep: Cross liquidation holds other positions at current marks and understates correlated risk.
 pub fn check_pre_trade(
     projection: &Projection,
     setting: LeverageSetting,
     instrument: &InstrumentMargin,
     limits: &LeverageLimits,
 ) -> Result<PreTrade, LeverageError> {
-    let setting = limits.accept_target(setting, instrument)?;
+    let setting = limits.accept_target(setting, instrument)?.setting();
     let zero = zero()?;
     let one = integer(1)?;
     if projection.size.compare(&zero).is_le()
@@ -246,6 +255,7 @@ pub fn check_pre_trade(
             .checked_sub(&projection.maintenance_used)?
             .checked_sub(&maintenance)?,
     };
+    // keep: Ceiling rounding leaves no maintenance buffer for quantum-scale notionals.
     if available.compare(&zero).is_le() {
         return Err(LeverageError::Liquidatable);
     }
