@@ -1,6 +1,7 @@
 use glitch_engine::hourly_paper::{
-    Bar, Config, Funding, ImpactModel, MODELED_ENGINE_ID, PaperModels, Replay, VolatilitySizing,
-    VolatilityTarget, simulate_with_models,
+    Bar, Config, Funding, ImpactModel, LEVERAGED_ENGINE_ID, MODELED_ENGINE_ID, MarginMode,
+    MarginSpec, MarginTier, PaperModels, Replay, VolatilitySizing, VolatilityTarget,
+    simulate_leveraged, simulate_with_models,
 };
 use glitch_num::{Dec, NumError, RoundingMode};
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -10,7 +11,7 @@ use serde_json::json;
 type BarRow = (u64, String, String, String, String);
 
 #[pyfunction]
-#[pyo3(signature = (bars, funding, signals, *, initial_cash, exposure, min_notional, size_decimals, fee_bps, slippage_bps, credit_funding, statistics=false, paper_models_json=None))]
+#[pyo3(signature = (bars, funding, signals, *, initial_cash, exposure, min_notional, size_decimals, fee_bps, slippage_bps, credit_funding, statistics=false, paper_models_json=None, margin_json=None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "each replay assumption is an explicit keyword"
@@ -29,7 +30,13 @@ pub(crate) fn replay_hourly(
     credit_funding: bool,
     statistics: bool,
     paper_models_json: Option<&str>,
+    margin_json: Option<&str>,
 ) -> PyResult<String> {
+    if paper_models_json.is_some() && margin_json.is_some() {
+        return Err(PyValueError::new_err(
+            "paper models cannot be combined with a margin declaration",
+        ));
+    }
     let bars = bars
         .into_iter()
         .map(|(start_ms, open, high, low, close)| {
@@ -64,9 +71,14 @@ pub(crate) fn replay_hourly(
         || Ok(PaperModels::default()),
         |text| parse_models(text, config.exposure),
     )?;
+    let margin = margin_json.map(parse_margin).transpose()?;
     let replay = py
-        .detach(move || simulate_with_models(&bars, &funding, &signals, config, models))
+        .detach(move || match &margin {
+            Some(margin) => simulate_leveraged(&bars, &funding, &signals, config, margin),
+            None => simulate_with_models(&bars, &funding, &signals, config, models),
+        })
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let leveraged = replay.engine_id == LEVERAGED_ENGINE_ID;
     let fills: Vec<_> = replay
         .fills
         .iter()
@@ -82,6 +94,9 @@ pub(crate) fn replay_hourly(
             if replay.engine_id == MODELED_ENGINE_ID {
                 row["impact_cost"] = json!(fill.impact_cost.to_canonical_string());
             }
+            if leveraged {
+                row["liquidation"] = json!(fill.liquidation);
+            }
             row
         })
         .collect();
@@ -93,6 +108,23 @@ pub(crate) fn replay_hourly(
         "funding_paid": replay.funding_paid.to_canonical_string(),
         "skipped_entries": replay.skipped_entries,
     });
+    if leveraged {
+        result["margin_rejections"] = json!(replay.margin_rejections);
+        result["liquidations"] = replay
+            .liquidations
+            .iter()
+            .map(|liquidation| {
+                json!({
+                    "time_ms": liquidation.time_ms,
+                    "trigger": liquidation.trigger.to_canonical_string(),
+                    "price": liquidation.price.to_canonical_string(),
+                    "at_open": liquidation.at_open,
+                    "gap_loss": liquidation.gap_loss.to_canonical_string(),
+                    "shortfall": liquidation.shortfall.to_canonical_string(),
+                })
+            })
+            .collect();
+    }
     if statistics {
         result["statistics"] =
             summarize(&replay).map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -158,6 +190,49 @@ fn parse_models(text: &str, exposure: Dec) -> PyResult<PaperModels> {
         volatility_target,
         impact,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ModeDeclaration {
+    Cross,
+    Isolated,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarginDeclaration {
+    mode: ModeDeclaration,
+    tiers: Vec<TierDeclaration>,
+    liquidation_fee_bps: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TierDeclaration {
+    lower_bound: String,
+    max_leverage: u32,
+}
+
+fn parse_margin(text: &str) -> PyResult<MarginSpec> {
+    let declaration: MarginDeclaration = serde_json::from_str(text)
+        .map_err(|error| PyValueError::new_err(format!("invalid margin declaration: {error}")))?;
+    let mode = match declaration.mode {
+        ModeDeclaration::Cross => MarginMode::Cross,
+        ModeDeclaration::Isolated => MarginMode::Isolated,
+    };
+    let tiers = declaration
+        .tiers
+        .iter()
+        .map(|tier| {
+            Ok(MarginTier {
+                lower_bound: decimal(&tier.lower_bound)?,
+                max_leverage: tier.max_leverage,
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    MarginSpec::hyperliquid(mode, &tiers, decimal(&declaration.liquidation_fee_bps)?)
+        .map_err(|error| PyValueError::new_err(format!("invalid margin declaration: {error}")))
 }
 
 fn decimal(text: &str) -> PyResult<Dec> {

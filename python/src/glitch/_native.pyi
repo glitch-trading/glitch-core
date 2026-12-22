@@ -39,6 +39,7 @@ def replay_hourly(
     credit_funding: bool,
     statistics: bool = False,
     paper_models_json: str | None = None,
+    margin_json: str | None = None,
 ) -> str: ...
 def pit_indices(times: list[tuple[int, int | None, int]], decision_ms: int, stream: str, cutoff: int) -> list[int]: ...
 def validate_compound_decision(
