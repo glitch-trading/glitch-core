@@ -645,6 +645,10 @@ fn declared_strategy_digest_is_bound_into_the_verdict_inputs() {
 #[test]
 fn real_gate_verdict_promotes_only_its_declared_strategy() {
     let source = b"def decide(bar):\n    return 1\n";
+    let bounds = promotion::Bounds::parse(
+        "[operator]\nmax_leverage = \"2\"\nmax_position_notional_usd = \"500\"\nmax_daily_loss_usd = \"50\"\n[venue_max_leverage]\nBTC = 40\n",
+    )
+    .unwrap();
     let promote = |root: &Path, verdict: &Value, source: &[u8]| {
         let mut registry = Registry::open_rw(&root.join("registry.sqlite3")).unwrap();
         promotion::promote(
@@ -664,6 +668,7 @@ fn real_gate_verdict_promotes_only_its_declared_strategy() {
                 },
                 approved_by: "owner".into(),
             },
+            &bounds,
         )
     };
     let declared = format!(
