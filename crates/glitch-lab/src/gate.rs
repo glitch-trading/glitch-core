@@ -34,13 +34,15 @@ pub(crate) struct Declaration {
     development_sha256: String,
     holdout_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    strategy_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     diagnostics: Option<diagnostics::Declaration>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(
-        "expected a single-cell gate declaration with the fixed thresholds and baseline ladder, nonnegative ladder margin, valid proposer metadata, coverage, archive hashes and optional diagnostics"
+        "expected a single-cell gate declaration with the fixed thresholds and baseline ladder, nonnegative ladder margin, valid proposer metadata, coverage, archive hashes, optional strategy digest and optional diagnostics"
     )]
     Declaration,
     #[error(transparent)]
@@ -87,13 +89,17 @@ fn declaration(study: &StudyDeclaration) -> Result<&Declaration, Error> {
             .is_some_and(|declared| !declared.is_valid(&gate.source))
         || !is_digest(&gate.development_sha256)
         || !is_digest(&gate.holdout_sha256)
+        || gate
+            .strategy_sha256
+            .as_deref()
+            .is_some_and(|d| !is_digest(d))
     {
         return Err(Error::Declaration);
     }
     Ok(gate)
 }
 
-fn is_digest(digest: &str) -> bool {
+pub(crate) fn is_digest(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()
@@ -254,11 +260,18 @@ pub fn run(
             "shifted_gates": shifted
         }),
     );
-    let inputs = json!({
-        "declaration_sha256": study.sha256(),
-        "development_sha256": declaration.development_sha256,
-        "holdout_sha256": declaration.holdout_sha256
-    });
+    let mut inputs = Map::from_iter([
+        ("declaration_sha256".into(), json!(study.sha256())),
+        (
+            "development_sha256".into(),
+            json!(declaration.development_sha256),
+        ),
+        ("holdout_sha256".into(), json!(declaration.holdout_sha256)),
+    ]);
+    if let Some(strategy) = &declaration.strategy_sha256 {
+        inputs.insert("strategy_sha256".into(), json!(strategy));
+    }
+    let inputs = Value::Object(inputs);
     let verdict = json!({
         "version": 3,
         "status": verdict_status(passes, contamination),
