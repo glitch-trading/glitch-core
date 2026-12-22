@@ -92,6 +92,7 @@ impl Engine for CandleEngine {
             &pipeline.signals,
             config,
             PaperModels::default(),
+            None,
             |execution| {
                 let instrument = feed.instrument.clone();
                 let regime_tag = spec.costs.regime_tag.clone();
@@ -124,7 +125,7 @@ impl Engine for CandleEngine {
         )
         .map_err(|error| match error {
             Error::InvalidInput => EngineError::Invalid("invalid hourly replay inputs"),
-            Error::Insolvent => EngineError::Rejected(error.to_string()),
+            Error::Insolvent | Error::Leverage { .. } => EngineError::Rejected(error.to_string()),
             Error::Numeric(error) => EngineError::Decimal(error),
         })?;
         let first = feed
