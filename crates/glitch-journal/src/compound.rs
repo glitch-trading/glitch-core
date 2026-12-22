@@ -93,7 +93,7 @@ pub struct Confirmed {
     pub cash: Dec,
     pub fees: BTreeMap<String, Dec>,
 }
-fn identifier(value: &str) -> bool {
+pub(crate) fn identifier(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()
@@ -214,6 +214,9 @@ impl Journal {
         }
         if !super::lookup_ids(&tx)?.is_empty() {
             return Err(Error::Unresolved);
+        }
+        if !order.reduce_only() {
+            super::cooloff::admit(&tx, a.version, a.decision_ms)?;
         }
         if let Some(parent) = cause {
             let linked: bool = tx.query_row(

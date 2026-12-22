@@ -12,6 +12,18 @@ fn intent(id: &str, qty: &str) -> Result<Intent, Error> {
         false,
     )
 }
+const VERSION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+fn open(path: &std::path::Path, binding: &Binding) -> Result<Journal, Error> {
+    let mut j = Journal::open(path, binding)?;
+    let policy = glitch_journal::cooloff::Policy {
+        losses: 3,
+        hours: 24,
+        probation_cap: Dec::parse("0.5")?,
+        operators: &["fixture-operator"],
+    };
+    j.declare_cooloff(VERSION, &policy, None, 0)?;
+    Ok(j)
+}
 fn attempt(instance: i64) -> Attempt<'static> {
     Attempt {
         run: "r",
@@ -57,7 +69,7 @@ fn interrupted_and_reopened() -> Result<(), Error> {
     let dir = tempdir()?;
     let path = dir.path().join("orders");
     let binding = Binding::new(Market::Hyperliquid, "testnet", "alpha")?;
-    let mut j = Journal::open(&path, &binding)?;
+    let mut j = open(&path, &binding)?;
     assert!(j.attempt(&binding, &attempt(1), &intent("a", "2")?)?);
     assert!(!j.attempt(&binding, &attempt(1), &intent("a", "2")?)?);
     assert!(matches!(
@@ -70,7 +82,7 @@ fn interrupted_and_reopened() -> Result<(), Error> {
     );
     assert!(j.observe(&binding, "a", &event(1, Status::Unknown))?);
     drop(j);
-    let mut j = Journal::open(&path, &binding)?;
+    let mut j = open(&path, &binding)?;
     assert!(j.observe(&binding, "a", &event(2, Status::Accepted))?);
     assert!(j.observe(&binding, "a", &event(3, Status::Canceled))?);
     assert!(j.attempt(&binding, &attempt(2), &intent("b", "2")?)?);
@@ -129,7 +141,7 @@ fn scoped_execution_ids() -> Result<(), Error> {
     ] {
         let b = Binding::new(market, "testnet", account)?;
         let path = dir.path().join(format!("{market:?}-{account}"));
-        let mut j = Journal::open(&path, &b)?;
+        let mut j = open(&path, &b)?;
         assert!(j.attempt(&b, &attempt(1), &intent("order", "2")?)?);
         let wrong = Binding::new(market, "mainnet", account)?;
         assert!(matches!(
@@ -156,7 +168,7 @@ fn legacy_binding_partial_and_overfill_rollback() -> Result<(), Error> {
     )?;
     drop(db);
     let b = Binding::new(Market::Hyperliquid, "testnet", "alpha")?;
-    let mut j = Journal::open(&path, &b)?;
+    let mut j = open(&path, &b)?;
     assert_eq!(j.state("legacy")?, glitch_journal::State::Accepted);
     assert!(matches!(
         j.attempt(&b, &attempt(1), &intent("one", "3")?),
@@ -210,7 +222,7 @@ fn binding() -> Result<Binding, Error> {
 fn client_id_and_unresolved_barrier_are_shared() -> Result<(), Error> {
     let dir = tempdir()?;
     let b = binding()?;
-    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let mut j = open(&dir.path().join("orders"), &b)?;
     let first = intent("legacy", "1")?;
     let _permit = j.record_intent(&first)?;
     assert!(matches!(
@@ -298,7 +310,7 @@ fn client_id_and_unresolved_barrier_are_shared() -> Result<(), Error> {
 fn retry_checks_all_intent_fields() -> Result<(), Error> {
     let dir = tempdir()?;
     let b = binding()?;
-    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let mut j = open(&dir.path().join("orders"), &b)?;
     let first = intent("one", "2")?;
     j.attempt(&b, &attempt(1), &first)?;
     for (asset, side, price, reduce) in [
@@ -355,7 +367,7 @@ fn retry_checks_all_intent_fields() -> Result<(), Error> {
 fn rejects_invalid_attempts_and_fills_before_writing() -> Result<(), Error> {
     let dir = tempdir()?;
     let b = binding()?;
-    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let mut j = open(&dir.path().join("orders"), &b)?;
     let order = intent("one", "1")?;
     assert!(matches!(
         j.attempt(
@@ -398,13 +410,13 @@ fn missing_event_replays_against_later_fill() -> Result<(), Error> {
     let dir = tempdir()?;
     let b = binding()?;
     let path = dir.path().join("orders");
-    let mut j = Journal::open(&path, &b)?;
+    let mut j = open(&path, &b)?;
     j.attempt(&b, &attempt(1), &intent("one", "2")?)?;
     j.observe(&b, "one", &filled(2)?)?;
     assert_eq!(j.confirmed("one")?.state, Status::Unknown);
     assert_eq!(j.unresolved()?, ["one"]);
     drop(j);
-    let mut j = Journal::open(&path, &b)?;
+    let mut j = open(&path, &b)?;
     assert!(matches!(
         j.observe(&b, "one", &event(1, Status::Rejected)),
         Err(Error::Transition)
@@ -421,7 +433,7 @@ fn missing_event_replays_against_later_fill() -> Result<(), Error> {
 fn partial_arrives_after_terminal_fill() -> Result<(), Error> {
     let dir = tempdir()?;
     let binding = Binding::new(Market::Hyperliquid, "testnet", "alpha")?;
-    let mut j = Journal::open(&dir.path().join("orders"), &binding)?;
+    let mut j = open(&dir.path().join("orders"), &binding)?;
     j.attempt(&binding, &attempt(1), &intent("one", "4")?)?;
     let mut last = filled(2)?;
     last.fill.as_mut().ok_or(Error::Missing)?.execution = "trade-2";
@@ -441,7 +453,7 @@ fn partial_arrives_after_terminal_fill() -> Result<(), Error> {
 fn cause_requires_the_next_attempt_on_the_same_leg() -> Result<(), Error> {
     let dir = tempdir()?;
     let b = binding()?;
-    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let mut j = open(&dir.path().join("orders"), &b)?;
     let parent = Attempt {
         decision: 2,
         ..attempt(1)
@@ -510,7 +522,7 @@ fn rejects_invalid_state_transitions() -> Result<(), Error> {
     ] {
         let dir = tempdir()?;
         let b = binding()?;
-        let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+        let mut j = open(&dir.path().join("orders"), &b)?;
         j.attempt(&b, &attempt(1), &intent("one", "2")?)?;
         let first = if start == Filled {
             filled(1)?
@@ -540,7 +552,7 @@ fn rejects_invalid_state_transitions() -> Result<(), Error> {
 fn duplicate_evidence_requires_identical_economics_and_owner() -> Result<(), Error> {
     let dir = tempdir()?;
     let b = binding()?;
-    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let mut j = open(&dir.path().join("orders"), &b)?;
     j.attempt(&b, &attempt(1), &intent("one", "2")?)?;
     let original = filled(1)?;
     j.observe(&b, "one", &original)?;
@@ -597,7 +609,7 @@ fn fill_state_matches_the_limit_on_arrival_and_replay() -> Result<(), Error> {
         for sequence in [1, 2] {
             let dir = tempdir()?;
             let b = binding()?;
-            let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+            let mut j = open(&dir.path().join("orders"), &b)?;
             j.attempt(&b, &attempt(1), &intent("one", limit)?)?;
             let mut invalid = filled(sequence)?;
             invalid.state = state;
@@ -626,7 +638,7 @@ fn fill_state_matches_the_limit_on_arrival_and_replay() -> Result<(), Error> {
 fn validates_identifiers_and_positive_fill_amounts() -> Result<(), Error> {
     let dir = tempdir()?;
     let b = binding()?;
-    let mut j = Journal::open(&dir.path().join("orders"), &b)?;
+    let mut j = open(&dir.path().join("orders"), &b)?;
     let order = intent("one", "2")?;
     let bad = Attempt {
         leg: "bad leg",
