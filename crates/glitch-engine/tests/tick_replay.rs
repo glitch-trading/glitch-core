@@ -429,3 +429,126 @@ fn invalid_specs_and_inputs_are_rejected() {
     duplicate.orders.push(duplicate.orders[0].clone());
     assert!(run(&TickReplay, &spec(7), &feed(events), &duplicate).is_err());
 }
+
+fn gaps(result: &EngineResult) -> Vec<(u64, u64, &str)> {
+    result
+        .ledger()
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Gap(gap) => Some((gap.start_ms, gap.end_ms, gap.reason.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_no_fill_inside_gaps(result: &EngineResult) {
+    for (start, end, _) in gaps(result) {
+        for fill in fills(result) {
+            assert!(
+                !(start..end).contains(&fill.time.effective_ms),
+                "fill at {} inside gap [{start}, {end})",
+                fill.time.effective_ms
+            );
+        }
+    }
+}
+
+#[test]
+fn maker_trade_at_the_stale_boundary_is_inside_the_gap_and_does_not_fill() {
+    let result = replay(
+        7,
+        vec![
+            snapshot(100, &[("100", "1")], &[("101", "3")]),
+            sell(1_100, "100", "5"),
+            snapshot(3_000, &[("100", "1")], &[("101", "3")]),
+        ],
+        vec![order("m1", 150, Side::Buy, "100", "1", RESTING)],
+    );
+    assert!(fills(&result).is_empty());
+    assert_eq!(
+        gaps(&result)[0],
+        (1_100, 3_000, "snapshot interval exceeded")
+    );
+    assert_no_fill_inside_gaps(&result);
+}
+
+#[test]
+fn taker_arriving_at_the_stale_boundary_is_rejected() {
+    let fixed = |decision_ms| {
+        let mut pipeline = pipeline(vec![order(
+            "t1",
+            decision_ms,
+            Side::Buy,
+            "101",
+            "1",
+            OrderKind::Taker,
+        )]);
+        pipeline.latency.submit.min_ms = 40;
+        pipeline
+    };
+    let events = vec![
+        snapshot(100, &[("100", "1")], &[("101", "3")]),
+        snapshot(3_000, &[("100", "1")], &[("101", "3")]),
+    ];
+    let run = |decision_ms| {
+        check_conformance(&TickReplay, &spec(7), || {
+            (feed(events.clone()), fixed(decision_ms))
+        })
+        .unwrap()
+    };
+    let last_valid = run(1_059);
+    assert_eq!(fills(&last_valid).len(), 1);
+    assert_eq!(fills(&last_valid)[0].time.effective_ms, 1_099);
+    assert_no_fill_inside_gaps(&last_valid);
+    let boundary = run(1_060);
+    assert!(fills(&boundary).is_empty());
+    assert!(boundary.ledger().events.iter().any(|event| matches!(
+        event,
+        Event::Rejection(rejection) if rejection.reason == "book unavailable at arrival"
+    )));
+    assert_no_fill_inside_gaps(&boundary);
+}
+
+#[test]
+fn snapshot_depth_is_valid_until_the_gap_starts() {
+    let depth = feed(vec![snapshot(100, &[("100", "1")], &[("101", "3")])])
+        .depth("0:bid:0")
+        .unwrap();
+    assert_eq!(depth.valid_through_ms, 1_099);
+}
+
+#[test]
+fn stale_interval_before_an_archived_gap_is_reported() {
+    let archived = MarketEvent::Gap {
+        instrument: "BTC".into(),
+        received_ms: 3_000,
+        reason: "websocket reconnect".into(),
+    };
+    let order = || vec![order("m1", 150, Side::Buy, "100", "1", RESTING)];
+    let resumed = replay(
+        7,
+        vec![
+            snapshot(100, &[("100", "1")], &[("101", "3")]),
+            archived.clone(),
+            snapshot(4_000, &[("100", "1")], &[("101", "3")]),
+        ],
+        order(),
+    );
+    assert_eq!(
+        gaps(&resumed),
+        vec![
+            (1_100, 4_000, "snapshot interval exceeded"),
+            (5_000, 10_000, "snapshot interval exceeded")
+        ]
+    );
+    let unresumed = replay(
+        7,
+        vec![snapshot(100, &[("100", "1")], &[("101", "3")]), archived],
+        order(),
+    );
+    assert_eq!(
+        gaps(&unresumed),
+        vec![(1_100, 10_000, "snapshot interval exceeded")]
+    );
+}

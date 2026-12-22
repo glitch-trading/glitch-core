@@ -115,7 +115,7 @@ impl PitFeed for ReplayFeed {
                     levels.get(level.parse::<usize>().ok()?)?,
                     snapshot
                         .received_ms
-                        .checked_add(self.max_snapshot_interval_ms)?,
+                        .checked_add(self.max_snapshot_interval_ms.checked_sub(1)?)?,
                 ))
             }
             _ => None,
@@ -334,6 +334,22 @@ struct Instrument {
     invalid: Option<(u64, String)>,
 }
 
+impl Instrument {
+    fn unavailable_since(&self, interval: u64, now: u64) -> Option<(u64, String)> {
+        let stale = self
+            .book
+            .as_ref()
+            .map(|(_, snapshot)| snapshot.received_ms.saturating_add(interval))
+            .filter(|stale| *stale < now)
+            .map(|stale| (stale, STALE.into()));
+        self.invalid
+            .clone()
+            .into_iter()
+            .chain(stale)
+            .min_by_key(|(start, _)| *start)
+    }
+}
+
 struct Resting {
     order: usize,
     queue_ahead: Dec,
@@ -361,6 +377,7 @@ struct Replay<'a> {
 }
 
 const HIDDEN: &str = "depth cap hides resting price";
+const STALE: &str = "snapshot interval exceeded";
 
 impl<'a> Replay<'a> {
     fn order(&self, index: usize) -> Result<&'a OrderRequest, EngineError> {
@@ -374,7 +391,7 @@ impl<'a> Replay<'a> {
         let state = self.instruments.get(instrument)?;
         state.book.as_ref().filter(|(_, snapshot)| {
             state.invalid.is_none()
-                && at.saturating_sub(snapshot.received_ms) <= self.feed.max_snapshot_interval_ms
+                && at.saturating_sub(snapshot.received_ms) < self.feed.max_snapshot_interval_ms
         })
     }
 
@@ -417,12 +434,8 @@ impl<'a> Replay<'a> {
                 let now = snapshot.received_ms;
                 let interval = self.feed.max_snapshot_interval_ms;
                 let state = self.instruments.entry(instrument).or_default();
-                let gap = state.invalid.take().or_else(|| {
-                    state.book.as_ref().and_then(|(_, previous)| {
-                        let stale = previous.received_ms.saturating_add(interval);
-                        (stale < now).then(|| (stale, "snapshot interval exceeded".into()))
-                    })
-                });
+                let gap = state.unavailable_since(interval, now);
+                state.invalid = None;
                 state.book = Some((index, snapshot.clone()));
                 if let Some((start, reason)) = gap {
                     self.gap(instrument, start, now, &reason);
@@ -793,11 +806,8 @@ impl<'a> Replay<'a> {
         let interval = self.feed.max_snapshot_interval_ms;
         let mut gaps = Vec::new();
         for (instrument, state) in &self.instruments {
-            if let Some((start, reason)) = &state.invalid {
-                gaps.push((*instrument, *start, reason.clone()));
-            } else if let Some((_, snapshot)) = &state.book {
-                let stale = snapshot.received_ms.saturating_add(interval);
-                gaps.push((*instrument, stale, "snapshot interval exceeded".into()));
+            if let Some((start, reason)) = state.unavailable_since(interval, end) {
+                gaps.push((*instrument, start, reason));
             }
         }
         for (instrument, start, reason) in gaps {
