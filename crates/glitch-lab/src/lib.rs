@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub mod activity_bar_study;
 pub mod adaptive_study;
 pub mod bar_drift_study;
 pub mod catalog;

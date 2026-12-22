@@ -31,14 +31,7 @@ type Shape = (Status, u64, u64, u64);
 fn shapes(threshold: &Threshold, events: &[Event], cutoff: u64) -> Result<Vec<Shape>, BarError> {
     Ok(build(threshold, events, cutoff)?
         .into_iter()
-        .map(|bar| {
-            (
-                bar.status,
-                bar.start_source_ms,
-                bar.end_source_ms,
-                bar.trades,
-            )
-        })
+        .map(|bar| (bar.status, bar.min_source_ms, bar.max_source_ms, bar.trades))
         .collect())
 }
 
@@ -152,6 +145,33 @@ fn trades_received_after_the_cutoff_never_close_a_bar() -> Result<(), BarError> 
     assert_eq!(
         shapes(&threshold, &events, 1105)?,
         [(Status::Complete, 1000, 1100, 2)]
+    );
+    Ok(())
+}
+
+#[test]
+fn out_of_source_order_trades_report_min_and_max_source_time() -> Result<(), BarError> {
+    let late = |source_ms, received_ms| -> Result<Event, BarError> {
+        Ok(Event::Trade(Trade {
+            source_ms,
+            received_ms,
+            price: dec("100")?,
+            size: dec("1")?,
+        }))
+    };
+    let events = [late(1200, 1205)?, late(1000, 1210)?, late(1100, 1215)?];
+    let bars = build(&Threshold::Tick { trades: 3 }, &events, u64::MAX)?;
+    let [bar] = bars.as_slice() else {
+        return Err(BarError::InvalidTrade);
+    };
+    assert_eq!(
+        (
+            bar.status,
+            bar.min_source_ms,
+            bar.max_source_ms,
+            bar.end_received_ms
+        ),
+        (Status::Complete, 1000, 1200, 1215)
     );
     Ok(())
 }
