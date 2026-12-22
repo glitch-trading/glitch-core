@@ -6,7 +6,7 @@ use glitch_canon::sha256_hex;
 use glitch_lab::viewer::funnel_html;
 use glitch_lab::{
     evidence::{Access, Idea, InspectionLedger, Window},
-    gate,
+    gate, promotion,
     study::StudyDeclaration,
 };
 use glitch_store::{ArtifactStore, Registry, Table};
@@ -639,6 +639,91 @@ fn declared_strategy_digest_is_bound_into_the_verdict_inputs() {
             ),
             Err(gate::Error::Declaration)
         ));
+    }
+}
+
+#[test]
+fn real_gate_verdict_promotes_only_its_declared_strategy() {
+    let source = b"def decide(bar):\n    return 1\n";
+    let promote = |root: &Path, verdict: &Value, source: &[u8]| {
+        let mut registry = Registry::open_rw(&root.join("registry.sqlite3")).unwrap();
+        promotion::promote(
+            &mut registry,
+            10,
+            promotion::Request {
+                strategy_sha256: promotion::strategy_sha256(source),
+                declaration_sha256: verdict["inputs"]["declaration_sha256"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+                instruments: vec!["BTC".into()],
+                limits: promotion::Limits {
+                    max_leverage: "2".into(),
+                    max_position_notional_usd: "500".into(),
+                    max_daily_loss_usd: "50".into(),
+                },
+                approved_by: "owner".into(),
+            },
+        )
+    };
+    let declared = format!(
+        "strategy_sha256 = \"{}\"\n",
+        promotion::strategy_sha256(source)
+    );
+    let run_declared = |root: &Path, strategy| {
+        run_with_options(
+            root,
+            42,
+            strategy,
+            false,
+            false,
+            ("0", 1038, &declared, None),
+        )
+    };
+
+    let passed = tempfile::tempdir().unwrap();
+    let verdict = run_declared(passed.path(), Strategy::PersistentTimingEdge);
+    assert_eq!(verdict["status"], "PASS", "{verdict}");
+    assert!(matches!(
+        promote(
+            passed.path(),
+            &verdict,
+            b"def decide(bar):\n    return -1\n"
+        ),
+        Err(promotion::Error::StrategyMismatch { .. })
+    ));
+    let record = promote(passed.path(), &verdict, source).unwrap();
+    let registry = Registry::open_ro(&passed.path().join("registry.sqlite3")).unwrap();
+    assert_eq!(promotion::require(&registry, source).unwrap(), record);
+    assert_eq!(record.gate_inputs_sha256, verdict["inputs_sha256"]);
+    let gates: Vec<_> = verdict["gates"].as_object().unwrap().keys().collect();
+    assert_eq!(record.gates_passed.iter().collect::<Vec<_>>(), gates);
+
+    let failed = tempfile::tempdir().unwrap();
+    let verdict = run_declared(failed.path(), Strategy::Null);
+    assert_eq!(verdict["status"], "FAIL", "{verdict}");
+    assert!(matches!(
+        promote(failed.path(), &verdict, source),
+        Err(promotion::Error::NotPassed(_))
+    ));
+
+    let undeclared = tempfile::tempdir().unwrap();
+    let verdict = run(
+        undeclared.path(),
+        42,
+        Strategy::PersistentTimingEdge,
+        false,
+        false,
+    );
+    assert_eq!(verdict["status"], "PASS", "{verdict}");
+    assert!(matches!(
+        promote(undeclared.path(), &verdict, source),
+        Err(promotion::Error::StrategyMismatch { .. })
+    ));
+    for root in [passed.path(), failed.path(), undeclared.path()] {
+        let registry = Registry::open_ro(&root.join("registry.sqlite3")).unwrap();
+        let promotions = registry.records(Table::Artifacts).unwrap().len();
+        assert_eq!(promotions, usize::from(root == passed.path()));
     }
 }
 
