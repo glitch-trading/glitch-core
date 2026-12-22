@@ -37,7 +37,7 @@ enum Limit {
     Notional(BigDecimal),
 }
 
-fn positive(raw: &str) -> Result<BigDecimal, BarError> {
+pub fn positive(raw: &str) -> Result<BigDecimal, BarError> {
     if raw.is_empty()
         || !raw
             .bytes()
@@ -53,6 +53,10 @@ fn positive(raw: &str) -> Result<BigDecimal, BarError> {
 }
 
 impl Threshold {
+    pub fn validate(&self) -> Result<(), BarError> {
+        self.limit().map(|_| ())
+    }
+
     fn limit(&self) -> Result<Limit, BarError> {
         match self {
             Self::Tick { trades: 0 } => Err(BarError::InvalidThreshold),
@@ -78,7 +82,7 @@ pub enum Event {
 }
 
 impl Event {
-    const fn received_ms(&self) -> u64 {
+    pub const fn received_ms(&self) -> u64 {
         match self {
             Self::Trade(trade) => trade.received_ms,
             Self::Gap { received_ms } => *received_ms,
@@ -86,7 +90,8 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Status {
     Complete,
     Interrupted,
@@ -96,8 +101,8 @@ pub enum Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bar {
     pub status: Status,
-    pub start_source_ms: u64,
-    pub end_source_ms: u64,
+    pub min_source_ms: u64,
+    pub max_source_ms: u64,
     pub end_received_ms: u64,
     pub open: BigDecimal,
     pub high: BigDecimal,
@@ -112,8 +117,8 @@ impl Bar {
     fn start(trade: &Trade) -> Self {
         Self {
             status: Status::Open,
-            start_source_ms: trade.source_ms,
-            end_source_ms: trade.source_ms,
+            min_source_ms: trade.source_ms,
+            max_source_ms: trade.source_ms,
             end_received_ms: trade.received_ms,
             open: trade.price.clone(),
             high: trade.price.clone(),
@@ -126,7 +131,8 @@ impl Bar {
     }
 
     fn add(&mut self, trade: &Trade) {
-        self.end_source_ms = trade.source_ms;
+        self.min_source_ms = self.min_source_ms.min(trade.source_ms);
+        self.max_source_ms = self.max_source_ms.max(trade.source_ms);
         self.end_received_ms = trade.received_ms;
         self.high = self.high.clone().max(trade.price.clone());
         self.low = self.low.clone().min(trade.price.clone());
@@ -181,7 +187,7 @@ pub fn build(
                     }
                     None => Bar::start(trade),
                 };
-                // keep: trades are never split, so one trade above the threshold closes its bar alone.
+                // keep: trades are never split, so the trade reaching the threshold closes the bar and may overshoot it.
                 if bar.reached(&limit) {
                     bars.push(bar.end(Status::Complete));
                 } else {
