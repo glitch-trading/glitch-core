@@ -208,3 +208,19 @@ fn square_root_rounds_up_to_the_requested_quantum() {
     }
     assert!(dec("-1").sqrt_ceil(-2).is_err());
 }
+
+#[test]
+fn context_square_root_matches_cpython_and_rejects_negative_input() {
+    let ctx = PyContext::default28();
+    for (input, expected) in [
+        ("2", "1.414213562373095048801688724"),
+        ("0.0004", "0.02"),
+        ("1E+2", "1E+1"),
+    ] {
+        assert_eq!(
+            ctx.sqrt(&dec(input)).unwrap().to_canonical_string(),
+            expected
+        );
+    }
+    assert!(ctx.sqrt(&dec("-1")).is_err());
+}

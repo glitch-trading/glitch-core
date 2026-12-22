@@ -135,6 +135,10 @@ impl PyContext {
         self.evaluate(value, mode, |ctx, value| ctx.quantize(value, &target))
     }
 
+    pub fn sqrt(&self, value: &Dec) -> Result<Dec, NumError> {
+        self.evaluate(value, self.rounding, |ctx, value| ctx.sqrt(value))
+    }
+
     pub fn normalize(&self, value: &Dec) -> Result<Dec, NumError> {
         self.evaluate(value, self.rounding, |ctx, value| ctx.reduce(value))
     }
