@@ -51,6 +51,7 @@ impl<'a, T: PublicInfo, C: FnMut() -> ClockSample> AccountReader<'a, T, C> {
             equity: observed.state.equity,
             positions: observed.state.positions,
             marks: observed.state.marks,
+            margins: observed.state.margins,
             orders: observed.orders,
             daily_pnl: None,
             started: observed.started,
@@ -109,6 +110,12 @@ impl<'a, T: PublicInfo, C: FnMut() -> ClockSample> AccountReader<'a, T, C> {
                     .positions
                     .get(symbol)
                     .is_some_and(|latest| latest.compare(size).is_eq())
+            })
+            && first.margins.iter().all(|(symbol, margin)| {
+                latest
+                    .margins
+                    .get(symbol)
+                    .is_some_and(|latest| latest.setting == margin.setting)
             });
         if !positions_agree || open != orders(&repeated, latest.at, venue)? {
             return Err(error(
