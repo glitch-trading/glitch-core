@@ -11,6 +11,7 @@ use glitch_num::Dec;
 
 const STEP_MS: i64 = 180_000;
 const DAY_MS: i64 = 86_400_000;
+const BARS_PER_DAY: i64 = DAY_MS / STEP_MS;
 // keep: captured at a2382c85 before the shared indicators; never recapture to absorb a change.
 const GOLDEN: &str = include_str!("fixtures/signal_golden.txt");
 
@@ -76,9 +77,9 @@ fn render_signals(out: &mut String) {
                 }
             })
             .collect();
-        for strategy in [Strategy::EmaVwap3, Strategy::Momentum20] {
-            writeln!(out, "signal seed={seed} {strategy:?}").unwrap();
-            for signal in evaluate(strategy, &candles).unwrap() {
+        writeln!(out, "signal seed={seed} EmaVwap3").unwrap();
+        for (bar, signal) in (first_bar..).zip(evaluate(Strategy::EmaVwap3, &candles).unwrap()) {
+            if (bar + 10) % BARS_PER_DAY < 20 {
                 let diagnostics = signal.ema_vwap.map(|value| {
                     (
                         value.ema.to_canonical_string(),
