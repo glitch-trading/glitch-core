@@ -169,14 +169,19 @@ impl Account<'_> {
         Ok(equity)
     }
 
-    fn check_extreme(&mut self, bar: &Bar, result: &mut Replay) -> Result<(), Error> {
+    fn check_extreme(
+        &mut self,
+        bar: &Bar,
+        result: &mut Replay,
+        record: &mut impl FnMut(Execution<'_>),
+    ) -> Result<(), Error> {
         if let Some(position) = &self.position {
             let extreme = if position.direction > 0 {
                 bar.low
             } else {
                 bar.high
             };
-            self.liquidate(bar.start_ms, extreme, bar.open, result)?;
+            self.liquidate(bar.start_ms, extreme, bar.open, result, record)?;
             self.equity(extreme)?;
         }
         Ok(())
@@ -188,6 +193,7 @@ impl Account<'_> {
         extreme: Dec,
         reference: Dec,
         result: &mut Replay,
+        record: &mut impl FnMut(Execution<'_>),
     ) -> Result<(), Error> {
         let (Some(margin), Some(position)) = (self.margin, &self.position) else {
             return Ok(());
@@ -239,7 +245,7 @@ impl Account<'_> {
         result
             .closed_pnl
             .push(self.cash.checked_sub(&position.cash_before_entry)?);
-        result.fills.push(Fill {
+        let fill = Fill {
             time_ms,
             direction: -position.direction,
             quantity: position.quantity,
@@ -248,7 +254,9 @@ impl Account<'_> {
             impact_cost,
             reduce_only: true,
             liquidation: true,
-        });
+        };
+        record(Execution::Fill(&fill, pnl));
+        result.fills.push(fill);
         result.liquidations.push(Liquidation {
             time_ms,
             trigger,
@@ -544,7 +552,7 @@ fn simulate_recorded(
     let mut funding = funding.iter().peekable();
     let mut bars = bars.iter().zip(signals).peekable();
     while let Some((bar, signal)) = bars.next() {
-        account.liquidate(bar.start_ms, bar.open, bar.open, &mut result)?;
+        account.liquidate(bar.start_ms, bar.open, bar.open, &mut result, &mut record)?;
         account.equity(bar.open)?;
         if let Some(event) = funding.next_if(|event| event.time_ms == bar.start_ms) {
             let paid = account.settle(bar.open, event, config.credit_funding)?;
@@ -578,7 +586,7 @@ fn simulate_recorded(
         previous = desired;
         prior_signal = *signal;
 
-        account.check_extreme(bar, &mut result)?;
+        account.check_extreme(bar, &mut result, &mut record)?;
         while let Some(event) = funding.next_if(|event| event.time_ms < bar.start_ms + HOUR) {
             let paid = account.settle(bar.open, event, config.credit_funding)?;
             result.funding_paid = result.funding_paid.checked_add(&paid)?;
@@ -586,7 +594,7 @@ fn simulate_recorded(
                 record(Execution::Funding(event.time_ms, paid));
             }
         }
-        account.check_extreme(bar, &mut result)?;
+        account.check_extreme(bar, &mut result, &mut record)?;
         result.equity.push(account.equity(bar.close)?);
         if let Some(model) = &sizing
             && bars.peek().is_some()

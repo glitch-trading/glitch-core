@@ -26,6 +26,7 @@ struct Tier {
 pub struct MarginSpec {
     pub(super) mode: MarginMode,
     pub(super) liquidation_fee_bps: Dec,
+    max_leverage: u32,
     tiers: Vec<Tier>,
 }
 
@@ -77,12 +78,13 @@ impl MarginSpec {
         Ok(Self {
             mode,
             liquidation_fee_bps,
+            max_leverage: first.max_leverage,
             tiers: built,
         })
     }
 
     pub fn max_leverage(&self) -> u32 {
-        self.tiers.first().map_or(0, |tier| tier.max_leverage)
+        self.max_leverage
     }
 
     fn tier(&self, notional: Dec) -> Option<&Tier> {
