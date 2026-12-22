@@ -449,7 +449,10 @@ def test_sparse_decisions_pay_every_hourly_event_since_the_previous_decision() -
     assert result.equity == (Decimal(1000), Decimal("999.65"), Decimal("996.85"))
 
 
-def moving(rows: Sequence[Bar]) -> PaperResult:
+MOVING_FUNDING = hourly("0.5", "0.0001", "0.0002", "0.0004")
+
+
+def moving(rows: Sequence[Bar], aaa: Sequence[Rate] = MOVING_FUNDING) -> PaperResult:
     return paper(
         rows,
         (Decision(GRID[0], "rebalance", HELD), Decision(GRID[3], "hold", HELD)),
@@ -458,7 +461,7 @@ def moving(rows: Sequence[Bar]) -> PaperResult:
         slippage_rate=Decimal(0),
         size_step=Decimal("0.0001"),
         quote_step=Decimal("0.000001"),
-        funding={"AAA": hourly("0.5", "0.0001", "0.0002", "0.0004"), "BBB": hourly(*["0"] * 4)},
+        funding={"AAA": aaa, "BBB": hourly(*["0"] * 4)},
     )
 
 
@@ -481,6 +484,12 @@ def test_missing_close_at_a_funding_event_rejects_instead_of_using_the_window_en
     rows = tuple(bar for bar in MOVING_ROWS if (bar.instrument, bar.end_ms) != ("AAA", GRID[2]))
     with pytest.raises(ValueError, match=f"no AAA close at funding event {GRID[2]}"):
         moving(rows)
+
+
+def test_funding_event_one_ms_off_a_bar_end_rejects_with_the_exact_match_rule() -> None:
+    skewed = (*MOVING_FUNDING[:2], replace(MOVING_FUNDING[2], time_ms=GRID[2] + 1), MOVING_FUNDING[3])
+    with pytest.raises(ValueError, match=f"no AAA close at funding event {GRID[2] + 1}; .* exactly equal a bar end_ms"):
+        moving(MOVING_ROWS, skewed)
 
 
 @pytest.mark.parametrize(

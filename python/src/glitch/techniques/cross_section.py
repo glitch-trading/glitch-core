@@ -274,7 +274,10 @@ def _accrue(
             if start_ms < event.time_ms <= end_ms:
                 price = closes.get((name, event.time_ms))
                 if price is None:
-                    raise ValueError(f"no {name} close at funding event {event.time_ms}")
+                    raise ValueError(
+                        f"no {name} close at funding event {event.time_ms}; "
+                        "funding event times must exactly equal a bar end_ms"
+                    )
                 amount -= quantity * price * event.rate
     return FundingCharge(end_ms, _divide(amount, Decimal(1), quote_step, ROUND_FLOOR))
 
