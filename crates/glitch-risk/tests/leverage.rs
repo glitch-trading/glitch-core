@@ -17,8 +17,12 @@ fn equal(actual: &Dec, expected: &str) {
     assert_eq!(actual.compare(&d(expected)), Ordering::Equal, "{actual:?}");
 }
 
+fn margin(name: &str) -> InstrumentMargin {
+    InstrumentMargin::new(name, 40, d("0.0125")).unwrap()
+}
+
 fn instrument() -> InstrumentMargin {
-    InstrumentMargin::new(40, d("0.0125")).unwrap()
+    margin("BTC")
 }
 
 fn open_limits() -> LeverageLimits {
@@ -32,13 +36,13 @@ fn cross(leverage: u32) -> LeverageSetting {
     }
 }
 
-fn accepted(setting: LeverageSetting) -> AcceptedLeverage {
-    open_limits().accept_target(setting, &instrument()).unwrap()
+fn accepted(name: &str, setting: LeverageSetting) -> AcceptedLeverage {
+    open_limits().accept_target(setting, &margin(name)).unwrap()
 }
 
 #[test]
 fn target_up_to_venue_max_sizes_at_that_leverage() {
-    let setting = accepted(cross(20)).setting();
+    let setting = accepted("BTC", cross(20)).setting();
     assert_eq!(setting, cross(20));
     equal(&setting.notional_capacity(&d("1000")).unwrap(), "20000");
     equal(&setting.notional_capacity(&d("0")).unwrap(), "0");
@@ -46,7 +50,7 @@ fn target_up_to_venue_max_sizes_at_that_leverage() {
         setting.notional_capacity(&d("-0.01")).err(),
         Some(LeverageError::InvalidProjection)
     );
-    assert_eq!(accepted(cross(40)).setting(), cross(40));
+    assert_eq!(accepted("BTC", cross(40)).setting(), cross(40));
 }
 
 #[test]
@@ -68,7 +72,7 @@ fn target_above_venue_max_is_rejected_before_any_order() {
         open_limits().accept_target(cross(0), &instrument()),
         Err(LeverageError::InvalidTarget)
     );
-    assert_eq!(gate.request("BTC", accepted(cross(20)), 10), Ok(cross(20)));
+    assert_eq!(gate.request(accepted("BTC", cross(20)), 10), Ok(cross(20)));
 }
 
 #[test]
@@ -99,9 +103,31 @@ fn operator_cap_lowers_the_venue_max() {
         LeverageLimits::new(None, d("1"), d("1")).err(),
         Some(LeverageError::InvalidLimits)
     );
-    assert!(InstrumentMargin::new(0, d("0.01")).is_err());
-    assert!(InstrumentMargin::new(40, d("0")).is_err());
-    assert!(InstrumentMargin::new(40, d("1")).is_err());
+    assert!(InstrumentMargin::new("BTC", 0, d("0.01")).is_err());
+    assert!(InstrumentMargin::new("BTC", 40, d("0")).is_err());
+    assert!(InstrumentMargin::new("BTC", 40, d("1")).is_err());
+}
+
+#[test]
+fn accepted_target_is_requested_only_for_its_own_instrument() {
+    let eth = accepted("ETH", cross(20));
+    assert_eq!(eth.instrument(), "ETH");
+    let mut gate = LeverageGate::default();
+    assert_eq!(gate.request(eth, 100), Ok(cross(20)));
+    assert_eq!(
+        gate.observe("BTC", cross(20), 101),
+        Err(LeverageError::Unverified("BTC".into()))
+    );
+    assert_eq!(
+        gate.admit_entry("BTC"),
+        Err(LeverageError::Unverified("BTC".into()))
+    );
+    gate.observe("ETH", cross(20), 101).unwrap();
+    assert_eq!(gate.admit_entry("ETH"), Ok(cross(20)));
+    assert_eq!(
+        InstrumentMargin::new("", 40, d("0.0125")).err(),
+        Some(LeverageError::InvalidInstrument)
+    );
 }
 
 #[test]
@@ -122,23 +148,23 @@ fn limits_reject_non_positive_margin_usage_and_negative_liquidation_distance() {
 #[test]
 fn maintenance_must_stay_below_initial_margin_at_the_venue_max() {
     assert_eq!(
-        InstrumentMargin::new(40, d("0.025")).err(),
+        InstrumentMargin::new("BTC", 40, d("0.025")).err(),
         Some(LeverageError::InvalidInstrument)
     );
-    assert!(InstrumentMargin::new(40, d("0.024999")).is_ok());
+    assert!(InstrumentMargin::new("BTC", 40, d("0.024999")).is_ok());
     for at_max in ["0.333333333333333333333333", "0.3333333333333333333333334"] {
         assert_eq!(
-            InstrumentMargin::new(3, d(at_max)).err(),
+            InstrumentMargin::new("BTC", 3, d(at_max)).err(),
             Some(LeverageError::InvalidInstrument)
         );
     }
-    assert!(InstrumentMargin::new(3, d("0.333333333333333333333332")).is_ok());
+    assert!(InstrumentMargin::new("BTC", 3, d("0.333333333333333333333332")).is_ok());
 }
 
 #[test]
 fn entry_requires_a_fresh_matching_snapshot_after_the_set_request() {
     let mut gate = LeverageGate::default();
-    let setting = gate.request("BTC", accepted(cross(20)), 100).unwrap();
+    let setting = gate.request(accepted("BTC", cross(20)), 100).unwrap();
     assert_eq!(setting, cross(20));
     assert_eq!(
         gate.admit_entry("BTC"),
@@ -163,7 +189,7 @@ fn entry_requires_a_fresh_matching_snapshot_after_the_set_request() {
 #[test]
 fn snapshot_with_different_leverage_or_mode_halts_the_instrument() {
     let mut gate = LeverageGate::default();
-    gate.request("BTC", accepted(cross(20)), 100).unwrap();
+    gate.request(accepted("BTC", cross(20)), 100).unwrap();
     let halted = LeverageError::Halted {
         instrument: "BTC".into(),
         expected: cross(20),
@@ -172,12 +198,12 @@ fn snapshot_with_different_leverage_or_mode_halts_the_instrument() {
     assert_eq!(gate.observe("BTC", cross(10), 101), Err(halted.clone()));
     assert_eq!(gate.admit_entry("BTC"), Err(halted.clone()));
     assert_eq!(
-        gate.request("BTC", accepted(cross(10)), 200),
+        gate.request(accepted("BTC", cross(10)), 200),
         Err(halted.clone())
     );
     assert_eq!(gate.observe("BTC", cross(20), 201), Err(halted));
 
-    gate.request("ETH", accepted(cross(5)), 100).unwrap();
+    gate.request(accepted("ETH", cross(5)), 100).unwrap();
     let isolated = LeverageSetting {
         mode: MarginMode::Isolated,
         leverage: 5,
@@ -186,7 +212,7 @@ fn snapshot_with_different_leverage_or_mode_halts_the_instrument() {
         gate.observe("ETH", isolated, 101),
         Err(LeverageError::Halted { .. })
     ));
-    gate.request("SOL", accepted(cross(3)), 100).unwrap();
+    gate.request(accepted("SOL", cross(3)), 100).unwrap();
     gate.observe("SOL", cross(3), 101).unwrap();
     assert_eq!(gate.admit_entry("SOL"), Ok(cross(3)));
 }
@@ -194,9 +220,9 @@ fn snapshot_with_different_leverage_or_mode_halts_the_instrument() {
 #[test]
 fn verified_setting_is_superseded_by_a_new_request() {
     let mut gate = LeverageGate::default();
-    gate.request("BTC", accepted(cross(20)), 100).unwrap();
+    gate.request(accepted("BTC", cross(20)), 100).unwrap();
     gate.observe("BTC", cross(20), 101).unwrap();
-    gate.request("BTC", accepted(cross(10)), 200).unwrap();
+    gate.request(accepted("BTC", cross(10)), 200).unwrap();
     assert_eq!(
         gate.admit_entry("BTC"),
         Err(LeverageError::Unverified("BTC".into()))
