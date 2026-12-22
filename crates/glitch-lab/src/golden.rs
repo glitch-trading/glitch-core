@@ -367,6 +367,40 @@ pub fn check(root: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glitch_engine::hourly_paper::{
+        LEVERAGED_ENGINE_ID, MarginMode, MarginSpec, MarginTier, simulate_leveraged,
+    };
+
+    #[test]
+    fn leveraged_engine_reproduces_the_committed_one_x_ledger() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/hourly-replay");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(root)? {
+            let fixture: Fixture = Strict::decode(&std::fs::read(entry?.path())?)?;
+            let inputs = build(fixture.pipeline)?;
+            let tiers = [MarginTier {
+                lower_bound: Dec::parse("0")?,
+                max_leverage: 40,
+            }];
+            for mode in [MarginMode::Cross, MarginMode::Isolated] {
+                let margin = MarginSpec::hyperliquid(mode, &tiers, Dec::parse("4.5")?)?;
+                let replay = simulate_leveraged(
+                    &inputs.bars,
+                    &inputs.funding,
+                    &inputs.signals,
+                    fixture.cost_model.config()?,
+                    &margin,
+                )?;
+                assert_eq!(replay.engine_id, LEVERAGED_ENGINE_ID);
+                assert!(replay.liquidations.is_empty());
+                assert_eq!(result_digest(&replay)?, fixture.expected_result_sha256);
+                assert_eq!(summary(&replay)?, fixture.expected_summary);
+            }
+            checked += 1;
+        }
+        assert!(checked > 0);
+        Ok(())
+    }
 
     #[test]
     fn seeded_inputs_repeat_and_closed_session_is_rejected() -> Result<()> {

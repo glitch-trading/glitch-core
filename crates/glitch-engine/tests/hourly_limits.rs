@@ -1,6 +1,6 @@
 use glitch_engine::hourly_paper::{
-    Bar, Config, ENGINE_ID, Error, ExitLimits, LIMITS_ENGINE_ID, LimitExit, PaperModels, Replay,
-    simulate, simulate_with_models,
+    Bar, Config, ENGINE_ID, Error, ExitLimits, LEVERAGED_ENGINE_ID, LIMITS_ENGINE_ID, LimitExit,
+    MODELED_ENGINE_ID, PaperModels, Replay, simulate, simulate_with_models,
 };
 use glitch_num::{Dec, NumError};
 
@@ -208,4 +208,17 @@ fn rejects_missing_or_out_of_range_limits() -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn limits_report_an_engine_id_no_other_ledger_uses() {
+    let ids = [
+        ENGINE_ID,
+        MODELED_ENGINE_ID,
+        LEVERAGED_ENGINE_ID,
+        LIMITS_ENGINE_ID,
+    ];
+    let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len());
+    assert_eq!(LIMITS_ENGINE_ID, "hourly-paper-v4");
 }

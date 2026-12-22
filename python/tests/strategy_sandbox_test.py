@@ -143,7 +143,7 @@ WICK: list[Bar] = [
 
 def test_backtest_fills_intrabar_stop_at_the_level_and_stays_flat(monkeypatch: pytest.MonkeyPatch) -> None:
     replay = _replay(monkeypatch, 'trigger("candle", "1h")\nrisk("stop_loss", 2)\ntarget = 1', WICK)
-    assert replay["engine_id"] == "hourly-paper-v3"
+    assert replay["engine_id"] == "hourly-paper-v4"
     fills = replay["fills"]
     assert isinstance(fills, list)
     assert [(f["time_ms"], f["direction"], Decimal(f["price"]), f["exit"]) for f in fills] == [
@@ -170,7 +170,7 @@ def test_backtest_accepts_limits_at_one_hundred_percent(
     monkeypatch: pytest.MonkeyPatch, target: int, limit: str
 ) -> None:
     replay = _replay(monkeypatch, f'trigger("candle", "1h")\nrisk("{limit}", 100)\ntarget = {target}', WICK)
-    assert replay["engine_id"] == "hourly-paper-v3"
+    assert replay["engine_id"] == "hourly-paper-v4"
     fills = replay["fills"]
     assert isinstance(fills, list)
     assert [fill["exit"] for fill in fills] == [None, None]

@@ -68,6 +68,7 @@ class ReplayConfig(TypedDict):
     slippage_bps: str
     credit_funding: bool
     paper_models_json: NotRequired[str]
+    margin_json: NotRequired[str]
 
 
 def _check_deadline(cancel: Event, deadline: float) -> None:

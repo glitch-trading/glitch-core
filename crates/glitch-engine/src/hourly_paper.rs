@@ -5,11 +5,14 @@ const HOUR: u64 = 3_600_000;
 const SCALE: i32 = -24;
 const ROUND: RoundingMode = RoundingMode::HalfEven;
 mod adapter;
+mod margin;
 pub use adapter::{CandleEngine, CandleFeed, CandlePipeline};
+pub use margin::{MarginMode, MarginSpec, MarginTier};
 
 pub const ENGINE_ID: &str = "hourly-paper-v1";
 pub const MODELED_ENGINE_ID: &str = "hourly-paper-v2";
-pub const LIMITS_ENGINE_ID: &str = "hourly-paper-v3";
+pub const LEVERAGED_ENGINE_ID: &str = "hourly-paper-v3";
+pub const LIMITS_ENGINE_ID: &str = "hourly-paper-v4";
 const HOURS_PER_YEAR: u32 = 365 * 24;
 
 #[derive(Debug)]
@@ -74,6 +77,17 @@ pub struct Fill {
     pub impact_cost: Dec,
     pub reduce_only: bool,
     pub exit: Option<LimitExit>,
+    pub liquidation: bool,
+}
+
+#[derive(Debug)]
+pub struct Liquidation {
+    pub time_ms: u64,
+    pub trigger: Dec,
+    pub price: Dec,
+    pub at_open: bool,
+    pub gap_loss: Dec,
+    pub shortfall: Dec,
 }
 
 #[derive(Debug)]
@@ -83,8 +97,10 @@ pub struct Replay {
     pub fills: Vec<Fill>,
     pub funding_paid: Dec,
     pub skipped_entries: usize,
+    pub margin_rejections: usize,
     pub closed_pnl: Vec<Dec>,
     pub stop_and_target_bars: usize,
+    pub liquidations: Vec<Liquidation>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +109,8 @@ pub enum Error {
     InvalidInput,
     #[error("insolvent paper account")]
     Insolvent,
+    #[error("exposure {exposure} exceeds the venue maximum leverage {max}")]
+    Leverage { exposure: String, max: u32 },
     #[error(transparent)]
     Numeric(#[from] NumError),
 }
@@ -108,9 +126,10 @@ struct Position {
     entry: Dec,
     reference: Dec,
     cash_before_entry: Dec,
+    isolated_margin: Dec,
 }
 
-struct Account {
+struct Account<'a> {
     cash: Dec,
     position: Option<Position>,
     zero: Dec,
@@ -118,13 +137,15 @@ struct Account {
     fee: Dec,
     slip: Dec,
     impact: Option<ImpactModel>,
+    margin: Option<&'a MarginSpec>,
+    liquidation_fee: Dec,
 }
 
 fn product(left: Dec, right: Dec) -> Result<Dec, NumError> {
     left.mul_round(&right, SCALE, ROUND)
 }
 
-impl Account {
+impl Account<'_> {
     fn price(&self, mark: Dec, direction: i8) -> Result<Dec, NumError> {
         let factor = if direction > 0 {
             self.one.checked_add(&self.slip)?
@@ -154,20 +175,116 @@ impl Account {
         if let Some(position) = &self.position {
             equity = equity.checked_add(&self.pnl(position, mark)?)?;
         }
-        if equity.compare(&self.zero).is_le() {
+        let insolvent = if self.margin.is_some() {
+            equity.compare(&self.zero).is_lt()
+        } else {
+            equity.compare(&self.zero).is_le()
+        };
+        if insolvent {
             return Err(Error::Insolvent);
         }
         Ok(equity)
     }
 
-    fn check_extreme(&self, bar: &Bar) -> Result<(), Error> {
+    fn check_extreme(
+        &mut self,
+        bar: &Bar,
+        result: &mut Replay,
+        record: &mut impl FnMut(Execution<'_>),
+    ) -> Result<(), Error> {
         if let Some(position) = &self.position {
-            self.equity(if position.direction > 0 {
+            let extreme = if position.direction > 0 {
                 bar.low
             } else {
                 bar.high
-            })?;
+            };
+            self.liquidate(bar.start_ms, extreme, bar.open, result, record)?;
+            self.equity(extreme)?;
         }
+        Ok(())
+    }
+
+    fn liquidate(
+        &mut self,
+        time_ms: u64,
+        extreme: Dec,
+        reference: Dec,
+        result: &mut Replay,
+        record: &mut impl FnMut(Execution<'_>),
+    ) -> Result<(), Error> {
+        let (Some(margin), Some(position)) = (self.margin, &self.position) else {
+            return Ok(());
+        };
+        let collateral = match margin.mode {
+            MarginMode::Cross => self.cash,
+            MarginMode::Isolated => position.isolated_margin,
+        };
+        let Some(trigger) = margin.liquidation_price(
+            position.direction,
+            position.quantity,
+            position.entry,
+            collateral,
+        )?
+        else {
+            return Ok(());
+        };
+        let beyond = |price: &Dec| {
+            if position.direction > 0 {
+                price.compare(&trigger).is_le()
+            } else {
+                price.compare(&trigger).is_ge()
+            }
+        };
+        if !beyond(&extreme) {
+            return Ok(());
+        }
+        let at_open = beyond(&reference);
+        let price = if at_open { reference } else { trigger };
+        let notional = product(position.quantity, price)?;
+        let fee = product(notional, self.liquidation_fee)?;
+        let impact_cost = self.impact_cost(notional)?;
+        let pnl = self.pnl(position, price)?;
+        let gap_loss = self.pnl(position, trigger)?.checked_sub(&pnl)?;
+        let remaining = collateral
+            .checked_add(&pnl)?
+            .checked_sub(&fee)?
+            .checked_sub(&impact_cost)?;
+        let shortfall = if remaining.compare(&self.zero).is_lt() {
+            self.zero.checked_sub(&remaining)?
+        } else {
+            self.zero
+        };
+        self.cash = self
+            .cash
+            .checked_add(&pnl)?
+            .checked_sub(&fee)?
+            .checked_sub(&impact_cost)?;
+        result
+            .closed_pnl
+            .push(self.cash.checked_sub(&position.cash_before_entry)?);
+        let fill = Fill {
+            time_ms,
+            direction: -position.direction,
+            quantity: position.quantity,
+            price,
+            fee,
+            impact_cost,
+            reduce_only: true,
+            exit: None,
+            liquidation: true,
+        };
+        record(Execution::Fill(&fill, pnl));
+        result.fills.push(fill);
+        result.liquidations.push(Liquidation {
+            time_ms,
+            trigger,
+            price,
+            at_open,
+            gap_loss,
+            shortfall,
+        });
+        self.position = None;
+        self.equity(price)?;
         Ok(())
     }
 
@@ -183,6 +300,9 @@ impl Account {
         let payment = product(product(position.quantity, mark)?, signed_rate)?;
         if !credit && payment.compare(&self.zero).is_lt() {
             return Ok(self.zero);
+        }
+        if let Some(position) = &mut self.position {
+            position.isolated_margin = position.isolated_margin.checked_sub(&payment)?;
         }
         self.cash = self.cash.checked_sub(&payment)?;
         self.equity(mark)?;
@@ -222,6 +342,7 @@ impl Account {
             impact_cost,
             reduce_only: true,
             exit,
+            liquidation: false,
         };
         record(Execution::Fill(&fill, pnl));
         result.fills.push(fill);
@@ -328,6 +449,22 @@ impl Account {
             result.skipped_entries += 1;
             return Ok(());
         }
+        let isolated_margin = match self.margin {
+            Some(margin) if !margin.allows(notional, self.cash)? => {
+                result.margin_rejections += 1;
+                return Ok(());
+            }
+            Some(_) => notional.div_round(
+                if config.exposure.compare(&self.one).is_gt() {
+                    &config.exposure
+                } else {
+                    &self.one
+                },
+                SCALE,
+                RoundingMode::Floor,
+            )?,
+            None => self.zero,
+        };
         let fee = product(notional, self.fee)?;
         let impact_cost = self.impact_cost(notional)?;
         let cash_before_entry = self.cash;
@@ -338,6 +475,7 @@ impl Account {
             entry: price,
             reference: bar.open,
             cash_before_entry,
+            isolated_margin,
         });
         self.equity(bar.open)?;
         let fill = Fill {
@@ -349,6 +487,7 @@ impl Account {
             impact_cost,
             reduce_only: false,
             exit: None,
+            liquidation: false,
         };
         record(Execution::Fill(&fill, self.zero));
         result.fills.push(fill);
@@ -376,7 +515,7 @@ fn validate(
         || [config.initial_cash, config.exposure, config.min_notional]
             .iter()
             .any(|v| v.compare(&zero).is_le())
-        || config.exposure.compare(&account.one).is_gt()
+        || (account.margin.is_none() && config.exposure.compare(&account.one).is_gt())
         || config.fee_bps.compare(&zero).is_lt()
         || config.slippage_bps.compare(&zero).is_lt()
         || config
@@ -386,6 +525,19 @@ fn validate(
             .is_ge()
     {
         return Err(Error::InvalidInput);
+    }
+    if let Some(margin) = account.margin {
+        let max = margin.max_leverage();
+        if config
+            .exposure
+            .compare(&Dec::parse(&max.to_string())?)
+            .is_gt()
+        {
+            return Err(Error::Leverage {
+                exposure: config.exposure.to_canonical_string(),
+                max,
+            });
+        }
     }
 
     let mut expected = first.start_ms;
@@ -426,7 +578,25 @@ pub fn simulate_with_models(
     config: Config,
     models: PaperModels,
 ) -> Result<Replay, Error> {
-    simulate_recorded(bars, funding, signals, config, models, |_| {})
+    simulate_recorded(bars, funding, signals, config, models, None, |_| {})
+}
+
+pub fn simulate_leveraged(
+    bars: &[Bar],
+    funding: &[Funding],
+    signals: &[i8],
+    config: Config,
+    margin: &MarginSpec,
+) -> Result<Replay, Error> {
+    simulate_recorded(
+        bars,
+        funding,
+        signals,
+        config,
+        PaperModels::default(),
+        Some(margin),
+        |_| {},
+    )
 }
 
 fn simulate_recorded(
@@ -435,6 +605,7 @@ fn simulate_recorded(
     signals: &[i8],
     config: Config,
     models: PaperModels,
+    margin: Option<&MarginSpec>,
     mut record: impl FnMut(Execution<'_>),
 ) -> Result<Replay, Error> {
     let zero = Dec::parse("0")?;
@@ -453,7 +624,9 @@ fn simulate_recorded(
             return Err(Error::InvalidInput);
         }
     }
-    let engine_id = if limits.is_some() {
+    let engine_id = if margin.is_some() {
+        LEVERAGED_ENGINE_ID
+    } else if limits.is_some() {
         LIMITS_ENGINE_ID
     } else if models.volatility_target.is_some() || models.impact.is_some() {
         MODELED_ENGINE_ID
@@ -468,6 +641,10 @@ fn simulate_recorded(
         fee: config.fee_bps.div_round(&bps, SCALE, ROUND)?,
         slip: config.slippage_bps.div_round(&bps, SCALE, ROUND)?,
         impact: models.impact,
+        margin,
+        liquidation_fee: margin.map_or(Ok(zero), |margin| {
+            margin.liquidation_fee_bps.div_round(&bps, SCALE, ROUND)
+        })?,
     };
     validate(bars, funding, signals, config, &account, bps)?;
     let sizing = models.volatility_target;
@@ -482,8 +659,10 @@ fn simulate_recorded(
         fills: Vec::new(),
         funding_paid: zero,
         skipped_entries: 0,
+        margin_rejections: 0,
         closed_pnl: Vec::new(),
         stop_and_target_bars: 0,
+        liquidations: Vec::new(),
     };
     let mut previous = 0;
     let mut blocked = 0;
@@ -491,6 +670,7 @@ fn simulate_recorded(
     let mut funding = funding.iter().peekable();
     let mut bars = bars.iter().zip(signals).peekable();
     while let Some((bar, signal)) = bars.next() {
+        account.liquidate(bar.start_ms, bar.open, bar.open, &mut result, &mut record)?;
         account.equity(bar.open)?;
         if let Some(event) = funding.next_if(|event| event.time_ms == bar.start_ms) {
             let paid = account.settle(bar.open, event, config.credit_funding)?;
@@ -535,7 +715,7 @@ fn simulate_recorded(
             previous = 0;
         }
 
-        account.check_extreme(bar)?;
+        account.check_extreme(bar, &mut result, &mut record)?;
         while let Some(event) = funding.next_if(|event| event.time_ms < bar.start_ms + HOUR) {
             let paid = account.settle(bar.open, event, config.credit_funding)?;
             result.funding_paid = result.funding_paid.checked_add(&paid)?;
@@ -543,7 +723,7 @@ fn simulate_recorded(
                 record(Execution::Funding(event.time_ms, paid));
             }
         }
-        account.check_extreme(bar)?;
+        account.check_extreme(bar, &mut result, &mut record)?;
         result.equity.push(account.equity(bar.close)?);
         if let Some(model) = &sizing
             && bars.peek().is_some()

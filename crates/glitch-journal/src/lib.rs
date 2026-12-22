@@ -8,6 +8,7 @@ use std::path::Path;
 pub mod synthetic;
 
 pub mod compound;
+pub mod intent_log;
 
 #[cfg(test)]
 mod tests;
@@ -254,6 +255,12 @@ pub enum Error {
     Unresolved,
     #[error("venue evidence disagrees with expected state")]
     Mismatch,
+    #[error("intent log has a torn or corrupt record")]
+    TornRecord,
+    #[error("intent log is full")]
+    LogFull,
+    #[error("intent log write outcome is uncertain; reopen to rescan")]
+    LogUncertain,
     #[error("opening equity disagrees with the immutable daily opening")]
     DailyOpeningConflict,
     #[error("journal I/O failed")]
@@ -381,6 +388,7 @@ impl Journal {
             _ => return Err(Error::Format),
         }
         tx.execute_batch(include_str!("compound.sql"))?;
+        tx.execute_batch(include_str!("fill_watermark.sql"))?;
         if binding.tracks_cumulative_fills() && version < 2 {
             tx.execute_batch(
                 "ALTER TABLE events ADD COLUMN cumulative_fill TEXT;
@@ -417,6 +425,32 @@ impl Journal {
             return Err(Error::DailyOpeningConflict);
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn fill_watermark(&self) -> Result<Option<i64>, Error> {
+        Ok(self
+            .db
+            .query_row("SELECT through_ms FROM fill_watermark", [], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn advance_fill_watermark(&mut self, through_ms: i64) -> Result<(), Error> {
+        require_running(&self.db)?;
+        if through_ms < 0
+            || self
+                .fill_watermark()?
+                .is_some_and(|saved| through_ms < saved)
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.db.execute(
+            "INSERT INTO fill_watermark VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET through_ms = excluded.through_ms",
+            [through_ms],
+        )?;
         Ok(())
     }
 

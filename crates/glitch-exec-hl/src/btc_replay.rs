@@ -5,13 +5,14 @@ use std::{
     path::Path,
 };
 
+use glitch_indicators::{Ema, EmaSeed, SessionVwap};
 use glitch_journal::{Binding, Journal, Market};
-use glitch_num::{Dec, RoundingMode, py_context::PyContext};
+use glitch_num::{Dec, RoundingMode};
 use glitch_risk::account::{DailyBaseline, Network, Venue, check_bounded};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::btc_signal::{DAY_MS, STEP_MS, UtcVwap, update_ema};
+use crate::btc_signal::{DAY_MS, STEP_MS};
 
 const MAX_SNAPSHOT_AGE_MS: i64 = 5_000;
 const MAX_RECORD_BYTES: u64 = 2 * 1024 * 1024;
@@ -224,15 +225,13 @@ fn signal(candles: &[Candle], decision_ms: i64) -> Result<Signal> {
     {
         return Err("candle coverage must end at the latest completed three-minute bar".into());
     }
-    let ctx = PyContext::default28();
-    let alpha = Dec::parse("0.2")?;
-    let mut ema = amount(&first.close, "close", true)?;
-    let mut vwap = UtcVwap::new()?;
+    let mut ema = Ema::new(9, EmaSeed::First)?;
+    let mut vwap = SessionVwap::new(DAY_MS)?;
     let mut expected = first.start_ms;
     let mut previous = (false, None);
     let mut direction_defined = false;
     let mut direction = None;
-    for (index, candle) in candles.iter().enumerate() {
+    for candle in candles {
         if candle.start_ms != expected {
             return Err("candle gap, duplicate or disorder".into());
         }
@@ -244,13 +243,13 @@ fn signal(candles: &[Candle], decision_ms: i64) -> Result<Signal> {
         if low.compare(&close).is_gt() || high.compare(&close).is_lt() {
             return Err("invalid candle price range".into());
         }
-        ema = update_ema(&ctx, ema, close, alpha)?;
-        vwap.add(&ctx, candle.start_ms / DAY_MS, high, low, close, size)?;
+        ema.update(candle.start_ms, close)?;
+        vwap.update(candle.start_ms, high, low, close, size)?;
         previous = (direction_defined, direction);
-        direction_defined = index >= 8 && vwap.has_volume();
+        direction_defined = ema.ready() && vwap.ready();
         direction = None;
         if direction_defined {
-            direction = match vwap.compare(&ctx, ema)? {
+            direction = match vwap.compare(ema.value()?)? {
                 std::cmp::Ordering::Less => Some(Direction::Sell),
                 std::cmp::Ordering::Greater => Some(Direction::Buy),
                 std::cmp::Ordering::Equal => None,
@@ -260,10 +259,9 @@ fn signal(candles: &[Candle], decision_ms: i64) -> Result<Signal> {
     if !direction_defined {
         return Err("missing current UTC volume or candle warm-up".into());
     }
-    let vwap = vwap.value(&ctx)?;
     Ok(Signal {
-        ema,
-        vwap,
+        ema: ema.value()?,
+        vwap: vwap.value()?,
         direction,
         crossing: if !previous.0 || direction == previous.1 {
             None

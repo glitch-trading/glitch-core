@@ -1,4 +1,5 @@
 use glitch_canon::{Jcs, Strict, sha256_hex};
+use glitch_data::tick::bars::Threshold;
 use glitch_stats::validation::{self, Config, Interval, Plan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +58,8 @@ pub enum StudyError {
         "the frozen order-flow schedule must have at least one occupied 10-minute bin per validation group"
     )]
     OrderFlowInsufficientBins,
+    #[error("invalid activity bar threshold: {0}")]
+    ActivityBars(glitch_data::tick::bars::BarError),
     #[error(transparent)]
     Validation(#[from] validation::Error),
 }
@@ -80,6 +83,8 @@ struct Fields {
     gate: Option<crate::gate::Declaration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     order_flow: Option<OrderFlowStudy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity_bars: Option<Threshold>,
     #[serde(default)]
     grid: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,6 +212,9 @@ impl StudyDeclaration {
                     .chain(&techniques.guards),
             )?;
         }
+        if let Some(threshold) = &fields.activity_bars {
+            threshold.validate().map_err(StudyError::ActivityBars)?;
+        }
         let grid = fields.trial_grid()?;
         if grid.is_empty() {
             return Err(StudyError::InvalidValues("grid".into()));
@@ -330,6 +338,10 @@ impl StudyDeclaration {
 
     pub fn order_flow(&self) -> Option<&OrderFlowStudy> {
         self.fields.order_flow.as_ref()
+    }
+
+    pub fn activity_bars(&self) -> Option<&Threshold> {
+        self.fields.activity_bars.as_ref()
     }
 
     pub fn order_flow_split_plan(&self) -> Result<SplitPlan, StudyError> {

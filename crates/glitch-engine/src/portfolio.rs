@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use glitch_num::{Dec, NumError};
+use glitch_risk::gap_stress::{self, GapBudget, GapError, GapRequest, Leg, Side, Volatility};
+use glitch_risk::paper_reservations::Admission;
 
-use crate::position_plan::InstrumentId;
+use crate::position_plan::{InstrumentId, Product};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -126,20 +128,51 @@ pub enum Rejection {
     },
     #[error("account reservation state is unavailable")]
     Unavailable,
+    #[error("this book has a gap budget; reserve with a gap request")]
+    GapRequestRequired,
+    #[error("another live book already holds the gap budget for this custody account")]
+    AccountInUse,
+    #[error("gap stress supports spot and perpetual rows only, not {0:?}")]
+    UnsupportedGapLeg(Box<InstrumentId>),
+    #[error("gap stress rejected the increase: {0:?}")]
+    Gap(GapError),
     #[error("proposed exposure exceeds {:?}", .0.limit)]
     LimitExceeded(Box<LimitBreach>),
     #[error(transparent)]
     Decimal(#[from] NumError),
 }
 
-// keep: Two books for the same custody account can admit conflicting reservations.
+impl From<GapError> for Rejection {
+    fn from(error: GapError) -> Self {
+        Self::Gap(error)
+    }
+}
+
+// keep: Two plain books for the same custody account can admit conflicting reservations; a gap budget claims the account.
+// keep: Plain books do not check the claim, so wiring must not build one for an account that has a live gap book.
 pub struct AccountBook {
     window: RangeInclusive<u64>,
     valuations: BTreeMap<InstrumentId, Valuation>,
     confirmed: Vec<Exposure>,
-    pending: Mutex<Vec<PendingExposure>>,
+    pending: Mutex<Reservations>,
     limits: Vec<Limit>,
     unhedged_limits: Vec<UnhedgedLimit>,
+    gap: Option<GapState>,
+}
+
+// keep: The budget lives for one snapshot; `held_stops` lists confirmed rows then open orders, and `None` holds full notional.
+pub struct GapPolicy {
+    pub account: String,
+    pub budget: GapBudget,
+    pub volatility: BTreeMap<InstrumentId, Volatility>,
+    pub held_stops: Vec<Option<Dec>>,
+    pub now_ms: u64,
+}
+
+struct GapState {
+    budget: GapBudget,
+    volatility: BTreeMap<InstrumentId, Volatility>,
+    _claim: AccountClaim,
 }
 
 impl AccountBook {
@@ -167,9 +200,13 @@ impl AccountBook {
             window,
             valuations,
             confirmed,
-            pending: Mutex::new(open_orders),
+            pending: Mutex::new(Reservations {
+                rows: open_orders,
+                admitted: BTreeMap::new(),
+            }),
             limits,
             unhedged_limits: Vec::new(),
+            gap: None,
         })
     }
 
@@ -184,6 +221,54 @@ impl AccountBook {
             return Err(Rejection::InvalidUnhedgedPolicy);
         }
         self.unhedged_limits.extend(limits);
+        Ok(self)
+    }
+
+    // keep: Seed every position and open order so a rebuilt snapshot keeps the gap held by earlier fills; flat rows hold nothing.
+    pub fn with_gap_budget(mut self, policy: GapPolicy) -> Result<Self, Rejection> {
+        if !self.window.contains(&policy.now_ms) {
+            return Err(Rejection::StaleAccount);
+        }
+        let claim = AccountClaim::new(policy.account)?;
+        let pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
+        let held = self.confirmed.iter().map(|row| (row, None));
+        let held = self.price(
+            held.chain(pending.rows.iter().map(pending_price)),
+            policy.now_ms,
+            Dec::parse("0")?,
+        )?;
+        if held.len() != policy.held_stops.len() {
+            return Err(Rejection::InvalidExposure);
+        }
+        let zero = Dec::parse("0")?;
+        let mut groups: BTreeMap<_, (Vec<_>, Vec<_>)> = BTreeMap::new();
+        for (row, stop) in held.into_iter().zip(policy.held_stops) {
+            if row.gross.compare(&zero).is_eq() {
+                continue;
+            }
+            let key = (row.exposure.strategy.clone(), row.exposure.group.clone());
+            let (rows, stops) = groups.entry(key).or_default();
+            rows.push(row);
+            stops.push(stop);
+        }
+        for ((strategy, group), (rows, stops)) in groups {
+            let legs = gap_legs(&rows, &stops, &policy.volatility)?;
+            if legs.is_empty() {
+                continue;
+            }
+            let request = GapRequest {
+                strategy,
+                group,
+                legs,
+            };
+            policy.budget.seed(&request, policy.now_ms)?;
+        }
+        drop(pending);
+        self.gap = Some(GapState {
+            budget: policy.budget,
+            volatility: policy.volatility,
+            _claim: claim,
+        });
         Ok(self)
     }
 
@@ -217,7 +302,72 @@ impl AccountBook {
     }
 
     pub fn reserve(&self, now_ms: u64, proposed: Vec<PendingExposure>) -> Result<(), Rejection> {
+        if self.gap.is_some() {
+            return Err(Rejection::GapRequestRequired);
+        }
         let mut pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
+        self.check(&pending.rows, now_ms, &proposed)?;
+        pending.rows.extend(proposed);
+        Ok(())
+    }
+
+    // keep: Both checks run under the exposure lock; a rejection from either leaves neither a gap hold nor pending exposure.
+    // keep: A replayed id adds no exposure because its first admission already did; it must repeat that exposure.
+    // keep: The book derives each leg from its priced row and its own volatility feed; callers declare only stops, which wiring must bind to resting orders.
+    // keep: A request of only spot sells has no gap leg, so it passes the exposure check without a gap hold.
+    pub fn reserve_with_gap(
+        &self,
+        now_ms: u64,
+        proposed: Vec<PendingExposure>,
+        id: u64,
+        stops: &[Option<Dec>],
+    ) -> Result<Admission, Rejection> {
+        let gap = self.gap.as_ref().ok_or(Rejection::InvalidPolicy)?;
+        let first = &proposed.first().ok_or(Rejection::InvalidExposure)?.exposure;
+        if proposed.len() != stops.len()
+            || proposed.iter().any(|row| {
+                row.exposure.strategy != first.strategy || row.exposure.group != first.group
+            })
+        {
+            return Err(Rejection::InvalidExposure);
+        }
+        let mut pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
+        if let Some(admitted) = pending.admitted.get(&id)
+            && !same_exposures(admitted, &proposed)
+        {
+            return Err(GapError::Conflict.into());
+        }
+        let priced = self.price(proposed.iter().map(pending_price), now_ms, Dec::parse("0")?)?;
+        let legs = gap_legs(&priced, stops, &gap.volatility)?;
+        let admission = if legs.is_empty() {
+            if pending.admitted.contains_key(&id) {
+                return Ok(Admission::Replay);
+            }
+            self.check(&pending.rows, now_ms, &proposed)?;
+            Admission::Reserved
+        } else {
+            let request = GapRequest {
+                strategy: first.strategy.clone(),
+                group: first.group.clone(),
+                legs,
+            };
+            gap.budget.reserve_with(id, &request, now_ms, || {
+                self.check(&pending.rows, now_ms, &proposed)
+            })?
+        };
+        if admission == Admission::Reserved {
+            pending.admitted.insert(id, proposed.clone());
+            pending.rows.extend(proposed);
+        }
+        Ok(admission)
+    }
+
+    fn check(
+        &self,
+        pending: &[PendingExposure],
+        now_ms: u64,
+        proposed: &[PendingExposure],
+    ) -> Result<(), Rejection> {
         self.check_unhedged(now_ms)?;
         if proposed.is_empty() {
             return Err(Rejection::InvalidExposure);
@@ -237,7 +387,6 @@ impl AccountBook {
                 })));
             }
         }
-        pending.extend(proposed);
         Ok(())
     }
 
@@ -292,6 +441,88 @@ impl AccountBook {
 
 fn pending_price(row: &PendingExposure) -> (&Exposure, Option<Dec>) {
     (&row.exposure, Some(row.fill_price_ceiling))
+}
+
+struct Reservations {
+    rows: Vec<PendingExposure>,
+    admitted: BTreeMap<u64, Vec<PendingExposure>>,
+}
+
+static GAP_ACCOUNTS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+// keep: One live gap budget per custody account in this process; the claim ends when its book drops.
+struct AccountClaim(String);
+
+impl AccountClaim {
+    fn new(account: String) -> Result<Self, Rejection> {
+        if account.trim().is_empty() {
+            return Err(Rejection::InvalidPolicy);
+        }
+        let mut claimed = GAP_ACCOUNTS.lock().map_err(|_| Rejection::Unavailable)?;
+        if !claimed.insert(account.clone()) {
+            return Err(Rejection::AccountInUse);
+        }
+        Ok(Self(account))
+    }
+}
+
+impl Drop for AccountClaim {
+    // keep: Release even from a poisoned registry; keeping the claim would block the account for the process lifetime.
+    fn drop(&mut self) {
+        GAP_ACCOUNTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+// keep: A spot sell only lowers loss, so it has no leg; a future or binary row is rejected rather than approximated.
+fn gap_legs(
+    rows: &[Priced<'_>],
+    stops: &[Option<Dec>],
+    volatility: &BTreeMap<InstrumentId, Volatility>,
+) -> Result<Vec<Leg>, Rejection> {
+    let zero = Dec::parse("0")?;
+    let mut legs = Vec::new();
+    for (row, stop) in rows.iter().zip(stops) {
+        let id = &row.exposure.instrument;
+        let side = if row.signed.compare(&zero).is_lt() {
+            Side::Short
+        } else {
+            Side::Long
+        };
+        let product = match (&id.product, side) {
+            (Product::Spot {}, Side::Short) => continue,
+            (Product::Spot {}, Side::Long) => gap_stress::Product::Spot,
+            (Product::Perpetual {}, _) => gap_stress::Product::Perpetual,
+            _ => return Err(Rejection::UnsupportedGapLeg(Box::new(id.clone()))),
+        };
+        legs.push(Leg::Linear {
+            product,
+            side,
+            notional: row.gross,
+            stop: *stop,
+            volatility: volatility.get(id).cloned(),
+            max_loss: None,
+        });
+    }
+    Ok(legs)
+}
+
+fn same_exposures(first: &[PendingExposure], second: &[PendingExposure]) -> bool {
+    let same = |left: &Dec, right: &Dec| left.compare(right).is_eq();
+    first.len() == second.len()
+        && first.iter().zip(second).all(|(left, right)| {
+            let (one, other) = (&left.exposure, &right.exposure);
+            one.instrument == other.instrument
+                && one.strategy == other.strategy
+                && one.group == other.group
+                && one.leg == other.leg
+                && same(&one.quantity, &other.quantity)
+                && same(&one.margin, &other.margin)
+                && same(&one.committed_cash, &other.committed_cash)
+                && same(&left.fill_price_ceiling, &right.fill_price_ceiling)
+        })
 }
 
 struct Priced<'a> {

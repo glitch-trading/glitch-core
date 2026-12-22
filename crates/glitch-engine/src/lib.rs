@@ -14,3 +14,4 @@ pub mod pit;
 pub mod portfolio;
 pub mod position_plan;
 pub mod solana_paper;
+pub mod tick_replay;
