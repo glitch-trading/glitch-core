@@ -723,7 +723,6 @@ name = "glitch-py"
 version = "0.1.0"
 dependencies = [
  "glitch-engine",
- "glitch-indicators",
  "glitch-lab",
  "glitch-num",
  "glitch-polymarket",

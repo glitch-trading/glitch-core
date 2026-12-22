@@ -1,7 +1,6 @@
 mod binary_scenarios;
 mod causality;
 mod hourly_replay;
-mod indicators;
 mod lab;
 mod pit;
 mod study;
@@ -45,10 +44,5 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(study::finish_proxy_archive, module)?)?;
     module.add_function(wrap_pyfunction!(hourly_replay::replay_hourly, module)?)?;
     module.add_function(wrap_pyfunction!(validate_compound_decision, module)?)?;
-    module.add_class::<indicators::Ema>()?;
-    module.add_class::<indicators::SessionVwap>()?;
-    module.add_class::<indicators::Rsi>()?;
-    module.add_class::<indicators::Atr>()?;
-    module.add_class::<indicators::RollingZScore>()?;
     Ok(())
 }

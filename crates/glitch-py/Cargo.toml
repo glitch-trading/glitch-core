@@ -16,7 +16,6 @@ doctest = false
 
 [dependencies]
 glitch-engine = { version = "0.1.0", path = "../glitch-engine" }
-glitch-indicators = { version = "0.1.0", path = "../glitch-indicators" }
 glitch-num = { version = "0.1.0", path = "../glitch-num" }
 glitch-lab = { version = "0.1.0", path = "../glitch-lab" }
 glitch-polymarket = { version = "0.1.0", path = "../glitch-polymarket" }

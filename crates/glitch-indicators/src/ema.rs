@@ -62,10 +62,9 @@ impl Ema {
     }
 
     pub fn ready(&self) -> bool {
-        let warmup = if self.seed == EmaSeed::Expanding {
-            1
-        } else {
-            self.period
+        let warmup = match self.seed {
+            EmaSeed::Expanding => 1,
+            EmaSeed::Mean | EmaSeed::First => self.period,
         };
         self.count >= warmup
     }

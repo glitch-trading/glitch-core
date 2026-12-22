@@ -160,7 +160,7 @@ fn parse_models(text: &str, exposure: Dec) -> PyResult<PaperModels> {
     })
 }
 
-pub(crate) fn decimal(text: &str) -> PyResult<Dec> {
+fn decimal(text: &str) -> PyResult<Dec> {
     Dec::parse(text).map_err(|error| PyValueError::new_err(format!("invalid decimal: {error}")))
 }
 
