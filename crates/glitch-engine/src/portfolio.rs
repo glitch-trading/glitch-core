@@ -602,7 +602,7 @@ fn check_spot_sells(
     Ok(())
 }
 
-// keep: Each declared stop needs its own resting stop on the same leg that closes the whole row no further than the declared distance.
+// keep: Each declared stop needs its own resting stop on the same leg that closes the whole row on the loss side, no further than the declared distance.
 fn bind_stops(
     rows: &[Priced<'_>],
     stops: &[Option<Dec>],
@@ -631,11 +631,15 @@ fn bind_stops(
                 continue;
             }
             let remainder = order.quantity.checked_add(&exposure.quantity)?;
-            let trigger = order.trigger_price.compare(&farthest);
+            let (trigger, reference) = (&order.trigger_price, &row.stop_reference);
             let fits = if long {
-                remainder.compare(&zero).is_le() && trigger.is_ge()
+                remainder.compare(&zero).is_le()
+                    && trigger.compare(&farthest).is_ge()
+                    && trigger.compare(reference).is_le()
             } else {
-                remainder.compare(&zero).is_ge() && trigger.is_le()
+                remainder.compare(&zero).is_ge()
+                    && trigger.compare(&farthest).is_le()
+                    && trigger.compare(reference).is_ge()
             };
             if fits {
                 found = Some(index);

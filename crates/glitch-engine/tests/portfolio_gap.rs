@@ -561,3 +561,26 @@ fn a_declared_stop_without_a_matching_resting_stop_is_rejected_before_any_gap_ho
     let invalid = plain_book("unbound-invalid", "100000", vec![], vec![]).with_gap_budget(invalid);
     assert!(matches!(invalid, Err(Rejection::InvalidPolicy)));
 }
+
+// keep: A trigger on the profit side is a take-profit, so it cannot cover the declared stop.
+#[test]
+fn a_take_profit_cannot_bind_a_declared_stop_on_either_side() {
+    let mut policy = policy(Some(14), vec![]);
+    policy.resting_stops = vec![
+        resting(perp(), "first", "group", "-4000", "1.5"),
+        resting(perp(), "second", "group", "4000", "0.5"),
+    ];
+    let book = plain_book("take-profit", "100000", vec![], vec![])
+        .with_gap_budget(policy)
+        .unwrap();
+    for (id, rows) in [
+        (1, pending("first", "4000")),
+        (2, pending("second", "-4000")),
+    ] {
+        let result = book.reserve_with_gap(NOW, rows, id, &stops(STOP));
+        assert!(
+            matches!(&result, Err(Rejection::UnboundStop(id)) if **id == perp()),
+            "{result:?}"
+        );
+    }
+}
