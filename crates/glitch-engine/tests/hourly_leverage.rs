@@ -229,6 +229,31 @@ fn malformed_margin_tables_are_rejected() -> Result<(), Error> {
 }
 
 #[test]
+fn liquidation_fee_outside_zero_to_ten_thousand_bps_is_rejected() -> Result<(), Error> {
+    let tiers = [MarginTier {
+        lower_bound: dec("0")?,
+        max_leverage: 40,
+    }];
+    for fee in ["-1", "10000"] {
+        assert!(matches!(
+            MarginSpec::hyperliquid(MarginMode::Cross, &tiers, dec(fee)?),
+            Err(Error::InvalidInput)
+        ));
+    }
+    for fee in ["0", "9999"] {
+        MarginSpec::hyperliquid(MarginMode::Cross, &tiers, dec(fee)?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn max_leverage_is_the_first_tier_limit() -> Result<(), Error> {
+    let spec = margin(MarginMode::Isolated, &[("0", 40), ("1000000", 20)])?;
+    assert_eq!(spec.max_leverage(), 40);
+    Ok(())
+}
+
+#[test]
 fn one_x_replay_matches_the_previous_engine() -> Result<(), Error> {
     let spec = margin(MarginMode::Cross, &[("0", 40)])?;
     let bars = bars(["100", "103", "97", "101"])?;
