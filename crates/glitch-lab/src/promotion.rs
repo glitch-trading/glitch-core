@@ -134,6 +134,26 @@ pub fn find(registry: &Registry, strategy_sha256: &str) -> Result<Option<Promoti
     Ok(None)
 }
 
+pub fn for_declaration(
+    registry: &Registry,
+    declaration_sha256: &str,
+) -> Result<Option<Promotion>, Error> {
+    for row in registry.records(Table::Artifacts)? {
+        let value: Value = Strict::decode(row.payload_json.as_bytes())?;
+        if value.get("kind").and_then(Value::as_str) == Some(KIND)
+            && value.get("declaration_sha256").and_then(Value::as_str) == Some(declaration_sha256)
+        {
+            let strategy = value
+                .get("strategy_sha256")
+                .and_then(Value::as_str)
+                .ok_or(Error::Invalid("promotion record has no strategy digest"))?;
+            return Ok(find(registry, strategy)?
+                .filter(|promotion| promotion.declaration_sha256 == declaration_sha256));
+        }
+    }
+    Ok(None)
+}
+
 pub fn live_eligible(registry: &Registry, strategy_sha256: &str) -> Result<bool, Error> {
     Ok(find(registry, strategy_sha256)?.is_some())
 }
