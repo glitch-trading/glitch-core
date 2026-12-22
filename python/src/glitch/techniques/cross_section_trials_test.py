@@ -105,8 +105,16 @@ def test_funding_events_need_a_close_only_inside_the_decision_grid() -> None:
         (plan(funded=True), FUNDING, GAP, f"no AAA close at funding event {GRID[5]}"),
         (plan(), None, (*panel(), Bar("AAA", GRID[2], Decimal(1))), f"duplicate bar for AAA at {GRID[2]}"),
         (plan(funded=True), FUNDING, (*panel(), Bar("AAA", GRID[2], Decimal(1))), "duplicate bar"),
-        (plan(), None, (*panel(), Bar("ZZZ", GRID[0], Decimal(0))), f"bar for ZZZ at {GRID[0]} has an invalid"),
-        (plan(), None, (*panel(), Bar("ZZZ", GRID[0], Decimal(1), Decimal(-1))), "invalid close or volume"),
+        (plan(), None, (*panel(), Bar("AAA", GRID[2], Decimal(0))), f"bar for AAA at {GRID[2]} has an invalid"),
+        (plan(), None, (*panel(), Bar("AAA", GRID[2], Decimal(1), Decimal(-1))), "invalid close or volume"),
+        (
+            plan(),
+            None,
+            (*panel(), Bar("AAA", GRID[2] + 1, Decimal(1))),
+            f"bar for AAA at {GRID[2] + 1} is off the decision grid",
+        ),
+        (plan(funded=True), FUNDING, (*panel(), Bar("AAA", GRID[2] + 1, Decimal(1))), "off the decision grid"),
+        (plan(), None, (*panel(), Bar("ZZZ", GRID[0], Decimal(1))), "unknown instrument ZZZ"),
     ],
 )
 def test_caller_errors_raise_before_any_trial(
@@ -147,7 +155,8 @@ def test_digest_changes_with_any_declared_input() -> None:
     )
     digests = {base.sha256, *(other.sha256 for other in changed)}
     assert len(digests) == len(changed) + 1
-    assert evaluate(base, panel(), funding=None).plan_sha256 != evaluate(changed[4], panel(), funding=None).plan_sha256
+    shorter = tuple(bar for bar in panel() if bar.end_ms in GRID[:-3])
+    assert evaluate(base, panel(), funding=None).plan_sha256 != evaluate(changed[4], shorter, funding=None).plan_sha256
 
 
 @pytest.mark.parametrize(
@@ -177,8 +186,3 @@ def test_digest_changes_with_any_declared_input() -> None:
 def test_invalid_plans_reject_before_evaluation(build: Callable[[], object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         build()
-
-
-def test_bars_outside_every_universe_are_ignored_per_variant() -> None:
-    extra = (*panel(), Bar("ZZZ", GRID[0], Decimal(1)))
-    assert evaluate(plan(), extra, funding=None) == evaluate(plan(), panel(), funding=None)

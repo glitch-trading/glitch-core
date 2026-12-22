@@ -135,10 +135,10 @@ def evaluate(
 ) -> Ledger:
     if (funding is not None) != plan.funded:
         raise ValueError("funding input must match the declared funding mode")
-    observed = _observed(rows)
+    declared = {listing.instrument for variant in plan.variants for listing in variant.universe.listings}
+    observed = _observed(rows, declared, set(plan.grid))
     if funding is not None:
         _validate_funding(funding, {name for name, _ in observed})
-        declared = {listing.instrument for variant in plan.variants for listing in variant.universe.listings}
         if unfunded := sorted(declared - funding.keys()):
             raise ValueError(f"no funding series for {', '.join(unfunded)}")
         for name, events in funding.items():
@@ -173,9 +173,13 @@ def _trial(
     return Evaluated(variant, coverage(decisions, min_rebalances=plan.min_rebalances), result)
 
 
-def _observed(rows: Sequence[RankBar]) -> set[tuple[str, int]]:
+def _observed(rows: Sequence[RankBar], declared: set[str], grid: set[int]) -> set[tuple[str, int]]:
     observed: set[tuple[str, int]] = set()
     for bar in rows:
+        if bar.instrument not in declared:
+            raise ValueError(f"unknown instrument {bar.instrument}")
+        if bar.end_ms not in grid:
+            raise ValueError(f"bar for {bar.instrument} at {bar.end_ms} is off the decision grid")
         if not bar.close.is_finite() or bar.close <= 0 or not bar.volume.is_finite() or bar.volume < 0:
             raise ValueError(f"bar for {bar.instrument} at {bar.end_ms} has an invalid close or volume")
         if (bar.instrument, bar.end_ms) in observed:
