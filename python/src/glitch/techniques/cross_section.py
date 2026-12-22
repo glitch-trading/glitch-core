@@ -190,7 +190,7 @@ def paper(
         raise ValueError("decisions must be strictly increasing in time")
     if funding is not None:
         _validate_funding(funding, {bar.instrument for bar in rows})
-    closes: Mapping[tuple[str, int], Decimal] = {(bar.instrument, bar.end_ms): bar.close for bar in rows}
+    closes = _closes(rows)
     last: dict[str, Decimal] = {}
     held: dict[str, Decimal] = {}
     trades: list[Trade] = []
@@ -206,7 +206,7 @@ def paper(
                         equity += held[name] * (price - last[name])
                     last[name] = price
             if funding is not None and held:
-                charge = _accrue(funding, held, last, previous, decision.t_ms, quote_step)
+                charge = _accrue(funding, held, closes, previous, decision.t_ms, quote_step)
                 equity += charge.amount
                 charges.append(charge)
             if equity <= 0:
@@ -246,10 +246,21 @@ def _validate_funding(funding: Mapping[str, Sequence[FundingEvent]], instruments
             raise ValueError(f"funding for {name} must contain one chronologically ordered event per consecutive hour")
 
 
+def _closes(rows: Sequence[RankBar]) -> dict[tuple[str, int], Decimal]:
+    closes: dict[tuple[str, int], Decimal] = {}
+    for bar in rows:
+        if not bar.close.is_finite() or bar.close <= 0:
+            raise ValueError(f"bar for {bar.instrument} at {bar.end_ms} has an invalid close")
+        if (bar.instrument, bar.end_ms) in closes:
+            raise ValueError(f"duplicate bar for {bar.instrument} at {bar.end_ms}")
+        closes[bar.instrument, bar.end_ms] = bar.close
+    return closes
+
+
 def _accrue(
     series: Mapping[str, Sequence[FundingEvent]],
     held: Mapping[str, Decimal],
-    last: Mapping[str, Decimal],
+    closes: Mapping[tuple[str, int], Decimal],
     start_ms: int,
     end_ms: int,
     quote_step: Decimal,
@@ -261,7 +272,10 @@ def _accrue(
             raise ValueError(f"funding for {name} does not cover {start_ms} to {end_ms}")
         for event in events:
             if start_ms < event.time_ms <= end_ms:
-                amount -= quantity * last[name] * event.rate
+                price = closes.get((name, event.time_ms))
+                if price is None:
+                    raise ValueError(f"no {name} close at funding event {event.time_ms}")
+                amount -= quantity * price * event.rate
     return FundingCharge(end_ms, _divide(amount, Decimal(1), quote_step, ROUND_FLOOR))
 
 
