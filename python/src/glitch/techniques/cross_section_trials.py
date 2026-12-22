@@ -135,8 +135,16 @@ def evaluate(
 ) -> Ledger:
     if (funding is not None) != plan.funded:
         raise ValueError("funding input must match the declared funding mode")
+    observed = _observed(rows)
     if funding is not None:
-        _validate_funding(funding, {bar.instrument for bar in rows})
+        _validate_funding(funding, {name for name, _ in observed})
+        declared = {listing.instrument for variant in plan.variants for listing in variant.universe.listings}
+        if unfunded := sorted(declared - funding.keys()):
+            raise ValueError(f"no funding series for {', '.join(unfunded)}")
+        for name, events in funding.items():
+            for event in events:
+                if plan.grid[0] < event.time_ms <= plan.grid[-1] and (name, event.time_ms) not in observed:
+                    raise ValueError(f"no {name} close at funding event {event.time_ms}")
     return Ledger(plan, tuple(_trial(plan, variant, rows, funding) for variant in plan.variants))
 
 
@@ -163,6 +171,17 @@ def _trial(
     except ValueError as error:
         return Rejected(variant, str(error))
     return Evaluated(variant, coverage(decisions, min_rebalances=plan.min_rebalances), result)
+
+
+def _observed(rows: Sequence[RankBar]) -> set[tuple[str, int]]:
+    observed: set[tuple[str, int]] = set()
+    for bar in rows:
+        if not bar.close.is_finite() or bar.close <= 0 or not bar.volume.is_finite() or bar.volume < 0:
+            raise ValueError(f"bar for {bar.instrument} at {bar.end_ms} has an invalid close or volume")
+        if (bar.instrument, bar.end_ms) in observed:
+            raise ValueError(f"duplicate bar for {bar.instrument} at {bar.end_ms}")
+        observed.add((bar.instrument, bar.end_ms))
+    return observed
 
 
 def _canonical(plan: TrialPlan) -> str:

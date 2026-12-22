@@ -6,7 +6,18 @@ import pytest
 
 from glitch.techniques._inputs import FundingEvent
 from glitch.techniques.cross_section import Listing, Universe, coverage, decide
-from glitch.techniques.cross_section_test import GRID, NAMES, Bar, hourly, panel, params, run_paper, universe
+from glitch.techniques.cross_section_test import (
+    GRID,
+    HOUR,
+    NAMES,
+    Bar,
+    Rate,
+    hourly,
+    panel,
+    params,
+    run_paper,
+    universe,
+)
 from glitch.techniques.cross_section_trials import (
     Costs,
     Evaluated,
@@ -21,6 +32,8 @@ from glitch.techniques.cross_section_trials import (
 COSTS = Costs(Decimal(1000), Decimal("0.00045"), Decimal("0.0001"), Decimal("0.0001"), Decimal("0.000001"))
 SMALL = Universe("small", tuple(Listing(name, 0) for name in NAMES[:4]), 4)
 GRID_PARAMS = (params(), params(factor="volume"), params(missing="reject"))
+FUNDING = {name: hourly(*["0.0001"] * len(GRID)) for name in NAMES}
+GAP = tuple(bar for bar in panel() if (bar.instrument, bar.end_ms) != ("AAA", GRID[5]))
 
 
 def plan(min_rebalances: int = 3, *, funded: bool = False) -> TrialPlan:
@@ -70,28 +83,37 @@ def test_thin_runs_are_power_limited_not_completed() -> None:
     assert trial.coverage.counts["below_minimum"] > 0
 
 
-def test_funding_is_limited_to_each_universe_and_must_cover_held_legs() -> None:
-    rates = hourly(*["0.0001"] * len(GRID))
-    funded = evaluate(plan(funded=True), panel(), funding={name: rates for name in NAMES})
+def test_funding_is_limited_to_each_universe() -> None:
+    funded = evaluate(plan(funded=True), panel(), funding=FUNDING)
     assert all(isinstance(trial, Evaluated) and trial.result.funding_modelled for trial in funded.trials[:2])
-    (first, *_) = evaluate(plan(funded=True), panel(), funding={"AAA": rates}).trials
-    assert isinstance(first, Rejected) and first.reason.startswith("funding for EEE")
+
+
+def test_funding_events_need_a_close_only_inside_the_decision_grid() -> None:
+    later = (*FUNDING["AAA"], Rate(GRID[-1] + HOUR, Decimal("0.0001")))
+    ledger = evaluate(plan(funded=True), panel(), funding=dict.fromkeys(NAMES, later))
+    assert {trial.outcome for trial in ledger.trials} == {"completed"}
 
 
 @pytest.mark.parametrize(
-    ("declared", "funding", "message"),
+    ("declared", "funding", "rows", "message"),
     [
-        (plan(), {name: hourly("0.0001") for name in NAMES}, "declared funding mode"),
-        (plan(funded=True), None, "declared funding mode"),
-        (plan(funded=True), {"AAA": ()}, "non-empty"),
-        (plan(funded=True), {"ZZZ": hourly("0.0001")}, "no bars"),
+        (plan(), FUNDING, panel(), "declared funding mode"),
+        (plan(funded=True), None, panel(), "declared funding mode"),
+        (plan(funded=True), {"AAA": ()}, panel(), "non-empty"),
+        (plan(funded=True), {"ZZZ": hourly("0.0001")}, panel(), "no bars"),
+        (plan(funded=True), {"AAA": FUNDING["AAA"]}, panel(), "no funding series for BBB, CCC, DDD, EEE"),
+        (plan(funded=True), FUNDING, GAP, f"no AAA close at funding event {GRID[5]}"),
+        (plan(), None, (*panel(), Bar("AAA", GRID[2], Decimal(1))), f"duplicate bar for AAA at {GRID[2]}"),
+        (plan(funded=True), FUNDING, (*panel(), Bar("AAA", GRID[2], Decimal(1))), "duplicate bar"),
+        (plan(), None, (*panel(), Bar("ZZZ", GRID[0], Decimal(0))), f"bar for ZZZ at {GRID[0]} has an invalid"),
+        (plan(), None, (*panel(), Bar("ZZZ", GRID[0], Decimal(1), Decimal(-1))), "invalid close or volume"),
     ],
 )
 def test_caller_errors_raise_before_any_trial(
-    declared: TrialPlan, funding: Mapping[str, Sequence[FundingEvent]] | None, message: str
+    declared: TrialPlan, funding: Mapping[str, Sequence[FundingEvent]] | None, rows: Sequence[Bar], message: str
 ) -> None:
     with pytest.raises(ValueError, match=message):
-        evaluate(declared, panel(), funding=funding)
+        evaluate(declared, rows, funding=funding)
 
 
 def test_ledger_must_hold_every_declared_variant_in_order() -> None:
