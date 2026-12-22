@@ -596,6 +596,52 @@ fn diagnostics_declaration_is_strict_and_optional_for_archived_studies() {
     }
 }
 
+#[test]
+fn declared_strategy_digest_is_bound_into_the_verdict_inputs() {
+    let plain = tempfile::tempdir().unwrap();
+    let declared = tempfile::tempdir().unwrap();
+    let strategy = sha256_hex(b"strategy source");
+    let without = run(
+        plain.path(),
+        42,
+        Strategy::PersistentTimingEdge,
+        false,
+        false,
+    );
+    let with = run_with_options(
+        declared.path(),
+        42,
+        Strategy::PersistentTimingEdge,
+        false,
+        false,
+        (
+            "0",
+            1038,
+            &format!("strategy_sha256 = \"{strategy}\"\n"),
+            None,
+        ),
+    );
+    assert_eq!(without["inputs"].get("strategy_sha256"), None);
+    assert_eq!(with["inputs"]["strategy_sha256"], strategy.as_str());
+    assert_eq!(
+        with["inputs_sha256"],
+        sha256_hex(with["inputs"].to_string().as_bytes()).as_str()
+    );
+    assert_eq!(with["gates"], without["gates"]);
+
+    let root = tempfile::tempdir().unwrap();
+    for invalid in ["", "ABC", &strategy[1..]] {
+        let declaration = format!("strategy_sha256 = \"{invalid}\"\n");
+        assert!(matches!(
+            gate::freeze(
+                &study("bad", b"[]", b"[]", "0", 1038, &declaration),
+                &ArtifactStore::new(root.path())
+            ),
+            Err(gate::Error::Declaration)
+        ));
+    }
+}
+
 const ARCHIVE_DIAGNOSTICS: &str = r#"[gate.diagnostics]
 reference = "declared_archive"
 expected_shortfall_level = "0.05"

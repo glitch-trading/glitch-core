@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use glitch_canon::sha256_hex;
 use glitch_lab::{
     promotion::{self, Error, Limits, Request},
     registry_command,
@@ -8,13 +9,31 @@ use glitch_store::{Registry, Table};
 use serde_json::{Value, json};
 
 const STUDY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-const INPUTS: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 const SOURCE: &[u8] = b"def decide(bar):\n    return 1 if bar.close > bar.open else 0\n";
+const OTHER: &[u8] = b"def decide(bar):\n    return -1\n";
+
+fn inputs(strategy: &[u8]) -> Value {
+    json!({
+        "declaration_sha256": STUDY,
+        "development_sha256": "2".repeat(64),
+        "holdout_sha256": "3".repeat(64),
+        "strategy_sha256": promotion::strategy_sha256(strategy),
+    })
+}
+
+fn inputs_sha256(inputs: &Value) -> String {
+    sha256_hex(inputs.to_string().as_bytes())
+}
 
 fn gated(registry: &Registry, study: &str, status: &str) {
+    gated_with(registry, study, status, inputs(SOURCE));
+}
+
+fn gated_with(registry: &Registry, study: &str, status: &str, inputs: Value) {
     let verdict = json!({
         "status": status,
-        "inputs_sha256": INPUTS,
+        "inputs_sha256": inputs_sha256(&inputs),
+        "inputs": inputs,
         "gates": {
             "holdout_sharpe": {"status": status},
             "look_ahead": {"status": status},
@@ -66,7 +85,7 @@ fn promotion_binds_the_exact_source_bytes() {
 
     assert_eq!(promotion::require(&registry, SOURCE).unwrap(), record);
     assert_eq!(record.gates_passed, ["holdout_sharpe", "look_ahead"]);
-    assert_eq!(record.gate_inputs_sha256, INPUTS);
+    assert_eq!(record.gate_inputs_sha256, inputs_sha256(&inputs(SOURCE)));
     assert_eq!(
         (record.approved_by.as_str(), record.approved_at_ms),
         ("owner", 10)
@@ -173,7 +192,7 @@ fn record_without_a_passing_verdict_is_not_eligible() {
     let digest = promotion::strategy_sha256(SOURCE);
     let forged = json!({
         "identity": format!("live_promotion:{digest}"), "kind": "live_promotion",
-        "strategy_sha256": digest, "declaration_sha256": STUDY, "gate_inputs_sha256": INPUTS,
+        "strategy_sha256": digest, "declaration_sha256": STUDY, "gate_inputs_sha256": inputs_sha256(&inputs(SOURCE)),
         "gates_passed": ["holdout_sharpe", "look_ahead"], "instruments": ["BTC"],
         "limits": {"max_leverage": "2", "max_position_notional_usd": "500", "max_daily_loss_usd": "50"},
         "approved_by": "owner", "approved_at_ms": 10,
@@ -183,4 +202,84 @@ fn record_without_a_passing_verdict_is_not_eligible() {
         promotion::require(&registry, SOURCE),
         Err(Error::NotPassed(_))
     ));
+}
+
+#[test]
+fn passing_study_cannot_promote_a_different_strategy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+
+    let error = promotion::promote(&mut registry, 10, request(OTHER)).unwrap_err();
+    assert!(matches!(
+        &error,
+        Error::StrategyMismatch { declaration, strategy }
+            if declaration == STUDY && *strategy == promotion::strategy_sha256(OTHER)
+    ));
+    assert!(registry.records(Table::Artifacts).unwrap().is_empty());
+    assert!(matches!(
+        promotion::require(&registry, OTHER),
+        Err(Error::Missing(_))
+    ));
+}
+
+#[test]
+fn verdict_without_a_strategy_digest_cannot_promote() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    let mut legacy = inputs(SOURCE);
+    legacy.as_object_mut().unwrap().remove("strategy_sha256");
+    gated_with(&registry, STUDY, "PASS", legacy);
+    assert!(matches!(
+        promotion::promote(&mut registry, 10, request(SOURCE)),
+        Err(Error::StrategyMismatch { .. })
+    ));
+    assert!(registry.records(Table::Artifacts).unwrap().is_empty());
+}
+
+#[test]
+fn verdict_inputs_must_match_their_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    let verdict = json!({
+        "status": "PASS",
+        "inputs_sha256": inputs_sha256(&inputs(SOURCE)),
+        "inputs": inputs(OTHER),
+        "gates": {"holdout_sharpe": {"status": "PASS"}},
+    });
+    registry
+        .append(
+            Table::LedgerEntries,
+            1,
+            &json!({"declaration_sha256": STUDY, "event": {"event": "gated", "verdict": verdict}}),
+        )
+        .unwrap();
+    for source in [SOURCE, OTHER] {
+        assert!(matches!(
+            promotion::promote(&mut registry, 10, request(source)),
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn stored_record_for_a_different_strategy_is_refused_on_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+    let digest = promotion::strategy_sha256(OTHER);
+    let forged = json!({
+        "identity": format!("live_promotion:{digest}"), "kind": "live_promotion",
+        "strategy_sha256": digest, "declaration_sha256": STUDY,
+        "gate_inputs_sha256": inputs_sha256(&inputs(SOURCE)),
+        "gates_passed": ["holdout_sharpe", "look_ahead"], "instruments": ["BTC"],
+        "limits": {"max_leverage": "2", "max_position_notional_usd": "500", "max_daily_loss_usd": "50"},
+        "approved_by": "owner", "approved_at_ms": 10,
+    });
+    registry.append(Table::Artifacts, 10, &forged).unwrap();
+    assert!(matches!(
+        promotion::require(&registry, OTHER),
+        Err(Error::StrategyMismatch { .. })
+    ));
+    assert!(promotion::live_eligible(&registry, &digest).is_err());
 }

@@ -25,6 +25,11 @@ pub enum Error {
     Missing(String),
     #[error("study {0} has no stored PASS gate verdict")]
     NotPassed(String),
+    #[error("study {declaration} passed the gate for a different strategy than sha256 {strategy}")]
+    StrategyMismatch {
+        declaration: String,
+        strategy: String,
+    },
     #[error("strategy sha256 {0} already has a different promotion record")]
     AlreadyPromoted(String),
     #[error("invalid promotion: {0}")]
@@ -71,7 +76,11 @@ pub fn strategy_sha256(source: &[u8]) -> String {
 }
 
 pub fn promote(registry: &mut Registry, at_ms: i64, request: Request) -> Result<Promotion, Error> {
-    let (gate_inputs_sha256, gates_passed) = passed_gate(registry, &request.declaration_sha256)?;
+    let (gate_inputs_sha256, gates_passed) = passed_gate(
+        registry,
+        &request.declaration_sha256,
+        &request.strategy_sha256,
+    )?;
     let promotion = Promotion {
         identity: format!("{IDENTITY_PREFIX}{}", request.strategy_sha256),
         kind: KIND.into(),
@@ -107,7 +116,11 @@ pub fn find(registry: &Registry, strategy_sha256: &str) -> Result<Option<Promoti
         }
         let promotion: Promotion = serde_json::from_value(value)?;
         validate(&promotion)?;
-        let (inputs, gates) = passed_gate(registry, &promotion.declaration_sha256)?;
+        let (inputs, gates) = passed_gate(
+            registry,
+            &promotion.declaration_sha256,
+            &promotion.strategy_sha256,
+        )?;
         if promotion.strategy_sha256 != strategy_sha256
             || promotion.gate_inputs_sha256 != inputs
             || promotion.gates_passed != gates
@@ -133,6 +146,7 @@ pub fn require(registry: &Registry, strategy_source: &[u8]) -> Result<Promotion,
 fn passed_gate(
     registry: &Registry,
     declaration_sha256: &str,
+    strategy_sha256: &str,
 ) -> Result<(String, Vec<String>), Error> {
     let entries: Vec<Entry> = all_entries(&registry.records(Table::LedgerEntries)?)?;
     let mut verdicts = entries.iter().filter_map(|entry| match &entry.event {
@@ -150,7 +164,24 @@ fn passed_gate(
     let inputs = verdict
         .get("inputs_sha256")
         .and_then(Value::as_str)
-        .ok_or(Error::Invalid("gate verdict has no inputs digest"))?;
+        .filter(|digest| {
+            verdict
+                .get("inputs")
+                .is_some_and(|inputs| sha256_hex(inputs.to_string().as_bytes()) == *digest)
+        })
+        .ok_or(Error::Invalid(
+            "gate verdict inputs do not match their digest",
+        ))?;
+    if verdict
+        .pointer("/inputs/strategy_sha256")
+        .and_then(Value::as_str)
+        != Some(strategy_sha256)
+    {
+        return Err(Error::StrategyMismatch {
+            declaration: declaration_sha256.to_owned(),
+            strategy: strategy_sha256.to_owned(),
+        });
+    }
     let gates = verdict
         .get("gates")
         .and_then(Value::as_object)
