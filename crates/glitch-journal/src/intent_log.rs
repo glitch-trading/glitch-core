@@ -13,9 +13,11 @@ const BODY: usize = RECORD_BYTES - 4;
 
 pub struct IntentLog {
     file: File,
+    binding: Binding,
     capacity: u64,
     intents: Vec<Intent>,
     ids: HashSet<String>,
+    projected: usize,
     uncertain: bool,
 }
 
@@ -50,9 +52,11 @@ impl IntentLog {
         }
         Ok(Self {
             file,
+            binding: binding.clone(),
             capacity,
             intents: Vec::new(),
             ids: HashSet::new(),
+            projected: 0,
             uncertain: false,
         })
     }
@@ -105,9 +109,11 @@ impl IntentLog {
         }
         Ok(Self {
             file,
+            binding: binding.clone(),
             capacity,
             intents,
             ids,
+            projected: 0,
             uncertain: false,
         })
     }
@@ -147,6 +153,22 @@ impl IntentLog {
 
     pub fn intents(&self) -> &[Intent] {
         &self.intents
+    }
+
+    pub fn contains(&self, client_id: &str) -> bool {
+        self.ids.contains(client_id)
+    }
+
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    pub(crate) fn mark_projected(&mut self) {
+        self.projected = self.intents.len();
+    }
+
+    pub fn is_projected(&self) -> bool {
+        self.projected == self.intents.len()
     }
 }
 
