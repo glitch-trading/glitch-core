@@ -1,11 +1,9 @@
+use glitch_journal::intent_log::IntentLog;
 use glitch_journal::{Binding, Intent, Journal, Market, Outcome, Side};
 use glitch_num::Dec;
-use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const RECORD: usize = 256;
 const WARMUP: usize = 50;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut journal(dir.path(), samples)?,
     );
     report(
-        "fixed record + fdatasync (floor)",
+        "IntentLog::append (preallocated record + fdatasync)",
         &mut log(dir.path(), samples)?,
     );
     Ok(())
@@ -49,21 +47,15 @@ fn journal(dir: &Path, samples: usize) -> Result<Vec<Duration>, Box<dyn std::err
 }
 
 fn log(dir: &Path, samples: usize) -> Result<Vec<Duration>, Box<dyn std::error::Error>> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dir.join("intent.log"))?;
-    let slots = WARMUP + samples;
-    file.write_all(&vec![0; slots * RECORD])?;
-    file.sync_all()?;
+    let binding = Binding::new(Market::Hyperliquid, "latency", "example-account")?;
+    let mut log = IntentLog::create(&dir.join("intent.log"), &binding, (WARMUP + samples) as u64)?;
+    let (price, quantity) = (Dec::parse("100.5")?, Dec::parse("0.01")?);
     let mut timings = Vec::with_capacity(samples);
-    for index in 0..slots {
-        let mut record = [0_u8; RECORD];
-        record[..8].copy_from_slice(&(index as u64).to_le_bytes());
+    for index in 0..WARMUP + samples {
+        let id = format!("latency-{index:08}");
+        let intent = Intent::new(&id, "BTC", Side::Buy, price, quantity, false)?;
         let start = Instant::now();
-        file.seek(SeekFrom::Start((index * RECORD) as u64))?;
-        file.write_all(&record)?;
-        file.sync_data()?;
+        log.append(&intent)?;
         let elapsed = start.elapsed();
         if index >= WARMUP {
             timings.push(elapsed);

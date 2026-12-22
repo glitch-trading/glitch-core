@@ -8,6 +8,7 @@ use std::path::Path;
 pub mod synthetic;
 
 pub mod compound;
+pub mod intent_log;
 
 #[cfg(test)]
 mod tests;
@@ -254,6 +255,12 @@ pub enum Error {
     Unresolved,
     #[error("venue evidence disagrees with expected state")]
     Mismatch,
+    #[error("intent log has a torn or corrupt record")]
+    TornRecord,
+    #[error("intent log is full")]
+    LogFull,
+    #[error("intent log write outcome is uncertain; reopen to rescan")]
+    LogUncertain,
     #[error("opening equity disagrees with the immutable daily opening")]
     DailyOpeningConflict,
     #[error("journal I/O failed")]
