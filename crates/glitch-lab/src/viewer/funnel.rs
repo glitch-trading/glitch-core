@@ -9,6 +9,7 @@ use crate::{
         Idea,
         trials::{Entry, Event, all_entries},
     },
+    promotion::{self, Promotion},
     tearsheet::html_text,
 };
 
@@ -41,6 +42,8 @@ struct JournalIdea<'a> {
     started_n: Option<u32>,
     status: &'static str,
     verdict: Option<&'a Value>,
+    live_eligible: bool,
+    promotion: Option<Promotion>,
 }
 
 struct Group<'a> {
@@ -49,7 +52,10 @@ struct Group<'a> {
     ideas: Vec<JournalIdea<'a>>,
 }
 
-fn groups(entries: &[Entry]) -> Result<Vec<Group<'_>>, serde_json::Error> {
+fn groups<'a>(
+    registry: &Registry,
+    entries: &'a [Entry],
+) -> Result<Vec<Group<'a>>, super::ViewerError> {
     let mut runs = BTreeMap::<_, Vec<_>>::new();
     let mut started = BTreeMap::new();
     let mut verdicts = BTreeMap::new();
@@ -111,8 +117,11 @@ fn groups(entries: &[Entry]) -> Result<Vec<Group<'_>>, serde_json::Error> {
                 (None, Some(_), false) => "Started · verdict missing",
                 (None, None, false) => "Written · pending",
             };
+            let promotion = promotion::for_declaration(registry, digest)?;
             journal.push(JournalIdea {
                 idea,
+                live_eligible: promotion.is_some(),
+                promotion,
                 declaration_sha256: digest,
                 inputs_json: serde_json::to_string_pretty(inputs)?,
                 written_n: *written_n,
@@ -130,23 +139,37 @@ fn groups(entries: &[Entry]) -> Result<Vec<Group<'_>>, serde_json::Error> {
     Ok(groups)
 }
 
-pub(super) fn report(records: &[Record]) -> Result<Value, super::ViewerError> {
+pub(super) fn report(registry: &Registry, records: &[Record]) -> Result<Value, super::ViewerError> {
     let entries = all_entries(records)?;
-    let runs = groups(&entries)?.into_iter().map(|group| {
+    let groups = groups(registry, &entries)?;
+    let live_eligible = any_promoted(&groups);
+    let runs = groups.into_iter().map(|group| {
         let total = group.counts.first().copied().unwrap_or_default();
         let stages = STAGES.into_iter().zip(group.counts).map(|(label, count)| {
             json!({"label": label, "count": count, "percent": format!("{:.2}", log_width(count, total))})
         }).collect::<Vec<_>>();
         json!({"run": group.run, "stages": stages, "ideas": group.ideas})
     }).collect::<Vec<_>>();
-    Ok(json!({"runs": runs, "gate_labels": GATES, "live_eligible": false}))
+    Ok(json!({"runs": runs, "gate_labels": GATES, "live_eligible": live_eligible}))
+}
+
+fn any_promoted(groups: &[Group<'_>]) -> bool {
+    groups
+        .iter()
+        .flat_map(|group| &group.ideas)
+        .any(|idea| idea.live_eligible)
 }
 
 pub fn funnel_html(path: &std::path::Path) -> Result<String, super::ViewerError> {
-    let records = Registry::open_ro(path)?.records(Table::LedgerEntries)?;
+    let registry = Registry::open_ro(path)?;
+    let records = registry.records(Table::LedgerEntries)?;
     let entries = all_entries(&records)?;
-    let mut html = String::from("<p>Paper research · Live eligible: false.</p>");
-    let runs = groups(&entries)?;
+    let runs = groups(&registry, &entries)?;
+    let mut html = String::from(if any_promoted(&runs) {
+        "<p>Live eligible: true for promoted studies below.</p>"
+    } else {
+        "<p>Paper research · Live eligible: false.</p>"
+    });
     if runs.is_empty() {
         html.push_str("<p>No hypotheses journaled in this snapshot.</p>");
     }
@@ -161,6 +184,8 @@ pub fn funnel_html(path: &std::path::Path) -> Result<String, super::ViewerError>
                 started_n: n,
                 status,
                 verdict,
+                live_eligible: _,
+                promotion,
             } = row;
             let gates = verdict.map(|verdict| &verdict["gates"]);
             write!(
@@ -174,6 +199,21 @@ pub fn funnel_html(path: &std::path::Path) -> Result<String, super::ViewerError>
                 html_text(&idea.failure_mode),
                 n.map_or_else(String::new, |n| format!(" · at trial start: {n}"))
             )?;
+            if let Some(record) = promotion {
+                write!(
+                    rows,
+                    "<p><strong>Live eligible: true</strong> · strategy SHA-256 <code>{}</code> · \
+                     instruments {} · max leverage {} · max position notional {} USD · \
+                     max daily loss {} USD · approved by {} at <code>{}</code> (UTC Unix ms)</p>",
+                    html_text(&record.strategy_sha256),
+                    html_text(&record.instruments.join(", ")),
+                    html_text(&record.limits.max_leverage),
+                    html_text(&record.limits.max_position_notional_usd),
+                    html_text(&record.limits.max_daily_loss_usd),
+                    html_text(&record.approved_by),
+                    record.approved_at_ms,
+                )?;
+            }
             if let (Some(model), Some(cutoff)) = (&idea.proposer_model, idea.knowledge_cutoff) {
                 write!(
                     rows,

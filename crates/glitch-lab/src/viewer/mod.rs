@@ -120,6 +120,8 @@ pub enum ViewerError {
     #[error(transparent)]
     Catalog(#[from] crate::CatalogError),
     #[error(transparent)]
+    Promotion(#[from] crate::promotion::Error),
+    #[error(transparent)]
     DatasetRegistry(#[from] crate::catalog::Error),
 }
 
@@ -275,7 +277,7 @@ impl Viewer {
             );
             summaries.push(summary);
         }
-        let funnel = funnel::report(&trial_records)?;
+        let funnel = funnel::report(&registry, &trial_records)?;
         let inspections = registry.records(Table::Inspections)?;
         let comparison_data = comparison_path
             .map(|path| Ok::<_, ViewerError>(Comparison::from_json(&fs::read(path)?)?))

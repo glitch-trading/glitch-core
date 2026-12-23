@@ -708,6 +708,114 @@ fn funnel_api_keeps_nested_failure_and_trial_counts() {
     );
 }
 
+fn journaled_study(status: &str, strategy: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("registry.db");
+    let registry = Registry::open_rw(&db).unwrap();
+    let inputs = json!({"declaration_sha256": HASH, "strategy_sha256": strategy});
+    let inputs_sha256 = glitch_canon::sha256_hex(inputs.to_string().as_bytes());
+    for event in [
+        json!({"event": "idea_written", "idea": {"id": "promoted", "run": "night",
+            "hypothesis":"hypothesis", "rationale":"rationale", "failure_mode":"failure"},
+            "inputs":{"seed":1}, "n_trials_to_date":0}),
+        json!({"event":"gate_started", "n_trials_to_date":1, "ladder_trials":null}),
+        json!({"event":"gated", "verdict":{"status":status, "inputs_sha256":inputs_sha256,
+            "inputs":inputs, "gates":{"look_ahead":{"status":status}}}}),
+    ] {
+        registry
+            .append(
+                Table::LedgerEntries,
+                1,
+                &json!({"declaration_sha256":HASH,"event":event}),
+            )
+            .unwrap();
+    }
+    (dir, db)
+}
+
+fn promotion_request(strategy: &str) -> crate::promotion::Request {
+    crate::promotion::Request {
+        strategy_sha256: strategy.into(),
+        declaration_sha256: HASH.into(),
+        instruments: vec!["BTC".into()],
+        limits: crate::promotion::Limits {
+            max_leverage: "2".into(),
+            max_position_notional_usd: "500".into(),
+            max_daily_loss_usd: "50".into(),
+        },
+        approved_by: "<owner>".into(),
+    }
+}
+
+#[test]
+fn funnel_derives_live_eligibility_from_the_promotion_record() {
+    let strategy = crate::promotion::strategy_sha256(b"strategy source");
+    let (_dir, db) = journaled_study("PASS", &strategy);
+    let funnel = api_json(&Viewer::open(&db, None, None).unwrap(), "funnel");
+    assert_eq!(funnel.pointer("/live_eligible"), Some(&json!(false)));
+    assert_eq!(
+        funnel.pointer("/runs/0/ideas/0/live_eligible"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        funnel.pointer("/runs/0/ideas/0/promotion"),
+        Some(&json!(null))
+    );
+    assert!(
+        funnel_html(&db)
+            .unwrap()
+            .contains("Paper research · Live eligible: false.")
+    );
+
+    let mut registry = Registry::open_rw(&db).unwrap();
+    let record =
+        crate::promotion::promote(&mut registry, 10, promotion_request(&strategy)).unwrap();
+    drop(registry);
+    let funnel = api_json(&Viewer::open(&db, None, None).unwrap(), "funnel");
+    assert_eq!(funnel.pointer("/live_eligible"), Some(&json!(true)));
+    assert_eq!(
+        funnel.pointer("/runs/0/ideas/0/live_eligible"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        funnel.pointer("/runs/0/ideas/0/promotion"),
+        Some(&serde_json::to_value(&record).unwrap())
+    );
+    let html = funnel_html(&db).unwrap();
+    assert!(html.contains("<strong>Live eligible: true</strong>"));
+    assert!(html.contains(&strategy));
+    assert!(html.contains("approved by &lt;owner&gt;"));
+    assert!(!html.contains("Live eligible: false"));
+}
+
+#[test]
+fn funnel_fails_closed_on_a_record_without_a_passing_verdict() {
+    let strategy = crate::promotion::strategy_sha256(b"strategy source");
+    let (_dir, db) = journaled_study("FAIL", &strategy);
+    let registry = Registry::open_rw(&db).unwrap();
+    registry
+        .append(
+            Table::Artifacts,
+            10,
+            &json!({
+                "identity": format!("live_promotion:{strategy}"), "kind": "live_promotion",
+                "strategy_sha256": strategy, "declaration_sha256": HASH,
+                "gate_inputs_sha256": "0".repeat(64), "gates_passed": ["look_ahead"],
+                "instruments": ["BTC"], "limits": {"max_leverage": "2",
+                "max_position_notional_usd": "500", "max_daily_loss_usd": "50"},
+                "approved_by": "owner", "approved_at_ms": 10,
+            }),
+        )
+        .unwrap();
+    drop(registry);
+    for error in [
+        Viewer::open(&db, None, None).err().unwrap().to_string(),
+        funnel_html(&db).unwrap_err().to_string(),
+    ] {
+        assert!(error.contains("no stored PASS gate verdict"), "{error}");
+    }
+}
+
 fn open_fixture(dir: &Path) -> Viewer {
     use crate::test_fixture::{
         COMPARISON, MAKER_COMPETITION, SERIES_ARCHIVE, evaluator_hash, seed,
