@@ -127,6 +127,26 @@ fn shown(result: Result<Dec>) -> Result<String> {
 }
 
 #[test]
+fn expanding_ema_is_ready_after_one_input_and_then_matches_the_mean_seed() {
+    let mut expanding = Ema::new(3, EmaSeed::Expanding).unwrap();
+    let mut mean = Ema::new(3, EmaSeed::Mean).unwrap();
+    assert!(!expanding.ready());
+    assert_eq!(shown(expanding.value()), Err(IndicatorError::NotReady));
+    let expected = ["10", "11", "12", "13.0", "12.50"];
+    for (ts, (input, want)) in (0..).zip(["10", "12", "14", "14", "12"].iter().zip(expected)) {
+        expanding.update(ts, dec(input)).unwrap();
+        mean.update(ts, dec(input)).unwrap();
+        assert!(expanding.ready());
+        assert_eq!(shown(expanding.value()), Ok(want.to_owned()));
+        if ts >= 2 {
+            assert_eq!(shown(mean.value()), Ok(want.to_owned()));
+        } else {
+            assert_eq!(shown(mean.value()), Err(IndicatorError::NotReady));
+        }
+    }
+}
+
+#[test]
 fn reading_before_warmup_is_rejected() {
     let mut ema = Ema::new(3, EmaSeed::Mean).unwrap();
     let mut first = Ema::new(3, EmaSeed::First).unwrap();
@@ -134,7 +154,8 @@ fn reading_before_warmup_is_rejected() {
     let mut atr = Atr::new(2).unwrap();
     let mut zscore = RollingZScore::new(2).unwrap();
     let mut vwap = SessionVwap::new(DAY_MS).unwrap();
-    assert_eq!(shown(ema.warmup_value()), Err(IndicatorError::NotReady));
+    assert!(!ema.ready());
+    assert_eq!(shown(ema.value()), Err(IndicatorError::NotReady));
     for ts in 0..2 {
         ema.update(ts, dec("10")).unwrap();
         first.update(ts, dec("10")).unwrap();
@@ -143,7 +164,6 @@ fn reading_before_warmup_is_rejected() {
         assert_eq!(shown(first.value()), Err(IndicatorError::NotReady));
         assert_eq!(shown(rsi.value()), Err(IndicatorError::NotReady));
     }
-    assert_eq!(shown(ema.warmup_value()), Ok("10".to_owned()));
     atr.update(0, dec("11"), dec("9"), dec("10")).unwrap();
     zscore.update(0, dec("10")).unwrap();
     assert_eq!(shown(atr.value()), Err(IndicatorError::NotReady));

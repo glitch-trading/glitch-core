@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt,
+};
 
 use glitch_journal::Journal;
 use glitch_num::Dec;
@@ -102,10 +105,17 @@ pub fn parse_fills(body: &[u8]) -> Result<Vec<Fill>, FillWatchError> {
         })
         .collect()
 }
+pub const CHECKED_FILL_CAPACITY: usize = 4_096;
+
+type FillKey = (u64, u64);
+
 pub struct FillWatch {
     since_ms: i64,
     grace_ms: i64,
-    seen: BTreeMap<(u64, u64), Fill>,
+    seen: BTreeMap<FillKey, Fill>,
+    checked: BTreeMap<FillKey, Fill>,
+    checked_order: VecDeque<FillKey>,
+    unverified_replays: u64,
 }
 
 impl FillWatch {
@@ -117,24 +127,31 @@ impl FillWatch {
             since_ms: journal.fill_watermark()?.unwrap_or(start_ms),
             grace_ms,
             seen: BTreeMap::new(),
+            checked: BTreeMap::new(),
+            checked_order: VecDeque::new(),
+            unverified_replays: 0,
         })
     }
     pub fn since_ms(&self) -> i64 {
         self.since_ms
     }
+    pub fn unverified_replays(&self) -> u64 {
+        self.unverified_replays
+    }
     pub fn record(&mut self, journal: &mut Journal, fill: Fill) -> Result<(), FillWatchError> {
         require_running(journal)?;
-        // keep: Fills before the watermark were checked; callers record the subscription replay to cover downtime.
-        if fill.time_ms < self.since_ms {
-            return Ok(());
-        }
         let key = (fill.trade_id, fill.order_id);
-        match self.seen.get(&key) {
+        match self.seen.get(&key).or_else(|| self.checked.get(&key)) {
             Some(known) if !known.same_as(&fill) => halt(
                 journal,
                 "account stream repeated a fill with different details",
             ),
             Some(_) => Ok(()),
+            // keep: Callers record the subscription replay to cover downtime; fills before the watermark were checked.
+            None if fill.time_ms < self.since_ms => {
+                self.unverified_replays = self.unverified_replays.saturating_add(1);
+                Ok(())
+            }
             None => {
                 self.seen.insert(key, fill);
                 Ok(())
@@ -177,7 +194,20 @@ impl FillWatch {
             return halt(journal, "account stream fill is missing from venue fills");
         }
         journal.advance_fill_watermark(cutoff)?;
-        self.seen.retain(|_, fill| fill.time_ms >= cutoff);
+        let (mut confirmed, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.seen)
+            .into_iter()
+            .partition(|(_, fill)| fill.time_ms < cutoff);
+        self.seen = pending.into_iter().collect();
+        confirmed.sort_by_key(|(_, fill)| fill.time_ms);
+        for (key, fill) in confirmed {
+            self.checked_order.push_back(key);
+            self.checked.insert(key, fill);
+        }
+        while self.checked_order.len() > CHECKED_FILL_CAPACITY {
+            if let Some(oldest) = self.checked_order.pop_front() {
+                self.checked.remove(&oldest);
+            }
+        }
         self.since_ms = cutoff;
         Ok(())
     }

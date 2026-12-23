@@ -32,7 +32,7 @@ impl PitFeed for Feed {
     }
 
     fn next_open_ms(&self, instrument: &str, decision_ms: u64) -> Option<u64> {
-        (instrument == "BTC" && decision_ms == 11).then_some(61)
+        (instrument == "BTC" && (11..61).contains(&decision_ms)).then_some(61)
     }
 }
 
@@ -201,6 +201,8 @@ fn valid_engine_repeats_and_round_trips_exact_decimal_strings() {
 }
 
 struct Candle {
+    engine: &'static str,
+    source: FillSource,
     open_ms: u64,
     funding: Dec,
 }
@@ -210,14 +212,23 @@ impl Engine for Candle {
     type Pipeline = ();
 
     fn engine_id(&self) -> &'static str {
-        CANDLE_PERP_V1
+        self.engine
     }
 
     fn evaluate(&self, _: &EngineSpec, _: &Feed, _: &()) -> Result<RunLedger, EngineError> {
-        let time = EventTime {
-            source_ms: 11,
-            effective_ms: self.open_ms,
-            ..WHEN
+        let time = if self.source == FillSource::Liquidation {
+            EventTime {
+                source_ms: self.open_ms,
+                received_ms: self.open_ms,
+                decision_ms: self.open_ms,
+                effective_ms: self.open_ms,
+            }
+        } else {
+            EventTime {
+                source_ms: 11,
+                effective_ms: self.open_ms,
+                ..WHEN
+            }
         };
         Ok(RunLedger {
             equity: vec![
@@ -246,7 +257,7 @@ impl Engine for Candle {
                     fee: dec("0.10"),
                     pnl: dec("1.00"),
                     liquidity: Liquidity::Taker,
-                    source: FillSource::CandleOpen,
+                    source: self.source,
                     depth_id: None,
                     regime_tag: None,
                 }),
@@ -256,16 +267,22 @@ impl Engine for Candle {
     }
 }
 
-#[test]
-fn candle_requires_a_covered_open_and_honors_funding_policy() {
+fn candle_spec(engine: &str) -> EngineSpec {
     let mut spec = spec();
-    spec.engine = CANDLE_PERP_V1.into();
+    spec.engine = engine.into();
     spec.costs.fee_bps_taker = Some(dec("10"));
     spec.costs.taker_delay_ms = 0;
     spec.costs.regime_tag = None;
     spec.terminal_policy = TerminalPolicy::LastCoveredOpenAfterBoundaryFundingNoNewEntry;
+    spec
+}
 
+#[test]
+fn candle_requires_a_covered_open_and_honors_funding_policy() {
+    let mut spec = candle_spec(CANDLE_PERP_V1);
     let mut candle = Candle {
+        engine: CANDLE_PERP_V1,
+        source: FillSource::CandleOpen,
         open_ms: 61,
         funding: dec("-0.02"),
     };
@@ -288,4 +305,44 @@ fn candle_requires_a_covered_open_and_honors_funding_policy() {
             "candle fill is outside the covered next open"
         ))
     ));
+}
+
+#[test]
+fn liquidation_fills_belong_to_the_leveraged_candle_engine_at_a_covered_bar() {
+    let spec = candle_spec(CANDLE_PERP_LEVERAGED_V1);
+    let mut candle = Candle {
+        engine: CANDLE_PERP_LEVERAGED_V1,
+        source: FillSource::Liquidation,
+        open_ms: 61,
+        funding: dec("-0.02"),
+    };
+    let report = check_conformance(&candle, &spec, || (Feed, ())).unwrap();
+    assert_eq!(
+        report.reconciliation().ledger_change.to_canonical_string(),
+        "0.92"
+    );
+
+    candle.open_ms = 60;
+    assert!(matches!(
+        run(&candle, &spec, &Feed, &()),
+        Err(EngineError::Invalid(
+            "liquidation fill is outside a covered bar"
+        ))
+    ));
+
+    candle.open_ms = 61;
+    candle.engine = CANDLE_PERP_V1;
+    assert!(matches!(
+        run(&candle, &candle_spec(CANDLE_PERP_V1), &Feed, &()),
+        Err(EngineError::Invalid(
+            "invalid fill source, liquidity or depth reference"
+        ))
+    ));
+
+    candle.engine = CANDLE_PERP_LEVERAGED_V1;
+    candle.source = FillSource::CandleOpen;
+    assert!(
+        run(&candle, &spec, &Feed, &()).is_ok(),
+        "the leveraged engine still reports ordinary next-open fills"
+    );
 }

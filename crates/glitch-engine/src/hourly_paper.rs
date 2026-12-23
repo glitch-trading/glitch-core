@@ -6,7 +6,7 @@ const SCALE: i32 = -24;
 const ROUND: RoundingMode = RoundingMode::HalfEven;
 mod adapter;
 mod margin;
-pub use adapter::{CandleEngine, CandleFeed, CandlePipeline};
+pub use adapter::{CandleEngine, CandleFeed, CandlePipeline, LeveragedCandleEngine};
 pub use margin::{MarginMode, MarginSpec, MarginTier};
 
 pub const ENGINE_ID: &str = "hourly-paper-v1";

@@ -29,6 +29,7 @@ fn snapshot(at: i64, equity: &str) -> AccountSnapshot {
         positions: BTreeMap::new(),
         orders: Vec::new(),
         marks: BTreeMap::new(),
+        margins: BTreeMap::new(),
         daily_pnl: None,
         opening_equity: None,
     }

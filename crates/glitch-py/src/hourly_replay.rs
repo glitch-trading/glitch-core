@@ -256,15 +256,27 @@ fn parse_margin(text: &str) -> PyResult<MarginSpec> {
     let tiers = declaration
         .tiers
         .iter()
-        .map(|tier| {
+        .enumerate()
+        .map(|(index, tier)| {
             Ok(MarginTier {
-                lower_bound: decimal(&tier.lower_bound)?,
+                lower_bound: margin_decimal(
+                    &format!("tiers[{index}].lower_bound"),
+                    &tier.lower_bound,
+                )?,
                 max_leverage: tier.max_leverage,
             })
         })
         .collect::<PyResult<Vec<_>>>()?;
-    MarginSpec::hyperliquid(mode, &tiers, decimal(&declaration.liquidation_fee_bps)?)
+    let liquidation_fee_bps =
+        margin_decimal("liquidation_fee_bps", &declaration.liquidation_fee_bps)?;
+    MarginSpec::hyperliquid(mode, &tiers, liquidation_fee_bps)
         .map_err(|error| PyValueError::new_err(format!("invalid margin declaration: {error}")))
+}
+
+fn margin_decimal(field: &str, text: &str) -> PyResult<Dec> {
+    Dec::parse(text).map_err(|error| {
+        PyValueError::new_err(format!("invalid margin declaration: {field}: {error}"))
+    })
 }
 
 fn decimal(text: &str) -> PyResult<Dec> {

@@ -6,6 +6,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const RECORD_BYTES: usize = 256;
+pub const MAX_CAPACITY: u64 = 1 << 20;
 const HEADER_MAGIC: &[u8; 4] = b"GJIL";
 const RECORD_MAGIC: &[u8; 4] = b"GJIR";
 const VERSION: u32 = 1;
@@ -13,15 +14,17 @@ const BODY: usize = RECORD_BYTES - 4;
 
 pub struct IntentLog {
     file: File,
+    binding: Binding,
     capacity: u64,
     intents: Vec<Intent>,
     ids: HashSet<String>,
+    projected: usize,
     uncertain: bool,
 }
 
 impl IntentLog {
     pub fn create(path: &Path, binding: &Binding, capacity: u64) -> Result<Self, Error> {
-        if capacity == 0 {
+        if capacity == 0 || capacity > MAX_CAPACITY {
             return Err(Error::InvalidInput);
         }
         let mut header = Writer::new(HEADER_MAGIC);
@@ -45,14 +48,18 @@ impl IntentLog {
         out.flush()?;
         drop(out);
         file.sync_all()?;
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
-        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()?;
         Ok(Self {
             file,
+            binding: binding.clone(),
             capacity,
             intents: Vec::new(),
             ids: HashSet::new(),
+            projected: 0,
             uncertain: false,
         })
     }
@@ -105,9 +112,11 @@ impl IntentLog {
         }
         Ok(Self {
             file,
+            binding: binding.clone(),
             capacity,
             intents,
             ids,
+            projected: 0,
             uncertain: false,
         })
     }
@@ -147,6 +156,22 @@ impl IntentLog {
 
     pub fn intents(&self) -> &[Intent] {
         &self.intents
+    }
+
+    pub fn contains(&self, client_id: &str) -> bool {
+        self.ids.contains(client_id)
+    }
+
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    pub(crate) fn mark_projected(&mut self) {
+        self.projected = self.intents.len();
+    }
+
+    pub fn is_projected(&self) -> bool {
+        self.projected == self.intents.len()
     }
 }
 
@@ -277,6 +302,43 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::expect_used,
+        reason = "test failures should identify their assertion"
+    )]
+
+    use super::IntentLog;
+    use crate::{Binding, Error, Intent, Market, Side};
+    use glitch_num::Dec;
+    use std::fs::File;
+
+    fn order(id: &str) -> Intent {
+        let price = Dec::parse("100.01").expect("price");
+        let quantity = Dec::parse("0.001").expect("quantity");
+        Intent::new(id, "BTC", Side::Buy, price, quantity, false).expect("test intent")
+    }
+
+    #[test]
+    fn failed_write_blocks_appends_until_reopen() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("intent.log");
+        let binding = Binding::new(Market::Hyperliquid, "testnet", "dedicated account")?;
+        let mut log = IntentLog::create(&path, &binding, 4)?;
+        log.append(&order("client-1"))?;
+        log.file = File::open(&path)?;
+        assert!(matches!(log.append(&order("client-2")), Err(Error::Io(_))));
+        for id in ["client-2", "client-3"] {
+            assert!(matches!(log.append(&order(id)), Err(Error::LogUncertain)));
+        }
+        assert_eq!(log.intents().len(), 1);
+        drop(log);
+        let mut log = IntentLog::open(&path, &binding)?;
+        log.append(&order("client-2"))?;
+        let ids: Vec<_> = log.intents().iter().map(Intent::client_id).collect();
+        assert_eq!(ids, ["client-1", "client-2"]);
+        Ok(())
+    }
+
     #[test]
     fn crc32_matches_the_standard_check_value() {
         assert_eq!(super::crc32(b"123456789"), 0xCBF4_3926);

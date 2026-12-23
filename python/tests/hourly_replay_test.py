@@ -288,6 +288,18 @@ def test_margin_declarations_reject_malformed_input(declaration: dict[str, objec
         leveraged_replay("1", ("100", "101", "99", "100"), json.dumps(declaration))
 
 
+@pytest.mark.parametrize(
+    ("declaration", "field"),
+    [
+        ({**margin(), "liquidation_fee_bps": "NaN"}, "liquidation_fee_bps"),
+        ({**margin(), "tiers": [{"lower_bound": "x", "max_leverage": 10}]}, r"tiers\[0\]\.lower_bound"),
+    ],
+)
+def test_bad_margin_decimals_name_the_field(declaration: dict[str, object], field: str) -> None:
+    with pytest.raises(ValueError, match=rf"^invalid margin declaration: {field}: "):
+        leveraged_replay("1", ("100", "101", "99", "100"), json.dumps(declaration))
+
+
 @pytest.mark.parametrize("models", [paper_models(), {"exit_limits": {"stop_loss_pct": "2", "take_profit_pct": "3"}}])
 def test_margin_cannot_be_combined_with_paper_models_or_exit_limits(models: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="cannot be combined"):

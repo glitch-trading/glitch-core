@@ -5,6 +5,7 @@ use glitch_num::{Dec, NumError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub const CANDLE_PERP_V1: &str = "candle_perp_v1";
+pub const CANDLE_PERP_LEVERAGED_V1: &str = "candle_perp_leveraged_v1";
 pub const BINARY_BOOK_V1: &str = "binary_book_v1";
 pub const TICK_REPLAY_V1: &str = "tick_replay_v1";
 
@@ -77,6 +78,7 @@ pub enum Liquidity {
 #[serde(rename_all = "snake_case")]
 pub enum FillSource {
     CandleOpen,
+    Liquidation,
     BookWalk,
     QueueTrade,
     Settlement,
@@ -380,7 +382,7 @@ fn validate_spec(spec: &EngineSpec) -> Result<(), EngineError> {
     let costs = &spec.costs;
     if !matches!(
         spec.engine.as_str(),
-        CANDLE_PERP_V1 | BINARY_BOOK_V1 | TICK_REPLAY_V1
+        CANDLE_PERP_V1 | CANDLE_PERP_LEVERAGED_V1 | BINARY_BOOK_V1 | TICK_REPLAY_V1
     ) || spec.seed.is_some_and(|seed| seed > MAX_JSON_INTEGER)
         || costs.taker_delay_ms > MAX_JSON_INTEGER
         || spec.reconciliation_tolerance.compare(&zero).is_lt()
@@ -396,7 +398,7 @@ fn validate_spec(spec: &EngineSpec) -> Result<(), EngineError> {
         return Err(EngineError::Invalid("invalid engine spec"));
     }
     match spec.engine.as_str() {
-        CANDLE_PERP_V1
+        CANDLE_PERP_V1 | CANDLE_PERP_LEVERAGED_V1
             if costs.fee_bps_taker.is_none()
                 || costs.taker_delay_ms != 0
                 || !matches!(
@@ -553,8 +555,9 @@ fn validate_fill(spec: &EngineSpec, fill: &Fill, zero: &Dec) -> Result<(), Engin
     {
         return Err(EngineError::Invalid("invalid fill amount"));
     }
+    let candle = is_candle(spec);
     match (fill.source, fill.liquidity, &fill.depth_id) {
-        (FillSource::BookWalk, Liquidity::Taker, Some(_)) if spec.engine != CANDLE_PERP_V1 => {
+        (FillSource::BookWalk, Liquidity::Taker, Some(_)) if !candle => {
             let deadline = fill.time.decision_ms.checked_add(spec.costs.taker_delay_ms);
             let delayed = if spec.engine == TICK_REPLAY_V1 {
                 deadline.is_some_and(|deadline| fill.time.effective_ms <= deadline)
@@ -567,7 +570,9 @@ fn validate_fill(spec: &EngineSpec, fill: &Fill, zero: &Dec) -> Result<(), Engin
                 ));
             }
         }
-        (FillSource::CandleOpen, Liquidity::Taker, None) if spec.engine == CANDLE_PERP_V1 => {}
+        (FillSource::CandleOpen, Liquidity::Taker, None) if candle => {}
+        (FillSource::Liquidation, Liquidity::Taker, None)
+            if spec.engine == CANDLE_PERP_LEVERAGED_V1 => {}
         (FillSource::QueueTrade, Liquidity::Maker, Some(_)) if spec.engine == TICK_REPLAY_V1 => {}
         (FillSource::Settlement, Liquidity::Settlement, None)
             if spec.engine == BINARY_BOOK_V1 && fill.pnl.compare(zero).is_eq() => {}
@@ -578,6 +583,13 @@ fn validate_fill(spec: &EngineSpec, fill: &Fill, zero: &Dec) -> Result<(), Engin
         }
     }
     Ok(())
+}
+
+fn is_candle(spec: &EngineSpec) -> bool {
+    matches!(
+        spec.engine.as_str(),
+        CANDLE_PERP_V1 | CANDLE_PERP_LEVERAGED_V1
+    )
 }
 
 fn validate_depth(
@@ -596,6 +608,19 @@ fn validate_depth(
         {
             return Err(EngineError::Invalid(
                 "candle fill is outside the covered next open",
+            ));
+        }
+        if fill.source == FillSource::Liquidation
+            && (fill.time.source_ms != fill.time.effective_ms
+                || fill
+                    .time
+                    .effective_ms
+                    .checked_sub(1)
+                    .and_then(|before| feed.next_open_ms(&fill.instrument, before))
+                    != Some(fill.time.effective_ms))
+        {
+            return Err(EngineError::Invalid(
+                "liquidation fill is outside a covered bar",
             ));
         }
         let Some(id) = fill.depth_id.as_deref() else {

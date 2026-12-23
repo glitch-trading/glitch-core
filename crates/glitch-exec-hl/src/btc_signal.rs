@@ -117,7 +117,7 @@ fn momentum(candles: &[Candle]) -> Vec<Signal> {
 }
 
 fn ema_vwap(candles: &[Candle]) -> Result<Vec<Signal>> {
-    let mut ema = Ema::new(3, EmaSeed::Mean)?;
+    let mut ema = Ema::new(3, EmaSeed::Expanding)?;
     let mut vwap = SessionVwap::new(DAY_MS)?;
     let mut previous = Direction::Flat;
     candles
@@ -132,7 +132,7 @@ fn ema_vwap(candles: &[Candle]) -> Result<Vec<Signal>> {
                 candle.close,
                 candle.volume,
             )?;
-            let average = ema.warmup_value()?;
+            let average = ema.value()?;
             let direction: Direction = vwap.compare(average)?.into();
             let entry = if index >= 3 && direction != previous {
                 direction
