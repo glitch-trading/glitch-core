@@ -4,11 +4,14 @@ use super::{
     Bar, Config, Error, Execution, Funding, HOUR, MarginSpec, PaperModels, simulate_recorded,
 };
 use crate::contract::{
-    CANDLE_PERP_V1, Depth, Engine, EngineError, EngineSpec, EquityPoint, Event, EventTime, Fill,
-    FillSource, FundingEvent, FundingPolicy, Liquidity, PitFeed, RunLedger, Side, TerminalPolicy,
+    CANDLE_PERP_LEVERAGED_V1, CANDLE_PERP_V1, Depth, Engine, EngineError, EngineSpec, EquityPoint,
+    Event, EventTime, Fill, FillSource, FundingEvent, FundingPolicy, Liquidity, PitFeed, RunLedger,
+    Side, TerminalPolicy,
 };
 
 pub struct CandleEngine;
+
+pub struct LeveragedCandleEngine(pub MarginSpec);
 
 pub struct CandleFeed {
     instrument: String,
@@ -66,6 +69,24 @@ impl Engine for CandleEngine {
     }
 }
 
+impl Engine for LeveragedCandleEngine {
+    type Feed = CandleFeed;
+    type Pipeline = CandlePipeline;
+
+    fn engine_id(&self) -> &'static str {
+        CANDLE_PERP_LEVERAGED_V1
+    }
+
+    fn evaluate(
+        &self,
+        spec: &EngineSpec,
+        feed: &CandleFeed,
+        pipeline: &CandlePipeline,
+    ) -> Result<RunLedger, EngineError> {
+        evaluate(spec, feed, pipeline, Some(&self.0))
+    }
+}
+
 fn evaluate(
     spec: &EngineSpec,
     feed: &CandleFeed,
@@ -110,7 +131,11 @@ fn evaluate(
             let regime_tag = spec.costs.regime_tag.clone();
             events.push(match execution {
                 Execution::Fill(fill, pnl) => Event::Fill(Fill {
-                    time: event_time(fill.time_ms - 1, fill.time_ms),
+                    time: if fill.liquidation {
+                        event_time(fill.time_ms, fill.time_ms)
+                    } else {
+                        event_time(fill.time_ms - 1, fill.time_ms)
+                    },
                     instrument,
                     side: if fill.direction > 0 {
                         Side::Buy
@@ -122,7 +147,11 @@ fn evaluate(
                     fee: fill.fee,
                     pnl,
                     liquidity: Liquidity::Taker,
-                    source: FillSource::CandleOpen,
+                    source: if fill.liquidation {
+                        FillSource::Liquidation
+                    } else {
+                        FillSource::CandleOpen
+                    },
                     depth_id: None,
                     regime_tag,
                 }),
@@ -173,32 +202,12 @@ fn event_time(decision_ms: u64, effective_ms: u64) -> EventTime {
 mod tests {
     use glitch_num::Dec;
 
-    use super::{Bar, CandleFeed, CandlePipeline, Error, HOUR, MarginSpec, RunLedger, evaluate};
+    use super::{Bar, CandleFeed, CandlePipeline, Error, HOUR, LeveragedCandleEngine, MarginSpec};
     use crate::contract::{
-        CANDLE_PERP_V1, CostModel, Engine, EngineError, EngineSpec, Event, FundingPolicy, Side,
+        CANDLE_PERP_LEVERAGED_V1, CostModel, EngineSpec, Event, FillSource, FundingPolicy, Side,
         TerminalPolicy, check_conformance,
     };
     use crate::hourly_paper::{MarginMode, MarginTier};
-
-    struct LeveragedCandleEngine(MarginSpec);
-
-    impl Engine for LeveragedCandleEngine {
-        type Feed = CandleFeed;
-        type Pipeline = CandlePipeline;
-
-        fn engine_id(&self) -> &'static str {
-            CANDLE_PERP_V1
-        }
-
-        fn evaluate(
-            &self,
-            spec: &EngineSpec,
-            feed: &CandleFeed,
-            pipeline: &CandlePipeline,
-        ) -> Result<RunLedger, EngineError> {
-            evaluate(spec, feed, pipeline, Some(&self.0))
-        }
-    }
 
     fn dec(text: &str) -> Result<Dec, Error> {
         Ok(Dec::parse(text)?)
@@ -244,7 +253,7 @@ mod tests {
             )
         };
         let spec = EngineSpec {
-            engine: CANDLE_PERP_V1.into(),
+            engine: CANDLE_PERP_LEVERAGED_V1.into(),
             costs: CostModel {
                 fee_bps_taker: Some(dec("10")?),
                 slippage_bps: dec("0")?,
@@ -261,10 +270,18 @@ mod tests {
         else {
             return Err("expected entry and liquidation fills".into());
         };
-        assert_eq!((entry.side, entry.time.effective_ms), (Side::Buy, HOUR));
         assert_eq!(
-            (liquidation.side, liquidation.time.effective_ms),
-            (Side::Sell, 2 * HOUR)
+            (entry.side, entry.source, entry.time.effective_ms),
+            (Side::Buy, FillSource::CandleOpen, HOUR)
+        );
+        assert_eq!(
+            (
+                liquidation.side,
+                liquidation.source,
+                liquidation.time.decision_ms,
+                liquidation.time.effective_ms
+            ),
+            (Side::Sell, FillSource::Liquidation, 2 * HOUR, 2 * HOUR)
         );
         assert!(liquidation.quantity.compare(&dec("9.99")?).is_eq());
         assert!(

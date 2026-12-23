@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use glitch_engine::contract::{CANDLE_PERP_V1, EngineResult, Event, FillSource};
+use glitch_engine::contract::{
+    CANDLE_PERP_LEVERAGED_V1, CANDLE_PERP_V1, EngineResult, Event, FillSource,
+};
 use glitch_num::{
     Dec, NumError, RoundingMode,
     py_context::{PyContext, Traps},
@@ -283,7 +285,10 @@ fn pnl(result: &EngineResult, unit: &str) -> Result<Vec<Metric>, NumError> {
 }
 
 fn drawdown(result: &EngineResult) -> Result<Metric, NumError> {
-    if result.spec().engine != CANDLE_PERP_V1 {
+    if !matches!(
+        result.spec().engine.as_str(),
+        CANDLE_PERP_V1 | CANDLE_PERP_LEVERAGED_V1
+    ) {
         return Ok(unavailable("max_drawdown", "ratio"));
     }
     let zero = Dec::parse("0")?;
