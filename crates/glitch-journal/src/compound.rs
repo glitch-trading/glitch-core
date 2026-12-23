@@ -1,4 +1,4 @@
-use super::{Binding, Dec, Error, Intent, Journal, Side, require_running};
+use super::{Binding, Dec, Error, Intent, Journal, Side, refuse_bound_log, require_running};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
@@ -150,6 +150,7 @@ impl Journal {
         }
         let tx = self.db.transaction()?;
         require_running(&tx)?;
+        refuse_bound_log(&tx)?;
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM intents WHERE client_id=?1)",
             [order.client_id()],
