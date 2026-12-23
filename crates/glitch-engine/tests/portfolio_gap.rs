@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
 use glitch_engine::portfolio::{
@@ -123,7 +124,9 @@ fn resting(
     quantity: &str,
     trigger: &str,
 ) -> RestingStop {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     RestingStop {
+        venue_order_id: NEXT.fetch_add(1, Ordering::Relaxed).to_string(),
         instrument: id,
         strategy: strategy.into(),
         group: group.into(),
@@ -140,8 +143,9 @@ fn stop_pool() -> Vec<RestingStop> {
         for strategy in ["first", "second"] {
             for group in ["group", "tight"] {
                 for quantity in ["-1000000", "1000000"] {
-                    let order = resting(id.clone(), strategy, group, quantity, "1");
-                    pool.extend(std::iter::repeat_n(order, 4));
+                    for _ in 0..4 {
+                        pool.push(resting(id.clone(), strategy, group, quantity, "1"));
+                    }
                 }
             }
         }
@@ -560,6 +564,40 @@ fn a_declared_stop_without_a_matching_resting_stop_is_rejected_before_any_gap_ho
     invalid.resting_stops = vec![resting(perp(), "first", "group", "6000", "0")];
     let invalid = plain_book("unbound-invalid", "100000", vec![], vec![]).with_gap_budget(invalid);
     assert!(matches!(invalid, Err(Rejection::InvalidPolicy)));
+}
+
+// keep: A snapshot that repeats one venue order cannot let it cover two positions; a blank id is rejected too.
+#[test]
+fn resting_stops_need_a_unique_venue_order_id() {
+    let position = vec![
+        on(perp(), "first", "4000").exposure,
+        on(perp(), "first", "4000").exposure,
+    ];
+    let order = resting(perp(), "first", "group", "-4000", "0.98");
+    let mut blank = order.clone();
+    blank.venue_order_id = " ".into();
+    let mut padded = order.clone();
+    padded.venue_order_id = format!(" {} ", order.venue_order_id);
+    for (index, resting_stops) in [
+        vec![order.clone(), order.clone()],
+        vec![order.clone(), padded],
+        vec![blank],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut policy = policy(Some(14), stops(STOP).repeat(2));
+        policy.resting_stops = resting_stops;
+        let account = format!("duplicate-stop-{index}");
+        let result =
+            plain_book(&account, "100000", position.clone(), vec![]).with_gap_budget(policy);
+        assert!(matches!(result, Err(Rejection::InvalidPolicy)));
+    }
+    let mut distinct = policy(Some(14), stops(STOP).repeat(2));
+    distinct.resting_stops = vec![order, resting(perp(), "first", "group", "-4000", "0.98")];
+    plain_book("distinct-stop", "100000", position, vec![])
+        .with_gap_budget(distinct)
+        .unwrap();
 }
 
 // keep: A trigger on the profit side is a take-profit, so it cannot cover the declared stop.
