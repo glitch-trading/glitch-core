@@ -891,7 +891,9 @@ mod tests {
     fn stop_nearer_the_open_than_liquidation_fires_first() -> Result<(), Error> {
         for mode in [MarginMode::Cross, MarginMode::Isolated] {
             let replay = unguarded(["100", "101", "90", "95"], 1, mode, "5", None)?;
-            let exit = &replay.fills[1];
+            let [_, exit] = replay.fills.as_slice() else {
+                return Err(Error::InvalidInput);
+            };
             assert_eq!(exit.exit, Some(LimitExit::StopLoss));
             assert!(!exit.liquidation);
             assert!(exit.price.compare(&dec("95")?).is_eq());
@@ -907,7 +909,9 @@ mod tests {
             (MarginMode::Isolated, "91.139240506329113924050633"),
         ] {
             let replay = unguarded(["100", "103", "90", "95"], 1, mode, "10", Some("2"))?;
-            let exit = &replay.fills[1];
+            let [_, exit] = replay.fills.as_slice() else {
+                return Err(Error::InvalidInput);
+            };
             assert!(exit.liquidation, "{mode:?}");
             assert_eq!(exit.exit, None);
             assert!(
@@ -930,7 +934,9 @@ mod tests {
             "10",
             None,
         )?;
-        let exit = &replay.fills[1];
+        let [_, exit] = replay.fills.as_slice() else {
+            return Err(Error::InvalidInput);
+        };
         assert!(exit.liquidation);
         assert!(exit.price.compare(&dec("110")?).is_lt());
         let stopped = unguarded(
@@ -940,7 +946,10 @@ mod tests {
             "5",
             None,
         )?;
-        assert_eq!(stopped.fills[1].exit, Some(LimitExit::StopLoss));
+        assert_eq!(
+            stopped.fills.get(1).and_then(|fill| fill.exit),
+            Some(LimitExit::StopLoss)
+        );
         assert!(stopped.liquidations.is_empty());
         Ok(())
     }
