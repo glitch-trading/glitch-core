@@ -714,13 +714,18 @@ fn journaled_study(status: &str, strategy: &str) -> (tempfile::TempDir, std::pat
     let registry = Registry::open_rw(&db).unwrap();
     let inputs = json!({"declaration_sha256": HASH, "strategy_sha256": strategy});
     let inputs_sha256 = glitch_canon::sha256_hex(inputs.to_string().as_bytes());
+    let gates = json!({
+        "sample_size": {"value": 120, "status": status}, "costs": {"status": status},
+        "unseen_data": {"status": status}, "walk_forward": {"status": status},
+        "look_ahead": {"status": status},
+    });
     for event in [
         json!({"event": "idea_written", "idea": {"id": "promoted", "run": "night",
             "hypothesis":"hypothesis", "rationale":"rationale", "failure_mode":"failure"},
             "inputs":{"seed":1}, "n_trials_to_date":0}),
         json!({"event":"gate_started", "n_trials_to_date":1, "ladder_trials":null}),
         json!({"event":"gated", "verdict":{"status":status, "inputs_sha256":inputs_sha256,
-            "inputs":inputs, "gates":{"look_ahead":{"status":status}}}}),
+            "inputs":inputs, "gates":gates}}),
     ] {
         registry
             .append(
@@ -773,6 +778,10 @@ fn funnel_derives_live_eligibility_from_the_promotion_record() {
     drop(registry);
     let funnel = api_json(&Viewer::open(&db, None, None).unwrap(), "funnel");
     assert_eq!(funnel.pointer("/live_eligible"), Some(&json!(true)));
+    assert_eq!(
+        funnel.pointer("/runs/0/ideas/0/status"),
+        Some(&json!("Passed"))
+    );
     assert_eq!(
         funnel.pointer("/runs/0/ideas/0/live_eligible"),
         Some(&json!(true))
