@@ -476,6 +476,42 @@ fn malformed_revocation_row_fails_closed() {
     assert!(promotion::live_eligible(&registry, &digest).is_err());
 }
 
+fn require_with_revocation(change: impl FnOnce(&mut Value)) -> Error {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+    promotion::promote(&mut registry, 10, request(SOURCE), &bounds()).unwrap();
+    let digest = promotion::strategy_sha256(SOURCE);
+    let mut revocation = json!({
+        "identity": format!("revoked:live_promotion:{digest}"), "kind": "live_promotion_revocation",
+        "strategy_sha256": digest, "reason": "typo", "revoked_by": "owner", "revoked_at_ms": 11,
+    });
+    change(&mut revocation);
+    registry.append(Table::Artifacts, 11, &revocation).unwrap();
+    assert!(promotion::live_eligible(&registry, &digest).is_err());
+    promotion::require(&registry, SOURCE).unwrap_err()
+}
+
+#[test]
+fn revocation_naming_a_different_strategy_fails_closed() {
+    let error = require_with_revocation(|revocation| {
+        revocation["strategy_sha256"] = promotion::strategy_sha256(OTHER).into();
+    });
+    assert!(matches!(
+        error,
+        Error::Invalid("revocation names a different strategy")
+    ));
+}
+
+#[test]
+fn revocation_with_a_different_kind_fails_closed() {
+    let error = require_with_revocation(|revocation| revocation["kind"] = "live_promotion".into());
+    assert!(matches!(
+        error,
+        Error::Invalid("expected a revocation with a reason, revoker and time")
+    ));
+}
+
 #[test]
 fn promotion_above_venue_or_operator_bounds_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
@@ -623,4 +659,38 @@ fn revoke_and_promote_commands_use_the_limits_file() {
     )
     .unwrap_err();
     assert!(error.to_string().starts_with("Usage:"), "{error}");
+}
+
+#[test]
+fn revoked_promotion_makes_the_study_report_not_eligible() {
+    let (dir, mut registry, study) = declared_study("PASS");
+    let record = promotion::promote(
+        &mut registry,
+        10,
+        Request {
+            declaration_sha256: study.clone(),
+            ..request(SOURCE)
+        },
+        &bounds(),
+    )
+    .unwrap();
+    assert_eq!(
+        promotion::for_declaration(&registry, &study).unwrap(),
+        Some(record)
+    );
+    promotion::revoke(
+        &mut registry,
+        11,
+        &promotion::strategy_sha256(SOURCE),
+        "owner".into(),
+        "leverage typo".into(),
+    )
+    .unwrap();
+
+    assert_eq!(promotion::for_declaration(&registry, &study).unwrap(), None);
+    for command in ["plan", "ledger"] {
+        let report = lab(dir.path(), command, "promoted-study").unwrap();
+        assert_eq!(report["live_eligible"], false);
+        assert_eq!(report["promotion"], Value::Null);
+    }
 }
