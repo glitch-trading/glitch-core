@@ -28,12 +28,19 @@ impl LeverageSetting {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AcceptedLeverage(LeverageSetting);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedLeverage {
+    instrument: String,
+    setting: LeverageSetting,
+}
 
 impl AcceptedLeverage {
+    pub fn instrument(&self) -> &str {
+        &self.instrument
+    }
+
     pub fn setting(&self) -> LeverageSetting {
-        self.0
+        self.setting
     }
 }
 
@@ -47,13 +54,18 @@ pub struct PositionMargin {
 
 #[derive(Clone, Debug)]
 pub struct InstrumentMargin {
+    instrument: String,
     max_leverage: u32,
     maintenance_rate: Dec,
 }
 
 impl InstrumentMargin {
-    pub fn new(max_leverage: u32, maintenance_rate: Dec) -> Result<Self, LeverageError> {
-        if max_leverage == 0 {
+    pub fn new(
+        instrument: &str,
+        max_leverage: u32,
+        maintenance_rate: Dec,
+    ) -> Result<Self, LeverageError> {
+        if instrument.is_empty() || max_leverage == 0 {
             return Err(LeverageError::InvalidInstrument);
         }
         // keep: Maintenance must stay below initial margin at the venue maximum.
@@ -65,6 +77,7 @@ impl InstrumentMargin {
             return Err(LeverageError::InvalidInstrument);
         }
         Ok(Self {
+            instrument: instrument.to_owned(),
             max_leverage,
             maintenance_rate,
         })
@@ -120,7 +133,10 @@ impl LeverageLimits {
                 operator_max,
             });
         }
-        Ok(AcceptedLeverage(target))
+        Ok(AcceptedLeverage {
+            instrument: instrument.instrument.clone(),
+            setting: target,
+        })
     }
 }
 
@@ -142,18 +158,18 @@ pub struct LeverageGate {
 impl LeverageGate {
     pub fn request(
         &mut self,
-        instrument: &str,
         target: AcceptedLeverage,
         at_ms: u64,
     ) -> Result<LeverageSetting, LeverageError> {
-        if let Some(GateState::Halted(error)) = self.instruments.get(instrument) {
+        if let Some(GateState::Halted(error)) = self.instruments.get(&target.instrument) {
             return Err(error.clone());
         }
-        let setting = target.setting();
-        self.instruments.insert(
-            instrument.to_owned(),
-            GateState::Requested { setting, at_ms },
-        );
+        let AcceptedLeverage {
+            instrument,
+            setting,
+        } = target;
+        self.instruments
+            .insert(instrument, GateState::Requested { setting, at_ms });
         Ok(setting)
     }
 
