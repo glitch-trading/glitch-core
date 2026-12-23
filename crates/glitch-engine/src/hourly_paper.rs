@@ -13,6 +13,7 @@ pub const ENGINE_ID: &str = "hourly-paper-v1";
 pub const MODELED_ENGINE_ID: &str = "hourly-paper-v2";
 pub const LEVERAGED_ENGINE_ID: &str = "hourly-paper-v3";
 pub const LIMITS_ENGINE_ID: &str = "hourly-paper-v4";
+pub const LEVERAGED_MODELED_ENGINE_ID: &str = "hourly-paper-v5";
 const HOURS_PER_YEAR: u32 = 365 * 24;
 
 #[derive(Debug)]
@@ -588,15 +589,25 @@ pub fn simulate_leveraged(
     config: Config,
     margin: &MarginSpec,
 ) -> Result<Replay, Error> {
-    simulate_recorded(
+    simulate_leveraged_with_models(
         bars,
         funding,
         signals,
         config,
         PaperModels::default(),
-        Some(margin),
-        |_| {},
+        margin,
     )
+}
+
+pub fn simulate_leveraged_with_models(
+    bars: &[Bar],
+    funding: &[Funding],
+    signals: &[i8],
+    config: Config,
+    models: PaperModels,
+    margin: &MarginSpec,
+) -> Result<Replay, Error> {
+    simulate_recorded(bars, funding, signals, config, models, Some(margin), |_| {})
 }
 
 fn simulate_recorded(
@@ -624,14 +635,14 @@ fn simulate_recorded(
             return Err(Error::InvalidInput);
         }
     }
-    let engine_id = if margin.is_some() {
-        LEVERAGED_ENGINE_ID
-    } else if limits.is_some() {
-        LIMITS_ENGINE_ID
-    } else if models.volatility_target.is_some() || models.impact.is_some() {
-        MODELED_ENGINE_ID
-    } else {
-        ENGINE_ID
+    let modeled = models.volatility_target.is_some() || models.impact.is_some();
+    let engine_id = match (margin.is_some(), limits.is_some(), modeled) {
+        (true, true, _) => return Err(Error::InvalidInput),
+        (true, false, true) => LEVERAGED_MODELED_ENGINE_ID,
+        (true, false, false) => LEVERAGED_ENGINE_ID,
+        (false, true, _) => LIMITS_ENGINE_ID,
+        (false, false, true) => MODELED_ENGINE_ID,
+        (false, false, false) => ENGINE_ID,
     };
     let mut account = Account {
         cash: config.initial_cash,

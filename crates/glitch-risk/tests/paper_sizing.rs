@@ -44,8 +44,15 @@ fn ewma_updates_in_chronological_order_and_applies_the_lowest_bound() {
 }
 
 #[test]
+fn leveraged_cap_allows_weights_up_to_the_venue_maximum() {
+    let target = VolatilityTarget::leveraged(d("0.12"), d("40"), d("40"), Some(d("0"))).unwrap();
+    equal(target.weight(d("0.0001"), &[], 1, d("1")).unwrap(), "12");
+}
+
+#[test]
 fn invalid_declarations_fail_closed() {
     assert!(VolatilityTarget::new(d("0.1"), d("1.1"), None).is_err());
+    assert!(VolatilityTarget::leveraged(d("0.1"), d("40.01"), d("40"), None).is_err());
     assert!(VolatilityTarget::new(d("0.1"), d("0.5"), Some(d("1"))).is_err());
     let target = VolatilityTarget::new(d("0.1"), d("0.5"), None).unwrap();
     assert!(target.weight(d("0"), &[], 252, d("0.1")).is_err());
