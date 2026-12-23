@@ -430,6 +430,106 @@ def test_funding_rounds_against_the_trader() -> None:
     assert below_step.funding == (FundingCharge(GRID[1], Decimal(-1)), FundingCharge(GRID[2], Decimal(0)))
 
 
+def test_sparse_decisions_pay_every_hourly_event_since_the_previous_decision() -> None:
+    times = (GRID[0], GRID[3], GRID[6])
+    result = paper(
+        tuple(Bar(name, t_ms, Decimal(100)) for t_ms in GRID[:7] for name in ("AAA", "BBB")),
+        tuple(Decision(t_ms, "rebalance" if t_ms == times[0] else "hold", HELD) for t_ms in times),
+        equity=Decimal(1000),
+        fee_rate=Decimal(0),
+        slippage_rate=Decimal(0),
+        size_step=Decimal("0.0001"),
+        quote_step=Decimal("0.000001"),
+        funding={
+            "AAA": hourly("0.5", "0.0001", "0.0002", "0.0004", "0.0008", "0.0016", "0.0032"),
+            "BBB": hourly(*["0"] * 7),
+        },
+    )
+    assert result.funding == (FundingCharge(times[1], Decimal("-0.35")), FundingCharge(times[2], Decimal("-2.8")))
+    assert result.equity == (Decimal(1000), Decimal("999.65"), Decimal("996.85"))
+
+
+MOVING_FUNDING = hourly("0.5", "0.0001", "0.0002", "0.0004")
+
+
+def moving(rows: Sequence[Bar], aaa: Sequence[Rate] = MOVING_FUNDING) -> PaperResult:
+    return paper(
+        rows,
+        (Decision(GRID[0], "rebalance", HELD), Decision(GRID[3], "hold", HELD)),
+        equity=Decimal(1000),
+        fee_rate=Decimal(0),
+        slippage_rate=Decimal(0),
+        size_step=Decimal("0.0001"),
+        quote_step=Decimal("0.000001"),
+        funding={"AAA": aaa, "BBB": hourly(*["0"] * 4)},
+    )
+
+
+MOVING_ROWS = tuple(
+    Bar(name, t_ms, Decimal(100 + 10 * index if name == "AAA" else 100))
+    for index, t_ms in enumerate(GRID[:4])
+    for name in ("AAA", "BBB")
+)
+
+
+def test_each_funding_event_is_charged_at_the_notional_at_its_own_timestamp() -> None:
+    result = moving(MOVING_ROWS)
+    per_event = (Decimal(550) * Decimal("0.0001"), Decimal(600) * Decimal("0.0002"), Decimal(650) * Decimal("0.0004"))
+    assert per_event == (Decimal("0.055"), Decimal("0.12"), Decimal("0.26"))
+    assert result.funding == (FundingCharge(GRID[3], -sum(per_event, Decimal(0))),)
+    assert result.equity == (Decimal(1000), Decimal("1149.565"))
+
+
+def test_missing_close_at_a_funding_event_rejects_instead_of_using_the_window_end() -> None:
+    rows = tuple(bar for bar in MOVING_ROWS if (bar.instrument, bar.end_ms) != ("AAA", GRID[2]))
+    with pytest.raises(ValueError, match=f"no AAA close at funding event {GRID[2]}"):
+        moving(rows)
+
+
+SKEW = f"funding event {GRID[2] + 1} for AAA is not a bar end_ms; funding event times must exactly equal a bar end_ms"
+
+
+def skewed(events: Sequence[Rate]) -> tuple[Rate, ...]:
+    return tuple(replace(event, time_ms=event.time_ms + 1) if event.time_ms == GRID[2] else event for event in events)
+
+
+def test_funding_event_one_ms_off_a_bar_end_rejects_with_the_exact_match_rule() -> None:
+    with pytest.raises(ValueError, match=SKEW):
+        moving(MOVING_ROWS, skewed(MOVING_FUNDING))
+
+
+def test_skewed_funding_rejects_up_front_when_no_leg_is_held_across_it() -> None:
+    with pytest.raises(ValueError, match=SKEW):
+        paper(
+            FLAT_ROWS,
+            (Decision(GRID[0], "below_minimum", ()), Decision(GRID[2], "below_minimum", ())),
+            equity=Decimal(1000),
+            fee_rate=Decimal(0),
+            slippage_rate=Decimal(0),
+            size_step=Decimal(1),
+            quote_step=Decimal(1),
+            funding={"AAA": skewed(hourly("0", "0", "0")), "BBB": hourly("0", "0", "0")},
+        )
+
+
+def test_skewed_final_event_of_a_held_window_rejects_instead_of_going_uncharged() -> None:
+    with pytest.raises(ValueError, match=SKEW):
+        funded({"AAA": skewed(hourly("0", "0.01", "0.01")), "BBB": hourly("0", "0", "0")})
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (Bar("AAA", GRID[1], Decimal(0)), "has an invalid close"),
+        (Bar("AAA", GRID[1], Decimal("NaN")), "has an invalid close"),
+        (Bar("AAA", GRID[1], Decimal(110)), "duplicate bar for AAA"),
+    ],
+)
+def test_paper_rejects_invalid_or_duplicate_closes(extra: Bar, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        moving((*MOVING_ROWS, extra))
+
+
 def test_flat_book_accrues_no_funding_and_unmodelled_runs_say_so() -> None:
     flat = paper(
         FLAT_ROWS,

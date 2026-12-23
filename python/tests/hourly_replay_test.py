@@ -2,6 +2,7 @@ import json
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
+from typing import Any
 
 import pytest
 from glitch.engine import replay_hourly
@@ -157,3 +158,143 @@ def test_hourly_sizing_uses_only_completed_closes() -> None:
     assert volatile["fills"][0] == baseline["fills"][0]
     assert len(volatile["fills"]) == 2
     assert volatile["skipped_entries"] == 1
+
+
+def margin(mode: str = "cross", max_leverage: int = 40) -> dict[str, object]:
+    return {"mode": mode, "tiers": [{"lower_bound": "0", "max_leverage": max_leverage}], "liquidation_fee_bps": "50"}
+
+
+def leveraged_replay(
+    exposure: str, shock: tuple[str, str, str, str], margin_json: str | None, fee_bps: str = "10"
+) -> dict[str, Any]:
+    calm = ("100", "101", "99", "100")
+    bars = [(i * HOUR, *(shock if i == 2 else calm)) for i in range(4)]
+    result: dict[str, Any] = json.loads(
+        replay_hourly(
+            bars,
+            [],
+            [1, 1, 1, 1],
+            initial_cash="100",
+            exposure=exposure,
+            min_notional="10",
+            size_decimals=2,
+            fee_bps=fee_bps,
+            slippage_bps="0",
+            credit_funding=True,
+            statistics=True,
+            margin_json=margin_json,
+        )
+    )
+    return result
+
+
+def test_ten_x_long_is_liquidated_at_the_trigger_with_the_fee() -> None:
+    result = leveraged_replay("10", ("100", "101", "90", "95"), json.dumps(margin()))
+    assert result["engine_id"] == "hourly-paper-v3"
+    assert result["live_eligible"] is False
+    trigger = Decimal("91.230369610116445559483535")
+    fills = result["fills"]
+    assert [(f["time_ms"], f["direction"], f["reduce_only"], f["liquidation"]) for f in fills] == [
+        (HOUR, 1, False, False),
+        (2 * HOUR, -1, True, True),
+    ]
+    assert Decimal(fills[0]["quantity"]) == Decimal("9.99")
+    assert Decimal(fills[1]["price"]) == trigger
+    liquidation_fee = Decimal("9.99") * trigger * Decimal("0.005")
+    assert Decimal(fills[1]["fee"]) == liquidation_fee.quantize(Decimal("1e-24"))
+    ending = Decimal(100) - Decimal("0.999") + Decimal("9.99") * (trigger - 100) - liquidation_fee
+    assert Decimal(result["equity"][-1]) == ending.quantize(Decimal("1e-24"))
+    [liquidation] = result["liquidations"]
+    assert (liquidation["time_ms"], liquidation["at_open"]) == (2 * HOUR, False)
+    assert [Decimal(liquidation[key]) for key in ("trigger", "price", "gap_loss", "shortfall")] == [
+        trigger,
+        trigger,
+        Decimal(0),
+        Decimal(0),
+    ]
+    assert result["margin_rejections"] == 0
+    assert result["statistics"]["trades"] == 1
+
+
+def test_bar_opening_beyond_the_trigger_closes_at_the_open() -> None:
+    result = leveraged_replay("10", ("91", "92", "90", "91"), json.dumps(margin()))
+    [liquidation] = result["liquidations"]
+    assert liquidation["at_open"] is True
+    assert Decimal(liquidation["price"]) == Decimal(91)
+    assert Decimal(liquidation["gap_loss"]) > 0
+    assert Decimal(result["equity"][-1]) == Decimal("4.54555")
+    with pytest.raises(ValueError, match="insolvent paper account"):
+        leveraged_replay("10", ("85", "86", "84", "85"), json.dumps(margin()))
+
+
+def test_leverage_above_the_venue_maximum_is_rejected_and_the_maximum_accepted() -> None:
+    calm = ("100", "101", "99", "100")
+    with pytest.raises(ValueError, match="exposure 40.01 exceeds the venue maximum leverage 40"):
+        leveraged_replay("40.01", calm, json.dumps(margin()), fee_bps="0")
+    accepted = leveraged_replay("40", calm, json.dumps(margin()), fee_bps="0")
+    assert accepted["engine_id"] == "hourly-paper-v3"
+    assert accepted["liquidations"] == []
+    with pytest.raises(ValueError, match="invalid hourly replay inputs"):
+        leveraged_replay("2", calm, None)
+
+
+@pytest.mark.parametrize("mode", ["cross", "isolated"])
+def test_one_x_leveraged_replay_matches_the_unleveraged_ledger(mode: str) -> None:
+    shock = ("100", "103", "97", "101")
+    baseline = leveraged_replay("1", shock, None)
+    leveraged = leveraged_replay("1", shock, json.dumps(margin(mode)))
+    assert baseline["engine_id"] == "hourly-paper-v1"
+    assert leveraged.pop("engine_id") == "hourly-paper-v3"
+    assert leveraged.pop("liquidations") == []
+    assert leveraged.pop("margin_rejections") == 0
+    for fill in leveraged["fills"]:
+        assert fill.pop("liquidation") is False
+    baseline.pop("engine_id")
+    assert leveraged == baseline
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        {**margin(), "extra": 1},
+        {**margin(), "mode": "portfolio"},
+        {**margin(), "tiers": []},
+        {**margin(), "tiers": [{"lower_bound": "0", "max_leverage": 0}]},
+        {**margin(), "tiers": [{"lower_bound": "0", "max_leverage": 10, "rate": "0.05"}]},
+        {**margin(), "liquidation_fee_bps": "-1"},
+        {"mode": "cross", "tiers": [{"lower_bound": "0", "max_leverage": 10}]},
+    ],
+)
+def test_margin_declarations_reject_malformed_input(declaration: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="invalid margin declaration"):
+        leveraged_replay("1", ("100", "101", "99", "100"), json.dumps(declaration))
+
+
+@pytest.mark.parametrize(
+    ("declaration", "field"),
+    [
+        ({**margin(), "liquidation_fee_bps": "NaN"}, "liquidation_fee_bps"),
+        ({**margin(), "tiers": [{"lower_bound": "x", "max_leverage": 10}]}, r"tiers\[0\]\.lower_bound"),
+    ],
+)
+def test_bad_margin_decimals_name_the_field(declaration: dict[str, object], field: str) -> None:
+    with pytest.raises(ValueError, match=rf"^invalid margin declaration: {field}: "):
+        leveraged_replay("1", ("100", "101", "99", "100"), json.dumps(declaration))
+
+
+def test_margin_cannot_be_combined_with_paper_models() -> None:
+    with pytest.raises(ValueError, match="cannot be combined"):
+        replay_hourly(
+            [(0, "100", "101", "99", "100"), (HOUR, "100", "101", "99", "100")],
+            [],
+            [0, 0],
+            initial_cash="100",
+            exposure="1",
+            min_notional="10",
+            size_decimals=2,
+            fee_bps="0",
+            slippage_bps="0",
+            credit_funding=True,
+            paper_models_json=json.dumps(paper_models()),
+            margin_json=json.dumps(margin()),
+        )

@@ -9,6 +9,7 @@ use crate::{
         TrialLedger,
         dashboard::{self, LinkTarget},
     },
+    promotion::{self, Promotion},
     study::StudyDeclaration,
 };
 
@@ -30,6 +31,8 @@ const USAGES: &[(&str, &str)] = &[
         "glitch-lab link-strategy RECORD_ID --kind run|ledger|inspection --strategy STRATEGY_ID [--home PATH] [--json]",
     ),
     ("replay-binary-book", crate::binary_replay::USAGE),
+    ("promote", crate::promotion::PROMOTE_USAGE),
+    ("eligibility", crate::promotion::ELIGIBILITY_USAGE),
     ("verify", "glitch-lab verify [--home PATH] [--json]"),
 ];
 
@@ -44,6 +47,12 @@ pub fn dispatch(command: &str, args: &[String]) -> Option<Result<String, Box<dyn
     }
     if command == "replay-binary-book" {
         return Some(crate::binary_replay::command(args));
+    }
+    if matches!(command, "promote" | "eligibility") {
+        return Some(
+            crate::promotion::command(command, args, usage)
+                .and_then(|report| Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))),
+        );
     }
     Some(run(command, args, usage))
 }
@@ -98,9 +107,9 @@ fn run(command: &str, args: &[String], usage: &str) -> Result<String, Box<dyn Er
         }
         ("declare", Some(path)) => {
             let study = StudyDeclaration::from_toml(&fs::read_to_string(path)?)?;
-            Registry::open_ro(&registry)?;
+            let db = Registry::open_ro(&registry)?;
             declaration::publish_now(&registry, &artifacts, &study)?;
-            plan(&study)?
+            plan(&study, promotion::for_declaration(&db, study.sha256())?)?
         }
         ("plan" | "ledger", Some(id)) => {
             let db = Registry::open_ro(&registry)?;
@@ -108,10 +117,11 @@ fn run(command: &str, args: &[String], usage: &str) -> Result<String, Box<dyn Er
             let [study] = studies.as_slice() else {
                 return Err("expected one published declaration".into());
             };
+            let promotion = promotion::for_declaration(&db, study.sha256())?;
             if command == "ledger" {
-                ledger(&registry, study, export)?
+                ledger(&registry, study, promotion, export)?
             } else {
-                plan(study)?
+                plan(study, promotion)?
             }
         }
         ("link-strategy", Some(record)) => {
@@ -151,8 +161,11 @@ fn path_argument<'a>(arg: Option<&'a str>, usage: &str) -> Result<&'a Path, Box<
     }
 }
 
-fn plan(study: &StudyDeclaration) -> Result<Value, serde_json::Error> {
-    let mut report = metadata(study);
+fn plan(
+    study: &StudyDeclaration,
+    promotion: Option<Promotion>,
+) -> Result<Value, serde_json::Error> {
+    let mut report = metadata(study, promotion);
     report.insert("trial_arithmetic".into(), json!(study.trial_arithmetic()));
     report.insert("cells".into(), serde_json::to_value(study.cells())?);
     report.insert(
@@ -162,7 +175,7 @@ fn plan(study: &StudyDeclaration) -> Result<Value, serde_json::Error> {
     Ok(Value::Object(report))
 }
 
-fn metadata(study: &StudyDeclaration) -> Map<String, Value> {
+fn metadata(study: &StudyDeclaration, promotion: Option<Promotion>) -> Map<String, Value> {
     let declared = study.declared_trial_count();
     Map::from_iter([
         ("study_id".into(), json!(study.id())),
@@ -176,18 +189,20 @@ fn metadata(study: &StudyDeclaration) -> Map<String, Value> {
                     .map(|inherited| u64::from(declared) + u64::from(inherited))
             ),
         ),
-        ("live_eligible".into(), json!(false)),
+        ("live_eligible".into(), json!(promotion.is_some())),
+        ("promotion".into(), json!(promotion)),
     ])
 }
 
 fn ledger(
     registry: &Path,
     study: &StudyDeclaration,
+    promotion: Option<Promotion>,
     export: Option<&Path>,
 ) -> Result<Value, Box<dyn Error>> {
     let reader = TrialLedger::read_only(registry, study)?;
     let mut snapshot: Map<String, Value> = serde_json::from_str(&reader.audit_snapshot()?)?;
-    snapshot.append(&mut metadata(study));
+    snapshot.append(&mut metadata(study, promotion));
     let report = Value::Object(snapshot);
 
     if let Some(path) = export {

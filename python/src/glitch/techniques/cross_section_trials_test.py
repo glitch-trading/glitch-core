@@ -88,10 +88,10 @@ def test_funding_is_limited_to_each_universe() -> None:
     assert all(isinstance(trial, Evaluated) and trial.result.funding_modelled for trial in funded.trials[:2])
 
 
-def test_funding_events_need_a_close_only_inside_the_decision_grid() -> None:
-    later = (*FUNDING["AAA"], Rate(GRID[-1] + HOUR, Decimal("0.0001")))
-    ledger = evaluate(plan(funded=True), panel(), funding=dict.fromkeys(NAMES, later))
-    assert {trial.outcome for trial in ledger.trials} == {"completed"}
+def test_funding_at_the_first_grid_time_needs_no_close() -> None:
+    rows = tuple(bar for bar in panel() if (bar.instrument, bar.end_ms) != ("AAA", GRID[0]))
+    ledger = evaluate(plan(funded=True), rows, funding=FUNDING)
+    assert len(ledger.trials) == 6
 
 
 @pytest.mark.parametrize(
@@ -103,6 +103,12 @@ def test_funding_events_need_a_close_only_inside_the_decision_grid() -> None:
         (plan(funded=True), {"ZZZ": hourly("0.0001")}, panel(), "no bars"),
         (plan(funded=True), {"AAA": FUNDING["AAA"]}, panel(), "no funding series for BBB, CCC, DDD, EEE"),
         (plan(funded=True), FUNDING, GAP, f"no AAA close at funding event {GRID[5]}"),
+        (
+            plan(funded=True),
+            dict.fromkeys(NAMES, (*FUNDING["AAA"], Rate(GRID[-1] + HOUR, Decimal("0.0001")))),
+            panel(),
+            f"funding event {GRID[-1] + HOUR} for AAA is not a bar end_ms",
+        ),
         (plan(), None, (*panel(), Bar("AAA", GRID[2], Decimal(1))), f"duplicate bar for AAA at {GRID[2]}"),
         (plan(funded=True), FUNDING, (*panel(), Bar("AAA", GRID[2], Decimal(1))), "duplicate bar"),
         (plan(), None, (*panel(), Bar("AAA", GRID[2], Decimal(0))), f"bar for AAA at {GRID[2]} has an invalid"),

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use glitch_num::Dec;
+use intent_log::IntentLog;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cmp::Ordering;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -8,6 +9,7 @@ use std::path::Path;
 pub mod synthetic;
 
 pub mod compound;
+pub mod intent_log;
 
 #[cfg(test)]
 mod tests;
@@ -254,6 +256,12 @@ pub enum Error {
     Unresolved,
     #[error("venue evidence disagrees with expected state")]
     Mismatch,
+    #[error("intent log has a torn or corrupt record")]
+    TornRecord,
+    #[error("intent log is full")]
+    LogFull,
+    #[error("intent log write outcome is uncertain; reopen to rescan")]
+    LogUncertain,
     #[error("opening equity disagrees with the immutable daily opening")]
     DailyOpeningConflict,
     #[error("journal I/O failed")]
@@ -381,6 +389,7 @@ impl Journal {
             _ => return Err(Error::Format),
         }
         tx.execute_batch(include_str!("compound.sql"))?;
+        tx.execute_batch(include_str!("fill_watermark.sql"))?;
         if binding.tracks_cumulative_fills() && version < 2 {
             tx.execute_batch(
                 "ALTER TABLE events ADD COLUMN cumulative_fill TEXT;
@@ -420,6 +429,32 @@ impl Journal {
         Ok(())
     }
 
+    pub fn fill_watermark(&self) -> Result<Option<i64>, Error> {
+        Ok(self
+            .db
+            .query_row("SELECT through_ms FROM fill_watermark", [], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn advance_fill_watermark(&mut self, through_ms: i64) -> Result<(), Error> {
+        require_running(&self.db)?;
+        if through_ms < 0
+            || self
+                .fill_watermark()?
+                .is_some_and(|saved| through_ms < saved)
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.db.execute(
+            "INSERT INTO fill_watermark VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET through_ms = excluded.through_ms",
+            [through_ms],
+        )?;
+        Ok(())
+    }
+
     /// ```compile_fail
     /// use glitch_journal::{Binding, Intent, SendPermit};
     /// fn forge<'a>(binding: &'a Binding, intent: &'a Intent) -> SendPermit<'a> {
@@ -455,23 +490,63 @@ impl Journal {
         if !lookup_ids(&tx)?.is_empty() {
             return Err(Error::Unresolved);
         }
-        tx.execute(
-            "INSERT INTO intents VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                intent.client_id,
-                intent.instrument,
-                intent.side == Side::Buy,
-                intent.price.to_canonical_string(),
-                intent.quantity.to_canonical_string(),
-                intent.reduce_only
-            ],
-        )?;
+        insert_intent(&tx, intent)?;
         append(&tx, &intent.client_id, State::Pending)?;
         tx.commit()?;
         Ok(SendPermit {
             binding: &self.binding,
             intent,
         })
+    }
+
+    pub fn record_logged_intent<'a>(
+        &'a mut self,
+        log: &mut IntentLog,
+        intent: &'a Intent,
+    ) -> Result<SendPermit<'a>, Error> {
+        if log.binding() != &self.binding {
+            return Err(Error::Binding);
+        }
+        require_running(&self.db)?;
+        if log.contains(&intent.client_id)
+            || current_state(&self.db, &intent.client_id)?.is_some()
+            || compound::exists(&self.db, &intent.client_id)?
+        {
+            return Err(Error::Duplicate);
+        }
+        if !log.is_projected() || !lookup_ids(&self.db)?.is_empty() {
+            return Err(Error::Unresolved);
+        }
+        log.append(intent)?;
+        Ok(SendPermit {
+            binding: &self.binding,
+            intent,
+        })
+    }
+
+    pub fn project(&mut self, log: &mut IntentLog) -> Result<(), Error> {
+        if log.binding() != &self.binding {
+            return Err(Error::Binding);
+        }
+        let tx = self.db.transaction()?;
+        let mut conflict = false;
+        for intent in log.intents() {
+            match saved_intent(&tx, &intent.client_id)? {
+                Some(saved) => conflict |= !saved.matches(intent),
+                None if compound::exists(&tx, &intent.client_id)? => conflict = true,
+                None => {
+                    insert_intent(&tx, intent)?;
+                    append(&tx, &intent.client_id, State::Pending)?;
+                }
+            }
+        }
+        if conflict {
+            drop(tx);
+            return self.mismatch("intent log differs from journal intent");
+        }
+        tx.commit()?;
+        log.mark_projected();
+        Ok(())
     }
 
     pub fn mark(&mut self, id: &str, outcome: Outcome) -> Result<(), Error> {
@@ -526,19 +601,7 @@ impl Journal {
     }
 
     pub fn intent(&self, id: &str) -> Result<Intent, Error> {
-        let (instrument, buy, price, quantity, reduce_only): (String, bool, String, String, bool) =
-            self.db.query_row(
-                "SELECT instrument, buy, price, quantity, reduce_only FROM intents WHERE client_id = ?1",
-                [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            ).optional()?.ok_or(Error::Missing)?;
-        Intent::new(
-            id,
-            &instrument,
-            if buy { Side::Buy } else { Side::Sell },
-            Dec::parse(&price)?,
-            Dec::parse(&quantity)?,
-            reduce_only,
-        )
+        saved_intent(&self.db, id)?.ok_or(Error::Missing)
     }
 
     pub fn reconcile(&mut self, id: &str, observation: Observation) -> Result<(), Error> {
@@ -665,6 +728,42 @@ impl Journal {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn insert_intent(db: &Connection, intent: &Intent) -> Result<(), Error> {
+    db.execute(
+        "INSERT INTO intents VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            intent.client_id,
+            intent.instrument,
+            intent.side == Side::Buy,
+            intent.price.to_canonical_string(),
+            intent.quantity.to_canonical_string(),
+            intent.reduce_only
+        ],
+    )?;
+    Ok(())
+}
+
+fn saved_intent(db: &Connection, id: &str) -> Result<Option<Intent>, Error> {
+    let row: Option<(String, bool, String, String, bool)> = db
+        .query_row(
+            "SELECT instrument, buy, price, quantity, reduce_only FROM intents WHERE client_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()?;
+    row.map(|(instrument, buy, price, quantity, reduce_only)| {
+        Intent::new(
+            id,
+            &instrument,
+            if buy { Side::Buy } else { Side::Sell },
+            Dec::parse(&price)?,
+            Dec::parse(&quantity)?,
+            reduce_only,
+        )
+    })
+    .transpose()
 }
 
 fn append(db: &Connection, id: &str, state: State) -> Result<(), Error> {

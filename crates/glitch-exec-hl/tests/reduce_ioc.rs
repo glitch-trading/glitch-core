@@ -68,6 +68,7 @@ impl Fixture {
                 positions: [("BTC".into(), dec("0.04"))].into(),
                 orders: vec![],
                 marks: [("BTC".into(), dec("40000"))].into(),
+                margins: [].into(),
                 daily_pnl: Some(dec("0")),
                 started: now,
                 clock: ClockEvidence {

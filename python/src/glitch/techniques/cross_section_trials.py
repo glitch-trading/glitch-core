@@ -51,6 +51,7 @@ class Variant:
 class TrialPlan:
     variants: tuple[Variant, ...]
     grid: tuple[int, ...]
+    # keep: funded plans need a complete panel; a missing bar raises even for missing="skip"
     funded: bool
     costs: Costs
     min_rebalances: int
@@ -138,12 +139,12 @@ def evaluate(
     declared = {listing.instrument for variant in plan.variants for listing in variant.universe.listings}
     observed = _observed(rows, declared, set(plan.grid))
     if funding is not None:
-        _validate_funding(funding, {name for name, _ in observed})
+        _validate_funding(funding, rows)
         if unfunded := sorted(declared - funding.keys()):
             raise ValueError(f"no funding series for {', '.join(unfunded)}")
         for name, events in funding.items():
             for event in events:
-                if plan.grid[0] < event.time_ms <= plan.grid[-1] and (name, event.time_ms) not in observed:
+                if event.time_ms > plan.grid[0] and (name, event.time_ms) not in observed:
                     raise ValueError(f"no {name} close at funding event {event.time_ms}")
     return Ledger(plan, tuple(_trial(plan, variant, rows, funding) for variant in plan.variants))
 

@@ -3,6 +3,7 @@
 use glitch_collect::account::{AccountReader, PublicInfo, ReadError};
 use glitch_num::Dec;
 use glitch_risk::account::{Binding, ClockEvidence, ClockSample, DailyBaseline, Network, Venue};
+use glitch_risk::leverage::{LeverageSetting, MarginMode};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
@@ -189,6 +190,80 @@ fn values_a_short_at_the_higher_of_position_mark_and_midpoint() {
     assert_eq!(
         snapshot.marks["BTC"].to_canonical_string(),
         "33.33333333333333333333333333"
+    );
+    let margin = &snapshot.margins["BTC"];
+    assert_eq!(
+        margin.setting,
+        LeverageSetting {
+            mode: MarginMode::Cross,
+            leverage: 10
+        }
+    );
+    assert_eq!(margin.max_leverage, 20);
+    assert!(margin.liquidation_price.is_none());
+}
+
+fn isolated_long(leverage: u64) -> Value {
+    let mut account = state("100", "100");
+    account["assetPositions"] = json!([{
+        "type":"oneWay", "position":{
+            "coin":"ETH", "szi":"2", "positionValue":"100", "entryPx":"50",
+            "liquidationPx":"45.5", "marginUsed":"5", "returnOnEquity":"0",
+            "unrealizedPnl":"0", "cumFunding":{"allTime":"0","sinceChange":"0","sinceOpen":"0"},
+            "leverage":{"type":"isolated","value":leverage,"rawUsd":"-95"}, "maxLeverage":25
+        }
+    }]);
+    account
+}
+
+fn replay_eth(first: Value, last: Value) -> Replay {
+    let mut transport = replay(first, last, json!([]), json!([]));
+    transport.0[3].1 = json!({"ETH":"50"});
+    transport
+}
+
+#[test]
+fn snapshot_carries_isolated_leverage_and_liquidation_price() {
+    let mut transport = replay_eth(isolated_long(20), isolated_long(20));
+    let snapshot = AccountReader::new(&mut transport, || clock(0, 0))
+        .snapshot_without_baseline(binding(), Venue::Default)
+        .unwrap();
+    let margin = &snapshot.margins["ETH"];
+    assert_eq!(
+        margin.setting,
+        LeverageSetting {
+            mode: MarginMode::Isolated,
+            leverage: 20
+        }
+    );
+    assert_eq!(margin.max_leverage, 25);
+    assert_eq!(
+        margin.liquidation_price.unwrap().to_canonical_string(),
+        "45.5"
+    );
+}
+
+#[test]
+fn leverage_change_during_acquisition_rejects_the_snapshot() {
+    let mut transport = replay_eth(isolated_long(20), isolated_long(10));
+    assert_eq!(
+        AccountReader::new(&mut transport, || clock(0, 0))
+            .snapshot_without_baseline(binding(), Venue::Default)
+            .unwrap_err()
+            .to_string(),
+        "Account exposure changed during snapshot; retry read-only acquisition",
+    );
+}
+
+#[test]
+fn leverage_beyond_u32_is_malformed() {
+    let mut transport = replay_eth(isolated_long(1 << 32), isolated_long(1 << 32));
+    assert_eq!(
+        AccountReader::new(&mut transport, || clock(0, 0))
+            .snapshot_without_baseline(binding(), Venue::Default)
+            .unwrap_err()
+            .to_string(),
+        "Malformed leverage",
     );
 }
 

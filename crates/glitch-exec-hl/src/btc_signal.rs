@@ -1,4 +1,5 @@
-use glitch_num::{Dec, py_context::PyContext};
+use glitch_indicators::{Ema, EmaSeed, SessionVwap};
+use glitch_num::Dec;
 use glitch_risk::account::check_bounded;
 
 pub(crate) const STEP_MS: i64 = 180_000;
@@ -116,32 +117,23 @@ fn momentum(candles: &[Candle]) -> Vec<Signal> {
 }
 
 fn ema_vwap(candles: &[Candle]) -> Result<Vec<Signal>> {
-    let ctx = PyContext::default28();
-    let alpha = Dec::parse("0.5")?;
-    let mut seed = Dec::parse("0")?;
-    let mut ema = seed;
-    let mut vwap = UtcVwap::new()?;
+    let mut ema = Ema::new(3, EmaSeed::Expanding)?;
+    let mut vwap = SessionVwap::new(DAY_MS)?;
     let mut previous = Direction::Flat;
     candles
         .iter()
         .enumerate()
         .map(|(index, candle)| {
-            let day = candle.start_ms / DAY_MS;
-            ema = if let Some(count) = ["1", "2", "3"].get(index) {
-                seed = ctx.add(&seed, &candle.close)?;
-                ctx.div(&seed, &Dec::parse(count)?)?
-            } else {
-                update_ema(&ctx, ema, candle.close, alpha)?
-            };
-            vwap.add(
-                &ctx,
-                day,
+            ema.update(candle.start_ms, candle.close)?;
+            vwap.update(
+                candle.start_ms,
                 candle.high,
                 candle.low,
                 candle.close,
                 candle.volume,
             )?;
-            let direction: Direction = vwap.compare(&ctx, ema)?.into();
+            let average = ema.value()?;
+            let direction: Direction = vwap.compare(average)?.into();
             let entry = if index >= 3 && direction != previous {
                 direction
             } else {
@@ -153,68 +145,10 @@ fn ema_vwap(candles: &[Candle]) -> Result<Vec<Signal>> {
                 entry,
                 target: None,
                 ema_vwap: Some(EmaVwap {
-                    ema,
-                    vwap: vwap.value(&ctx)?,
+                    ema: average,
+                    vwap: vwap.value()?,
                 }),
             })
         })
         .collect()
-}
-
-pub(crate) fn update_ema(ctx: &PyContext, ema: Dec, close: Dec, alpha: Dec) -> Result<Dec> {
-    Ok(ctx.add(&ema, &ctx.mul(&alpha, &ctx.sub(&close, &ema)?)?)?)
-}
-
-pub(crate) struct UtcVwap {
-    day: i64,
-    zero: Dec,
-    three: Dec,
-    volume: Dec,
-    turnover: Dec,
-}
-
-impl UtcVwap {
-    pub(crate) fn new() -> Result<Self> {
-        let zero = Dec::parse("0")?;
-        Ok(Self {
-            day: -1,
-            zero,
-            three: Dec::parse("3")?,
-            volume: zero,
-            turnover: zero,
-        })
-    }
-
-    pub(crate) fn add(
-        &mut self,
-        ctx: &PyContext,
-        day: i64,
-        high: Dec,
-        low: Dec,
-        close: Dec,
-        size: Dec,
-    ) -> Result<()> {
-        if day != self.day {
-            self.day = day;
-            self.volume = self.zero;
-            self.turnover = self.zero;
-        }
-        self.volume = ctx.add(&self.volume, &size)?;
-        let hlc = ctx.add(&ctx.add(&high, &low)?, &close)?;
-        self.turnover = ctx.add(&self.turnover, &ctx.mul(&hlc, &size)?)?;
-        Ok(())
-    }
-
-    pub(crate) fn has_volume(&self) -> bool {
-        self.volume.compare(&self.zero).is_gt()
-    }
-
-    pub(crate) fn compare(&self, ctx: &PyContext, ema: Dec) -> Result<std::cmp::Ordering> {
-        let weighted_ema = ctx.mul(&ctx.mul(&ema, &self.three)?, &self.volume)?;
-        Ok(weighted_ema.compare(&self.turnover))
-    }
-
-    pub(crate) fn value(&self, ctx: &PyContext) -> Result<Dec> {
-        Ok(ctx.div(&self.turnover, &ctx.mul(&self.three, &self.volume)?)?)
-    }
 }

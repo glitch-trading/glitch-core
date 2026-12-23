@@ -66,6 +66,8 @@ pub enum StudyError {
     WorkerExit(std::process::ExitStatus),
     #[error("worker exceeded the time or output limit")]
     WorkerLimit,
+    #[error("the study declaration has no activity bar threshold")]
+    MissingActivityBars,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

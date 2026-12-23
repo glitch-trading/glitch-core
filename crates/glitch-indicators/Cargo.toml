@@ -1,0 +1,13 @@
+[package]
+name = "glitch-indicators"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+glitch-num = { path = "../glitch-num", version = "=0.1.0" }
