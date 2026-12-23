@@ -12,6 +12,7 @@ pub use margin::{MarginMode, MarginSpec, MarginTier};
 pub const ENGINE_ID: &str = "hourly-paper-v1";
 pub const MODELED_ENGINE_ID: &str = "hourly-paper-v2";
 pub const LEVERAGED_ENGINE_ID: &str = "hourly-paper-v3";
+pub const LIMITS_ENGINE_ID: &str = "hourly-paper-v4";
 const HOURS_PER_YEAR: u32 = 365 * 24;
 
 #[derive(Debug)]
@@ -25,6 +26,19 @@ pub struct VolatilitySizing {
 pub struct PaperModels {
     pub volatility_target: Option<VolatilitySizing>,
     pub impact: Option<ImpactModel>,
+    pub exit_limits: Option<ExitLimits>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExitLimits {
+    pub stop_loss_pct: Option<Dec>,
+    pub take_profit_pct: Option<Dec>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitExit {
+    StopLoss,
+    TakeProfit,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +76,7 @@ pub struct Fill {
     pub fee: Dec,
     pub impact_cost: Dec,
     pub reduce_only: bool,
+    pub exit: Option<LimitExit>,
     pub liquidation: bool,
 }
 
@@ -84,6 +99,7 @@ pub struct Replay {
     pub skipped_entries: usize,
     pub margin_rejections: usize,
     pub closed_pnl: Vec<Dec>,
+    pub stop_and_target_bars: usize,
     pub liquidations: Vec<Liquidation>,
 }
 
@@ -108,6 +124,7 @@ struct Position {
     direction: i8,
     quantity: Dec,
     entry: Dec,
+    reference: Dec,
     cash_before_entry: Dec,
     isolated_margin: Dec,
 }
@@ -253,6 +270,7 @@ impl Account<'_> {
             fee,
             impact_cost,
             reduce_only: true,
+            exit: None,
             liquidation: true,
         };
         record(Execution::Fill(&fill, pnl));
@@ -291,6 +309,113 @@ impl Account<'_> {
         Ok(payment)
     }
 
+    fn close(
+        &mut self,
+        position: Position,
+        time_ms: u64,
+        mark: Dec,
+        exit: Option<LimitExit>,
+        result: &mut Replay,
+        record: &mut impl FnMut(Execution<'_>),
+    ) -> Result<(), Error> {
+        let direction = -position.direction;
+        let price = self.price(mark, direction)?;
+        let notional = product(position.quantity, price)?;
+        let fee = product(notional, self.fee)?;
+        let impact_cost = self.impact_cost(notional)?;
+        let pnl = self.pnl(&position, price)?;
+        self.cash = self
+            .cash
+            .checked_add(&pnl)?
+            .checked_sub(&fee)?
+            .checked_sub(&impact_cost)?;
+        self.equity(mark)?;
+        result
+            .closed_pnl
+            .push(self.cash.checked_sub(&position.cash_before_entry)?);
+        let fill = Fill {
+            time_ms,
+            direction,
+            quantity: position.quantity,
+            price,
+            fee,
+            impact_cost,
+            reduce_only: true,
+            exit,
+            liquidation: false,
+        };
+        record(Execution::Fill(&fill, pnl));
+        result.fills.push(fill);
+        Ok(())
+    }
+
+    fn limit_exit(
+        &mut self,
+        bar: &Bar,
+        limits: &ExitLimits,
+        result: &mut Replay,
+        record: &mut impl FnMut(Execution<'_>),
+    ) -> Result<Option<i8>, Error> {
+        let Some(position) = &self.position else {
+            return Ok(None);
+        };
+        let long = position.direction > 0;
+        let hundred = Dec::parse("100")?;
+        let level = |pct: Option<Dec>, below: bool| -> Result<Option<(Dec, bool)>, NumError> {
+            let Some(pct) = pct else { return Ok(None) };
+            let factor = if below {
+                hundred.checked_sub(&pct)?
+            } else {
+                hundred.checked_add(&pct)?
+            };
+            Ok(Some((position.reference.checked_mul(&factor)?, below)))
+        };
+        let reached = |price: Dec, level: Option<(Dec, bool)>| -> Result<bool, NumError> {
+            let Some((scaled, below)) = level else {
+                return Ok(false);
+            };
+            let ordering = price.checked_mul(&hundred)?.compare(&scaled);
+            Ok(if below {
+                ordering.is_le()
+            } else {
+                ordering.is_ge()
+            })
+        };
+        let stop = level(limits.stop_loss_pct, long)?;
+        let target = level(limits.take_profit_pct, !long)?;
+        let (adverse, favorable) = if long {
+            (bar.low, bar.high)
+        } else {
+            (bar.high, bar.low)
+        };
+        let at_level = |level: Option<(Dec, bool)>| -> Result<Dec, Error> {
+            let (scaled, _) = level.ok_or(Error::InvalidInput)?;
+            Ok(scaled.div_round(&hundred, SCALE, ROUND)?)
+        };
+        let (exit, mark) = if reached(bar.open, stop)? {
+            (LimitExit::StopLoss, bar.open)
+        } else if reached(bar.open, target)? {
+            (LimitExit::TakeProfit, bar.open)
+        } else {
+            match (reached(adverse, stop)?, reached(favorable, target)?) {
+                (true, both) => {
+                    if both {
+                        result.stop_and_target_bars += 1;
+                    }
+                    (LimitExit::StopLoss, at_level(stop)?)
+                }
+                (false, true) => (LimitExit::TakeProfit, at_level(target)?),
+                (false, false) => return Ok(None),
+            }
+        };
+        let Some(position) = self.position.take() else {
+            return Ok(None);
+        };
+        let direction = position.direction;
+        self.close(position, bar.start_ms, mark, Some(exit), result, record)?;
+        Ok(Some(direction))
+    }
+
     fn transition(
         &mut self,
         bar: &Bar,
@@ -300,33 +425,7 @@ impl Account<'_> {
         record: &mut impl FnMut(Execution<'_>),
     ) -> Result<(), Error> {
         if let Some(position) = self.position.take() {
-            let direction = -position.direction;
-            let price = self.price(bar.open, direction)?;
-            let notional = product(position.quantity, price)?;
-            let fee = product(notional, self.fee)?;
-            let impact_cost = self.impact_cost(notional)?;
-            let pnl = self.pnl(&position, price)?;
-            self.cash = self
-                .cash
-                .checked_add(&pnl)?
-                .checked_sub(&fee)?
-                .checked_sub(&impact_cost)?;
-            self.equity(bar.open)?;
-            result
-                .closed_pnl
-                .push(self.cash.checked_sub(&position.cash_before_entry)?);
-            let fill = Fill {
-                time_ms: bar.start_ms,
-                direction,
-                quantity: position.quantity,
-                price,
-                fee,
-                impact_cost,
-                reduce_only: true,
-                liquidation: false,
-            };
-            record(Execution::Fill(&fill, pnl));
-            result.fills.push(fill);
+            self.close(position, bar.start_ms, bar.open, None, result, record)?;
         }
         if desired == 0 {
             return Ok(());
@@ -374,6 +473,7 @@ impl Account<'_> {
             direction: desired,
             quantity,
             entry: price,
+            reference: bar.open,
             cash_before_entry,
             isolated_margin,
         });
@@ -386,6 +486,7 @@ impl Account<'_> {
             fee,
             impact_cost,
             reduce_only: false,
+            exit: None,
             liquidation: false,
         };
         record(Execution::Fill(&fill, self.zero));
@@ -510,8 +611,23 @@ fn simulate_recorded(
     let zero = Dec::parse("0")?;
     let one = Dec::parse("1")?;
     let bps = Dec::parse("10000")?;
+    let limits = models.exit_limits;
+    if let Some(declared) = &limits {
+        let hundred = Dec::parse("100")?;
+        let pcts = [declared.stop_loss_pct, declared.take_profit_pct];
+        if pcts.iter().all(Option::is_none)
+            || pcts
+                .iter()
+                .flatten()
+                .any(|pct| pct.compare(&zero).is_le() || pct.compare(&hundred).is_gt())
+        {
+            return Err(Error::InvalidInput);
+        }
+    }
     let engine_id = if margin.is_some() {
         LEVERAGED_ENGINE_ID
+    } else if limits.is_some() {
+        LIMITS_ENGINE_ID
     } else if models.volatility_target.is_some() || models.impact.is_some() {
         MODELED_ENGINE_ID
     } else {
@@ -545,9 +661,11 @@ fn simulate_recorded(
         skipped_entries: 0,
         margin_rejections: 0,
         closed_pnl: Vec::new(),
+        stop_and_target_bars: 0,
         liquidations: Vec::new(),
     };
     let mut previous = 0;
+    let mut blocked = 0;
     let mut prior_signal = 0;
     let mut funding = funding.iter().peekable();
     let mut bars = bars.iter().zip(signals).peekable();
@@ -561,11 +679,16 @@ fn simulate_recorded(
                 record(Execution::Funding(event.time_ms, paid));
             }
         }
-        let desired = if bars.peek().is_some() {
+        let mut desired = if bars.peek().is_some() {
             prior_signal
         } else {
             0
         };
+        if desired != blocked {
+            blocked = 0;
+        } else {
+            desired = 0;
+        }
         if desired != previous {
             let mut entry_config = config;
             if let Some(model) = &sizing
@@ -585,6 +708,12 @@ fn simulate_recorded(
         }
         previous = desired;
         prior_signal = *signal;
+        if let Some(limits) = &limits
+            && let Some(direction) = account.limit_exit(bar, limits, &mut result, &mut record)?
+        {
+            blocked = direction;
+            previous = 0;
+        }
 
         account.check_extreme(bar, &mut result, &mut record)?;
         while let Some(event) = funding.next_if(|event| event.time_ms < bar.start_ms + HOUR) {
