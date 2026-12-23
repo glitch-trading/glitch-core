@@ -3,7 +3,7 @@ use std::fmt;
 
 use glitch_num::{Dec, NumError, RoundingMode};
 
-use crate::account::Side;
+use crate::account::{AccountSnapshot, Side};
 
 const QUANTUM: i32 = -24;
 
@@ -35,6 +35,14 @@ impl AcceptedLeverage {
     pub fn setting(&self) -> LeverageSetting {
         self.0
     }
+}
+
+// keep: Venue evidence from a position row; instruments without a position have no row.
+#[derive(Clone, Debug)]
+pub struct PositionMargin {
+    pub setting: LeverageSetting,
+    pub max_leverage: u32,
+    pub liquidation_price: Option<Dec>,
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +186,24 @@ impl LeverageGate {
         };
         self.instruments.insert(instrument.to_owned(), next);
         result
+    }
+
+    pub fn observe_snapshot(
+        &mut self,
+        snapshot: &AccountSnapshot,
+    ) -> BTreeMap<String, LeverageError> {
+        // keep: The decoder rejects pre-epoch times; zero is never later than a set request.
+        let at_ms = u64::try_from(snapshot.clock.exchange_ms).unwrap_or(0);
+        let mut errors = BTreeMap::new();
+        for (instrument, margin) in &snapshot.margins {
+            if !self.instruments.contains_key(instrument) {
+                continue;
+            }
+            if let Err(error) = self.observe(instrument, margin.setting, at_ms) {
+                errors.insert(instrument.clone(), error);
+            }
+        }
+        errors
     }
 
     pub fn admit_entry(&self, instrument: &str) -> Result<LeverageSetting, LeverageError> {

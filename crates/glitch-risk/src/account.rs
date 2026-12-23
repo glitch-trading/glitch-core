@@ -2,6 +2,8 @@ use std::{cmp::Ordering, collections::BTreeMap, fmt};
 
 use glitch_num::{Dec, NumError, py_context::PyContext};
 
+use crate::leverage::PositionMargin;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountError(pub String);
 
@@ -241,6 +243,7 @@ pub struct AccountSnapshot {
     pub positions: BTreeMap<String, Dec>,
     pub orders: Vec<OpenOrder>,
     pub marks: BTreeMap<String, Dec>,
+    pub margins: BTreeMap<String, PositionMargin>,
     pub daily_pnl: Option<Dec>,
     pub started: ClockSample,
     pub clock: ClockEvidence,
