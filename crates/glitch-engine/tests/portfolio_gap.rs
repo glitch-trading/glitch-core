@@ -584,3 +584,33 @@ fn a_take_profit_cannot_bind_a_declared_stop_on_either_side() {
         );
     }
 }
+
+// keep: A marketable limit away from the quote moves only the farthest stop; a trigger past the quote is still a take-profit.
+#[test]
+fn a_limit_away_from_the_quote_cannot_turn_a_take_profit_into_a_stop() {
+    let cases = [
+        ("first", "4000", "1.03", "-4000", "1.02", "0.98"),
+        ("second", "-4000", "0.97", "4000", "0.98", "1.02"),
+    ];
+    for (index, (strategy, quantity, limit, cover, take_profit, stop)) in
+        cases.into_iter().enumerate()
+    {
+        let mut policy = policy(Some(14), vec![]);
+        policy.resting_stops = vec![
+            resting(perp(), strategy, "group", cover, take_profit),
+            resting(perp(), strategy, "group", cover, stop),
+        ];
+        let book = plain_book(&format!("limit-away-{index}"), "100000", vec![], vec![])
+            .with_gap_budget(policy)
+            .unwrap();
+        let mut row = on(perp(), strategy, quantity);
+        row.fill_price_ceiling = dec(limit);
+        let result = book.reserve_with_gap(NOW, vec![row.clone()], 1, &stops(STOP));
+        assert!(
+            matches!(&result, Err(Rejection::UnboundStop(id)) if **id == perp()),
+            "{result:?}"
+        );
+        let wider = book.reserve_with_gap(NOW, vec![row], 2, &stops(Some("0.06")));
+        assert_eq!(wider.unwrap(), Admission::Reserved);
+    }
+}

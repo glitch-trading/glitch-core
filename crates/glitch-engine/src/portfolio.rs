@@ -488,6 +488,7 @@ impl AccountBook {
                     exposure,
                     signed,
                     gross: absolute(signed, zero)?,
+                    quote: quote.quote_price,
                     stop_reference,
                 })
             })
@@ -631,15 +632,16 @@ fn bind_stops(
                 continue;
             }
             let remainder = order.quantity.checked_add(&exposure.quantity)?;
-            let (trigger, reference) = (&order.trigger_price, &row.stop_reference);
+            // keep: The loss side is bounded by the quote, not the fill limit; a trigger past the mark is a take-profit.
+            let trigger = &order.trigger_price;
             let fits = if long {
                 remainder.compare(&zero).is_le()
                     && trigger.compare(&farthest).is_ge()
-                    && trigger.compare(reference).is_le()
+                    && trigger.compare(&row.quote).is_le()
             } else {
                 remainder.compare(&zero).is_ge()
                     && trigger.compare(&farthest).is_le()
-                    && trigger.compare(reference).is_ge()
+                    && trigger.compare(&row.quote).is_ge()
             };
             if fits {
                 found = Some(index);
@@ -673,6 +675,7 @@ struct Priced<'a> {
     exposure: &'a Exposure,
     signed: Dec,
     gross: Dec,
+    quote: Dec,
     stop_reference: Dec,
 }
 
