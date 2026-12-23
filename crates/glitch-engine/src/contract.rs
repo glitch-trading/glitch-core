@@ -79,6 +79,7 @@ pub enum Liquidity {
 pub enum FillSource {
     CandleOpen,
     Liquidation,
+    LimitExit,
     BookWalk,
     QueueTrade,
     Settlement,
@@ -573,6 +574,7 @@ fn validate_fill(spec: &EngineSpec, fill: &Fill, zero: &Dec) -> Result<(), Engin
         (FillSource::CandleOpen, Liquidity::Taker, None) if candle => {}
         (FillSource::Liquidation, Liquidity::Taker, None)
             if spec.engine == CANDLE_PERP_LEVERAGED_V1 => {}
+        (FillSource::LimitExit, Liquidity::Taker, None) if candle => {}
         (FillSource::QueueTrade, Liquidity::Maker, Some(_)) if spec.engine == TICK_REPLAY_V1 => {}
         (FillSource::Settlement, Liquidity::Settlement, None)
             if spec.engine == BINARY_BOOK_V1 && fill.pnl.compare(zero).is_eq() => {}
@@ -610,7 +612,12 @@ fn validate_depth(
                 "candle fill is outside the covered next open",
             ));
         }
-        if fill.source == FillSource::Liquidation
+        let inside_bar = match fill.source {
+            FillSource::Liquidation => Some("liquidation fill is outside a covered bar"),
+            FillSource::LimitExit => Some("limit-exit fill is outside a covered bar"),
+            _ => None,
+        };
+        if let Some(message) = inside_bar
             && (fill.time.source_ms != fill.time.effective_ms
                 || fill
                     .time
@@ -619,9 +626,7 @@ fn validate_depth(
                     .and_then(|before| feed.next_open_ms(&fill.instrument, before))
                     != Some(fill.time.effective_ms))
         {
-            return Err(EngineError::Invalid(
-                "liquidation fill is outside a covered bar",
-            ));
+            return Err(EngineError::Invalid(message));
         }
         let Some(id) = fill.depth_id.as_deref() else {
             continue;

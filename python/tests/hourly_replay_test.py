@@ -121,6 +121,19 @@ def test_hourly_exit_limits_reject_invalid_declarations(limits: dict[str, str]) 
         modeled_replay({"exit_limits": limits})
 
 
+@pytest.mark.parametrize(
+    ("limits", "message"),
+    [
+        ({}, r"^exit limits declare neither stop_loss_pct nor take_profit_pct$"),
+        ({"stop_loss_pct": "0"}, r"^exit limit stop_loss_pct must be in \(0, 100\]$"),
+        ({"take_profit_pct": "100.01"}, r"^exit limit take_profit_pct must be in \(0, 100\]$"),
+    ],
+)
+def test_hourly_exit_limit_ranges_name_the_field(limits: dict[str, str], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        modeled_replay({"exit_limits": limits})
+
+
 def test_hourly_exit_limits_fill_inside_the_bar_under_a_new_engine_id() -> None:
     result = json.loads(modeled_replay({**paper_models(), "exit_limits": {"take_profit_pct": "5"}}))
     assert result["engine_id"] == "hourly-paper-v4"
