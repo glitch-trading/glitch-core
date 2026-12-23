@@ -454,7 +454,9 @@ fn account_snapshot_verifies_tracked_instruments_only() {
     let mut gate = LeverageGate::default();
     gate.request(accepted("BTC", cross(20)), 100).unwrap();
     gate.request(accepted("ETH", cross(5)), 100).unwrap();
-    let errors = gate.observe_snapshot(&snapshot(101, &[("BTC", cross(20)), ("SOL", cross(3))]));
+    let errors = gate
+        .observe_snapshot(&snapshot(101, &[("BTC", cross(20)), ("SOL", cross(3))]))
+        .unwrap();
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(gate.admit_entry("BTC"), Ok(cross(20)));
     // keep: No position row means no venue evidence, so ETH stays unverified.
@@ -473,7 +475,9 @@ fn account_snapshot_with_different_leverage_halts_only_that_instrument() {
     let mut gate = LeverageGate::default();
     gate.request(accepted("BTC", cross(20)), 100).unwrap();
     gate.request(accepted("ETH", cross(5)), 100).unwrap();
-    let errors = gate.observe_snapshot(&snapshot(101, &[("BTC", cross(10)), ("ETH", cross(5))]));
+    let errors = gate
+        .observe_snapshot(&snapshot(101, &[("BTC", cross(10)), ("ETH", cross(5))]))
+        .unwrap();
     let halted = LeverageError::Halted {
         instrument: "BTC".into(),
         expected: cross(20),
@@ -488,15 +492,35 @@ fn account_snapshot_with_different_leverage_halts_only_that_instrument() {
 fn account_snapshot_not_after_the_set_request_is_stale() {
     let mut gate = LeverageGate::default();
     gate.request(accepted("BTC", cross(20)), 100).unwrap();
-    for at in [-1, 100] {
-        let errors = gate.observe_snapshot(&snapshot(at, &[("BTC", cross(20))]));
+    let errors = gate.observe_snapshot(&snapshot(100, &[("BTC", cross(20))]));
+    assert_eq!(
+        errors,
+        Ok(BTreeMap::from([(
+            "BTC".to_owned(),
+            LeverageError::StaleSnapshot("BTC".into())
+        )]))
+    );
+    assert_eq!(
+        gate.admit_entry("BTC"),
+        Err(LeverageError::Unverified("BTC".into()))
+    );
+}
+
+#[test]
+fn account_snapshot_before_the_epoch_is_rejected_without_changing_the_gate() {
+    let mut gate = LeverageGate::default();
+    gate.request(accepted("BTC", cross(20)), 100).unwrap();
+    for at in [-1, -86_400_000] {
         assert_eq!(
-            errors,
-            BTreeMap::from([("BTC".to_owned(), LeverageError::StaleSnapshot("BTC".into()))])
+            gate.observe_snapshot(&snapshot(at, &[("BTC", cross(10))])),
+            Err(LeverageError::InvalidSnapshotClock(at))
         );
     }
     assert_eq!(
         gate.admit_entry("BTC"),
         Err(LeverageError::Unverified("BTC".into()))
     );
+    let errors = gate.observe_snapshot(&snapshot(101, &[("BTC", cross(20))]));
+    assert_eq!(errors, Ok(BTreeMap::new()));
+    assert_eq!(gate.admit_entry("BTC"), Ok(cross(20)));
 }

@@ -207,9 +207,10 @@ impl LeverageGate {
     pub fn observe_snapshot(
         &mut self,
         snapshot: &AccountSnapshot,
-    ) -> BTreeMap<String, LeverageError> {
-        // keep: The decoder rejects pre-epoch times; zero is never later than a set request.
-        let at_ms = u64::try_from(snapshot.clock.exchange_ms).unwrap_or(0);
+    ) -> Result<BTreeMap<String, LeverageError>, LeverageError> {
+        let exchange_ms = snapshot.clock.exchange_ms;
+        let at_ms = u64::try_from(exchange_ms)
+            .map_err(|_| LeverageError::InvalidSnapshotClock(exchange_ms))?;
         let mut errors = BTreeMap::new();
         for (instrument, margin) in &snapshot.margins {
             if !self.instruments.contains_key(instrument) {
@@ -219,7 +220,7 @@ impl LeverageGate {
                 errors.insert(instrument.clone(), error);
             }
         }
-        errors
+        Ok(errors)
     }
 
     pub fn admit_entry(&self, instrument: &str) -> Result<LeverageSetting, LeverageError> {
@@ -377,6 +378,7 @@ pub enum LeverageError {
     },
     Unverified(String),
     StaleSnapshot(String),
+    InvalidSnapshotClock(i64),
     Halted {
         instrument: String,
         expected: LeverageSetting,
