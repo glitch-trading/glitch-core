@@ -1,7 +1,7 @@
 import random
 from array import array
 from collections.abc import Callable, Iterator
-from decimal import Decimal
+from decimal import ROUND_UP, Decimal, Inexact, Rounded, getcontext, localcontext
 from typing import Any
 
 import pytest
@@ -202,6 +202,97 @@ def test_sandbox_strategy_cannot_read_before_warmup_or_reach_internals() -> None
         "target = int(ema.value() > 0)", "target = 0\ntry:\n    ema.value()\nexcept ValueError:\n    target = 1"
     )
     assert _signals(caught, batch, None) == array("b", [1] * len(BARS))
-    for statement in ("ema._value", "ema._clock._last", "ema.update.__self__", "Ema.__init__"):
+    for statement in (
+        "ema._value",
+        "ema._clock._last",
+        "ema.update.__self__",
+        "ema.update.__func__",
+        "ema.update.__func__.__globals__",
+        "Ema.__init__",
+        "ema.value.__globals__",
+        "Decimal(1).getcontext",
+        "math.getcontext",
+    ):
         with pytest.raises(ValueError, match="Strategy line"):
             _signals(early.replace("target = int(ema.value() > 0)", f"probe = {statement}\ntarget = 0"), batch, None)
+
+    for handler in ("error.__traceback__", "error.__context__", "error.__cause__"):
+        probe = caught.replace("    target = 1", f"    target = 1\n    probe = {handler}").replace(
+            "except ValueError:", "except ValueError as error:"
+        )
+        with pytest.raises(ValueError, match="Strategy line"):
+            _signals(probe, batch, None)
+    with pytest.raises(NameError, match="getcontext"):
+        _signals(early.replace("target = int(ema.value() > 0)", "probe = getcontext()\ntarget = 0"), batch, None)
+
+
+HOSTILE: list[Callable[[Any], Any]] = [
+    lambda m: m.Ema(1, seed="first").update(1, Decimal("1E+999999999")),
+    lambda m: (lambda rsi: (rsi.update(1, Decimal(0)), rsi.update(2, Decimal("-1E+999999999"))))(m.Rsi(1)),
+    lambda m: m.Atr(1).update(1, Decimal("9.99E+999999"), Decimal("-9.99E+999999"), Decimal(0)),
+    lambda m: m.SessionVwap(DAY_MS).update(1, *[Decimal("9E+999990")] * 4),
+]
+
+
+@pytest.mark.parametrize("index", range(len(HOSTILE)))
+def test_overflow_is_an_indicator_error_like_rust(index: int) -> None:
+    with pytest.raises(ValueError) as native:
+        HOSTILE[index](rust)
+    with pytest.raises(sandbox.IndicatorError) as ported:
+        HOSTILE[index](sandbox)
+    assert str(ported.value) == str(native.value) == "indicator arithmetic: Overflow"
+
+
+@pytest.mark.parametrize(
+    "close", ["1E-999999999", "1E+999999", "1E-999990", "1.000000000000000000000000000000000001E+999998"]
+)
+def test_extreme_exponents_match_rust(close: str) -> None:
+    for name in ("ema_mean_3", "ema_first_3", "rsi_1", "atr_1", "zscore_2", "vwap_day"):
+        native, ported = BUILDERS[name](rust), BUILDERS[name](sandbox)
+        for ts_ms, value in enumerate([Decimal(close), Decimal(close) * 2, Decimal(close), Decimal(1), Decimal(close)]):
+            bar = (value, value, value, value)
+            assert feed(ported, ts_ms, bar) == feed(native, ts_ms, bar), (name, close, ts_ms)
+
+
+def test_overflow_leaves_sandbox_state_unchanged() -> None:
+    ema = sandbox.Ema(2, seed="mean")
+    ema.update(1, Decimal("9.99E+999999"))
+    with pytest.raises(sandbox.IndicatorError, match="Overflow"):
+        ema.update(2, Decimal("9.99E+999999"))
+    assert not ema.ready
+    ema.update(2, Decimal("-9.99E+999999"))
+    assert ema.value() == 0
+
+
+def test_huge_window_does_not_preallocate() -> None:
+    zscore = sandbox.RollingZScore(10**18)
+    zscore.update(1, Decimal(1))
+    assert not zscore.ready
+    with pytest.raises(sandbox.IndicatorError, match="invalid indicator parameter"):
+        sandbox.RollingZScore(1 << 63)
+
+
+def test_sandbox_values_ignore_and_keep_the_global_decimal_context() -> None:
+    before = getcontext().copy()
+    expected = [feed(BUILDERS[name](sandbox), 1, (Decimal(3), Decimal(1), Decimal(2), Decimal(7))) for name in BUILDERS]
+    bars = list(series(0))
+    native = BUILDERS["zscore_48"](rust)
+    series_expected = [feed(native, ts, tuple(bar)) for ts, *bar in bars]
+    hostile_context = getcontext().copy()
+    hostile_context.prec, hostile_context.rounding = 3, ROUND_UP
+    hostile_context.traps[Inexact] = hostile_context.traps[Rounded] = True
+    with localcontext(hostile_context):
+        hostile = [
+            feed(BUILDERS[name](sandbox), 1, (Decimal(3), Decimal(1), Decimal(2), Decimal(7))) for name in BUILDERS
+        ]
+        zscore = BUILDERS["zscore_48"](sandbox)
+        assert [feed(zscore, ts, tuple(bar)) for ts, *bar in bars] == series_expected
+    assert hostile == expected
+    after = getcontext()
+    assert (after.prec, after.rounding, after.Emin, after.Emax, after.traps) == (
+        before.prec,
+        before.rounding,
+        before.Emin,
+        before.Emax,
+        before.traps,
+    )

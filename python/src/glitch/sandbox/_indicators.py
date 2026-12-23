@@ -6,14 +6,6 @@ from collections import deque
 from decimal import ROUND_HALF_EVEN, Context, Decimal, DivisionByZero, InvalidOperation, Overflow
 from typing import Literal
 
-_CTX = Context(
-    prec=28,
-    rounding=ROUND_HALF_EVEN,
-    Emin=-999_999,
-    Emax=999_999,
-    clamp=0,
-    traps=[InvalidOperation, DivisionByZero, Overflow],
-)
 _ZERO = Decimal(0)
 _MAX_DIGITS = 96
 _I64 = 1 << 63
@@ -21,6 +13,49 @@ _I64 = 1 << 63
 
 class IndicatorError(ValueError):
     pass
+
+
+class _Arithmetic:
+    __slots__ = ("_context",)
+
+    def __init__(self) -> None:
+        self._context = Context(
+            prec=28,
+            rounding=ROUND_HALF_EVEN,
+            Emin=-999_999,
+            Emax=999_999,
+            clamp=0,
+            traps=[InvalidOperation, DivisionByZero, Overflow],
+        )
+
+    def _apply(self, name: str, *operands: Decimal) -> Decimal:
+        try:
+            result: Decimal = getattr(self._context, name)(*operands)
+        except DivisionByZero as error:
+            raise IndicatorError("indicator arithmetic: DivisionByZero") from error
+        except Overflow as error:
+            raise IndicatorError("indicator arithmetic: Overflow") from error
+        except InvalidOperation as error:
+            raise IndicatorError("indicator arithmetic: InvalidOperation") from error
+        return result
+
+    def add(self, lhs: Decimal, rhs: Decimal) -> Decimal:
+        return self._apply("add", lhs, rhs)
+
+    def subtract(self, lhs: Decimal, rhs: Decimal) -> Decimal:
+        return self._apply("subtract", lhs, rhs)
+
+    def multiply(self, lhs: Decimal, rhs: Decimal) -> Decimal:
+        return self._apply("multiply", lhs, rhs)
+
+    def divide(self, lhs: Decimal, rhs: Decimal) -> Decimal:
+        return self._apply("divide", lhs, rhs)
+
+    def sqrt(self, value: Decimal) -> Decimal:
+        return self._apply("sqrt", value)
+
+
+_CTX = _Arithmetic()
 
 
 def _parameter(value: int, minimum: int) -> int:
