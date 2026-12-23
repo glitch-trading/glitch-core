@@ -6,6 +6,7 @@ use crate::{CTX, Clock, IndicatorError, Result, integer, zero};
 pub enum EmaSeed {
     Mean,
     First,
+    Expanding,
 }
 
 #[derive(Debug, Clone)]
@@ -40,13 +41,13 @@ impl Ema {
         let count = self.count + 1;
         let mut sum = self.sum;
         let value = match (self.seed, self.value) {
-            (EmaSeed::Mean, _) if count <= self.period => {
+            (EmaSeed::Mean | EmaSeed::Expanding, _) if count <= self.period => {
                 sum = CTX.add(&sum, &input)?;
                 CTX.div(&sum, &integer(count)?)?
             }
             (_, Some(previous)) => self.step(previous, input)?,
             (EmaSeed::First, None) => self.step(input, input)?,
-            (EmaSeed::Mean, None) => return Err(IndicatorError::NotReady),
+            (EmaSeed::Mean | EmaSeed::Expanding, None) => return Err(IndicatorError::NotReady),
         };
         self.count = count;
         self.sum = sum;
@@ -61,18 +62,18 @@ impl Ema {
     }
 
     pub fn ready(&self) -> bool {
-        self.count >= self.period
+        let warmup = match self.seed {
+            EmaSeed::Expanding => 1,
+            EmaSeed::Mean | EmaSeed::First => self.period,
+        };
+        self.count >= warmup
     }
 
     pub fn value(&self) -> Result<Dec> {
-        if !self.ready() {
-            return Err(IndicatorError::NotReady);
+        match self.value {
+            Some(value) if self.ready() => Ok(value),
+            _ => Err(IndicatorError::NotReady),
         }
-        self.warmup_value()
-    }
-
-    pub fn warmup_value(&self) -> Result<Dec> {
-        self.value.ok_or(IndicatorError::NotReady)
     }
 
     pub fn reset(&mut self) -> Result<()> {
