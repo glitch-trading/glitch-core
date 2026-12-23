@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glitch_num::{Dec, py_context::PyContext};
 use glitch_risk::account::{OpenOrder, OrderIdentity, Side, Venue, check_bounded};
+use glitch_risk::leverage::{LeverageSetting, MarginMode, PositionMargin};
 use serde_json::{Map, Value};
 
 use super::{ReadError, error};
@@ -92,6 +93,7 @@ pub(super) struct NativeState {
     pub equity: Dec,
     pub positions: BTreeMap<String, Dec>,
     pub marks: BTreeMap<String, Dec>,
+    pub margins: BTreeMap<String, PositionMargin>,
     pub at: i64,
     pub withdrawable: Dec,
 }
@@ -125,6 +127,7 @@ pub(super) fn state(value: &Value, venue: Venue) -> Result<NativeState, ReadErro
     let mut total = zero;
     let mut positions = BTreeMap::new();
     let mut marks = BTreeMap::new();
+    let mut margins = BTreeMap::new();
     for raw in array(root.get("assetPositions"))? {
         let envelope = Fields::new(raw, "position type", "")?;
         if envelope.get("type") != "oneWay" {
@@ -144,7 +147,7 @@ pub(super) fn state(value: &Value, venue: Venue) -> Result<NativeState, ReadErro
         if size.compare(&zero).is_eq() || !value.compare(&zero).is_gt() {
             return Err(error("Position must have nonzero size and positive value"));
         }
-        validate_position_details(&row)?;
+        margins.insert(symbol.to_owned(), position_margin(&row)?);
         let magnitude = if size.compare(&zero).is_lt() {
             zero.checked_sub(&size)?
         } else {
@@ -163,17 +166,20 @@ pub(super) fn state(value: &Value, venue: Venue) -> Result<NativeState, ReadErro
         equity,
         positions,
         marks,
+        margins,
         at: timestamp(root.get("time"))?,
         withdrawable,
     })
 }
 
-fn validate_position_details(row: &Fields<'_>) -> Result<(), ReadError> {
-    for name in ["entryPx", "liquidationPx"] {
-        if !row.get(name).is_null() {
-            decimal(row.get(name), name, true)?;
-        }
+fn position_margin(row: &Fields<'_>) -> Result<PositionMargin, ReadError> {
+    if !row.get("entryPx").is_null() {
+        decimal(row.get("entryPx"), "entryPx", true)?;
     }
+    let liquidation_price = match row.get("liquidationPx") {
+        Value::Null => None,
+        price => Some(decimal(price, "liquidationPx", true)?),
+    };
     for name in ["marginUsed", "returnOnEquity", "unrealizedPnl"] {
         decimal(row.get(name), name, false)?;
     }
@@ -182,22 +188,33 @@ fn validate_position_details(row: &Fields<'_>) -> Result<(), ReadError> {
         decimal(value, "cumulative funding", false)?;
     }
     let leverage = Fields::new(row.get("leverage"), "type value", "rawUsd")?;
-    if !matches!(leverage.get("type").as_str(), Some("cross" | "isolated"))
-        || !positive_integer(leverage.get("value"))
-    {
-        return Err(error("Malformed leverage"));
-    }
+    let mode = match leverage.get("type").as_str() {
+        Some("cross") => MarginMode::Cross,
+        Some("isolated") => MarginMode::Isolated,
+        _ => return Err(error("Malformed leverage")),
+    };
+    let value =
+        positive_integer(leverage.get("value")).ok_or_else(|| error("Malformed leverage"))?;
     if let Some(raw) = leverage.0.get("rawUsd") {
         decimal(raw, "isolated raw USD", false)?;
     }
-    if !positive_integer(row.get("maxLeverage")) {
-        return Err(error("Malformed maximum leverage"));
-    }
-    Ok(())
+    let max_leverage = positive_integer(row.get("maxLeverage"))
+        .ok_or_else(|| error("Malformed maximum leverage"))?;
+    Ok(PositionMargin {
+        setting: LeverageSetting {
+            mode,
+            leverage: value,
+        },
+        max_leverage,
+        liquidation_price,
+    })
 }
 
-fn positive_integer(value: &Value) -> bool {
-    value.as_u64().is_some_and(|number| number > 0)
+fn positive_integer(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+        .filter(|number| *number > 0)
 }
 
 pub(super) fn orders(value: &Value, at: i64, venue: Venue) -> Result<Vec<OpenOrder>, ReadError> {

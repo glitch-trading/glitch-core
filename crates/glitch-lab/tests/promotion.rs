@@ -283,3 +283,122 @@ fn stored_record_for_a_different_strategy_is_refused_on_read() {
     ));
     assert!(promotion::live_eligible(&registry, &digest).is_err());
 }
+
+const STUDY_TOML: &str = r#"
+id = "promoted-study"
+declared_trials = 1
+splitter = "label_intervals"
+cost_cases = ["archived"]
+delays = ["next_open"]
+controls = ["shift_one_bar"]
+[grid]
+candidate = ["promoted-study"]
+[layers]
+[validation]
+groups = 7
+test_groups = 1
+initial_train_groups = 1
+embargo_ms = 3
+max_label_horizon_ms = 3
+[thresholds]
+signal_shift_bars = "1"
+round_trips = "100"
+cost_multiplier = "2"
+holdout_percent = "30"
+holdout_sharpe = "0.5"
+walk_forward_windows = "6"
+profitable_windows = "5"
+t_statistic = "3.0"
+deflated_sharpe = "0.95"
+"#;
+
+fn lab(home: &std::path::Path, command: &str, target: &str) -> Result<Value, String> {
+    let args = [
+        target.into(),
+        "--home".into(),
+        home.to_str().unwrap().into(),
+        "--json".into(),
+    ];
+    let output = registry_command::dispatch(command, &args)
+        .unwrap()
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::from_str(&output).unwrap())
+}
+
+fn declared_study(status: &str) -> (tempfile::TempDir, Registry, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let declaration = dir.path().join("study.toml");
+    std::fs::write(&declaration, STUDY_TOML).unwrap();
+    let home = dir.path().to_str().unwrap().to_owned();
+    registry_command::dispatch("init", &["--home".into(), home])
+        .unwrap()
+        .unwrap();
+    let registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    let declared = lab(dir.path(), "declare", declaration.to_str().unwrap()).unwrap();
+    assert_eq!(declared["live_eligible"], false);
+    assert_eq!(declared["promotion"], Value::Null);
+    let study = declared["declaration_sha256"].as_str().unwrap().to_owned();
+    let mut verdict_inputs = inputs(SOURCE);
+    verdict_inputs["declaration_sha256"] = study.as_str().into();
+    gated_with(&registry, &study, status, verdict_inputs);
+    (dir, registry, study)
+}
+
+#[test]
+fn study_reports_derive_live_eligibility_from_the_promotion_record() {
+    let (dir, mut registry, _) = declared_study("PASS");
+    let declaration = dir.path().join("study.toml");
+    let reports = || {
+        [
+            lab(dir.path(), "declare", declaration.to_str().unwrap()),
+            lab(dir.path(), "plan", "promoted-study"),
+            lab(dir.path(), "ledger", "promoted-study"),
+        ]
+        .map(Result::unwrap)
+    };
+    for report in reports() {
+        assert_eq!(report["live_eligible"], false);
+    }
+
+    gated(&registry, STUDY, "PASS");
+    promotion::promote(&mut registry, 10, request(SOURCE)).unwrap();
+    for report in reports() {
+        assert_eq!(report["live_eligible"], false);
+        assert_eq!(report["promotion"], Value::Null);
+    }
+
+    let (dir, mut registry, study) = declared_study("PASS");
+    let record = promotion::promote(
+        &mut registry,
+        10,
+        Request {
+            declaration_sha256: study,
+            ..request(SOURCE)
+        },
+    )
+    .unwrap();
+    let reports =
+        ["plan", "ledger"].map(|command| lab(dir.path(), command, "promoted-study").unwrap());
+    for report in reports {
+        assert_eq!(report["live_eligible"], true);
+        assert_eq!(report["promotion"], serde_json::to_value(&record).unwrap());
+    }
+}
+
+#[test]
+fn study_report_fails_closed_on_a_record_without_a_passing_verdict() {
+    let (dir, registry, study) = declared_study("FAIL");
+    let digest = promotion::strategy_sha256(SOURCE);
+    let forged = json!({
+        "identity": format!("live_promotion:{digest}"), "kind": "live_promotion",
+        "strategy_sha256": digest, "declaration_sha256": study, "gate_inputs_sha256": "4".repeat(64),
+        "gates_passed": ["holdout_sharpe", "look_ahead"], "instruments": ["BTC"],
+        "limits": {"max_leverage": "2", "max_position_notional_usd": "500", "max_daily_loss_usd": "50"},
+        "approved_by": "owner", "approved_at_ms": 10,
+    });
+    registry.append(Table::Artifacts, 10, &forged).unwrap();
+    for command in ["plan", "ledger"] {
+        let error = lab(dir.path(), command, "promoted-study").unwrap_err();
+        assert!(error.contains("no stored PASS gate verdict"), "{error}");
+    }
+}

@@ -1,12 +1,16 @@
 #![allow(clippy::unwrap_used)]
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use glitch_num::Dec;
-use glitch_risk::account::Side;
+use glitch_risk::account::{
+    AccountSnapshot, Binding, ClockEvidence, ClockSample, Network, Side, Venue,
+};
 use glitch_risk::leverage::{
     AcceptedLeverage, InstrumentMargin, LeverageError, LeverageGate, LeverageLimits,
-    LeverageSetting, MarginMode, Projection, check_liquidation_drift, check_pre_trade,
+    LeverageSetting, MarginMode, PositionMargin, Projection, check_liquidation_drift,
+    check_pre_trade,
 };
 
 fn d(value: &str) -> Dec {
@@ -398,5 +402,101 @@ fn reconciliation_flags_liquidation_drift_beyond_tolerance() {
     assert_eq!(
         check_liquidation_drift(&d("96.2"), &d("96.2"), &d("0")),
         Ok(())
+    );
+}
+
+fn snapshot(at: i64, margins: &[(&str, LeverageSetting)]) -> AccountSnapshot {
+    let clock = ClockSample {
+        unix_micros: at * 1000,
+        monotonic_micros: 0,
+    };
+    AccountSnapshot {
+        binding: Binding::new(
+            Network::Mainnet,
+            "0x00000000000000000000000000000000000000ab",
+        )
+        .unwrap(),
+        venue: Venue::Default,
+        equity: d("1000"),
+        positions: margins
+            .iter()
+            .map(|(symbol, _)| ((*symbol).to_owned(), d("1")))
+            .collect(),
+        orders: Vec::new(),
+        marks: margins
+            .iter()
+            .map(|(symbol, _)| ((*symbol).to_owned(), d("100")))
+            .collect(),
+        margins: margins
+            .iter()
+            .map(|(symbol, setting)| {
+                let margin = PositionMargin {
+                    setting: *setting,
+                    max_leverage: 40,
+                    liquidation_price: Some(d("60")),
+                };
+                ((*symbol).to_owned(), margin)
+            })
+            .collect(),
+        daily_pnl: None,
+        started: clock,
+        clock: ClockEvidence {
+            exchange_ms: at,
+            received: clock,
+        },
+        withdrawable: d("1000"),
+        opening_equity: None,
+    }
+}
+
+#[test]
+fn account_snapshot_verifies_tracked_instruments_only() {
+    let mut gate = LeverageGate::default();
+    gate.request(accepted("BTC", cross(20)), 100).unwrap();
+    gate.request(accepted("ETH", cross(5)), 100).unwrap();
+    let errors = gate.observe_snapshot(&snapshot(101, &[("BTC", cross(20)), ("SOL", cross(3))]));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(gate.admit_entry("BTC"), Ok(cross(20)));
+    // keep: No position row means no venue evidence, so ETH stays unverified.
+    assert_eq!(
+        gate.admit_entry("ETH"),
+        Err(LeverageError::Unverified("ETH".into()))
+    );
+    assert_eq!(
+        gate.admit_entry("SOL"),
+        Err(LeverageError::Unverified("SOL".into()))
+    );
+}
+
+#[test]
+fn account_snapshot_with_different_leverage_halts_only_that_instrument() {
+    let mut gate = LeverageGate::default();
+    gate.request(accepted("BTC", cross(20)), 100).unwrap();
+    gate.request(accepted("ETH", cross(5)), 100).unwrap();
+    let errors = gate.observe_snapshot(&snapshot(101, &[("BTC", cross(10)), ("ETH", cross(5))]));
+    let halted = LeverageError::Halted {
+        instrument: "BTC".into(),
+        expected: cross(20),
+        observed: cross(10),
+    };
+    assert_eq!(errors, BTreeMap::from([("BTC".to_owned(), halted.clone())]));
+    assert_eq!(gate.admit_entry("BTC"), Err(halted));
+    assert_eq!(gate.admit_entry("ETH"), Ok(cross(5)));
+}
+
+#[test]
+fn account_snapshot_not_after_the_set_request_is_stale() {
+    let mut gate = LeverageGate::default();
+    gate.request(accepted("BTC", cross(20)), 100).unwrap();
+    for at in [-1, 100] {
+        let errors = gate.observe_snapshot(&snapshot(at, &[("BTC", cross(20))]));
+        assert_eq!(
+            errors,
+            BTreeMap::from([("BTC".to_owned(), LeverageError::StaleSnapshot("BTC".into()))])
+        );
+    }
+    assert_eq!(
+        gate.admit_entry("BTC"),
+        Err(LeverageError::Unverified("BTC".into()))
     );
 }

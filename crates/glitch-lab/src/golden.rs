@@ -2,8 +2,8 @@ use std::{io, path::Path};
 
 use glitch_canon::{Jcs, Strict, sha256_hex};
 use glitch_engine::contract::{
-    CANDLE_PERP_V1, CostModel as EngineCosts, EngineSpec, Event, FundingPolicy, Side,
-    TerminalPolicy, check_conformance,
+    CANDLE_PERP_V1, CostModel as EngineCosts, Engine, EngineResult, EngineSpec, Event,
+    FundingPolicy, Side, TerminalPolicy, check_conformance,
 };
 use glitch_engine::hourly_paper::{
     self, Bar, CandleEngine, CandleFeed, CandlePipeline, Config, Funding, Replay,
@@ -223,10 +223,12 @@ fn summary(replay: &Replay) -> Result<Summary> {
     })
 }
 
-fn check_candle_adapter(inputs: &Inputs, config: Config, seed: u32, replay: &Replay) -> Result<()> {
-    let zero = Dec::parse("0")?;
+fn candle_report<E>(engine: &E, inputs: &Inputs, config: Config, seed: u32) -> Result<EngineResult>
+where
+    E: Engine<Feed = CandleFeed, Pipeline = CandlePipeline>,
+{
     let spec = EngineSpec {
-        engine: CANDLE_PERP_V1.into(),
+        engine: engine.engine_id().into(),
         costs: EngineCosts {
             fee_bps_taker: Some(config.fee_bps),
             slippage_bps: config.slippage_bps,
@@ -239,10 +241,10 @@ fn check_candle_adapter(inputs: &Inputs, config: Config, seed: u32, replay: &Rep
             regime_tag: None,
         },
         terminal_policy: TerminalPolicy::LastCoveredOpenAfterBoundaryFundingNoNewEntry,
-        reconciliation_tolerance: zero,
+        reconciliation_tolerance: Dec::parse("0")?,
         seed: Some(seed.into()),
     };
-    let report = check_conformance(&CandleEngine, &spec, || {
+    Ok(check_conformance(engine, &spec, || {
         (
             CandleFeed::new("BTC".into(), inputs.bars.clone(), inputs.funding.clone()),
             CandlePipeline {
@@ -253,7 +255,12 @@ fn check_candle_adapter(inputs: &Inputs, config: Config, seed: u32, replay: &Rep
                 size_decimals: config.size_decimals,
             },
         )
-    })?;
+    })?)
+}
+
+fn check_candle_adapter(inputs: &Inputs, config: Config, seed: u32, replay: &Replay) -> Result<()> {
+    let zero = Dec::parse("0")?;
+    let report = candle_report(&CandleEngine, inputs, config, seed)?;
     let ledger = report.ledger();
     let mut fills = Vec::new();
     let mut funding_paid = zero;
@@ -367,9 +374,41 @@ pub fn check(root: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glitch_engine::contract::CANDLE_PERP_LEVERAGED_V1;
     use glitch_engine::hourly_paper::{
-        LEVERAGED_ENGINE_ID, MarginMode, MarginSpec, MarginTier, simulate_leveraged,
+        LEVERAGED_ENGINE_ID, LeveragedCandleEngine, MarginMode, MarginSpec, MarginTier,
+        simulate_leveraged,
     };
+
+    #[test]
+    fn leveraged_candle_adapter_reproduces_the_one_x_contract_ledger() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/hourly-replay");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(root)? {
+            let fixture: Fixture = Strict::decode(&std::fs::read(entry?.path())?)?;
+            let inputs = build(fixture.pipeline)?;
+            let config = fixture.cost_model.config()?;
+            let seed = fixture.pipeline.seed;
+            let expected = candle_report(&CandleEngine, &inputs, config, seed)?;
+            let tiers = [MarginTier {
+                lower_bound: Dec::parse("0")?,
+                max_leverage: 40,
+            }];
+            for mode in [MarginMode::Cross, MarginMode::Isolated] {
+                let margin = MarginSpec::hyperliquid(mode, &tiers, Dec::parse("4.5")?)?;
+                let engine = LeveragedCandleEngine(margin);
+                let report = candle_report(&engine, &inputs, config, seed)?;
+                assert_eq!(report.spec().engine, CANDLE_PERP_LEVERAGED_V1);
+                assert_eq!(
+                    serde_json::to_vec(report.ledger())?,
+                    serde_json::to_vec(expected.ledger())?
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked > 0);
+        Ok(())
+    }
 
     #[test]
     fn leveraged_engine_reproduces_the_committed_one_x_ledger() -> Result<()> {

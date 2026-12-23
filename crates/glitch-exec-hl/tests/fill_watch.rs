@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, reason = "synthetic fixtures")]
 
-use glitch_exec_hl::{Fill, FillWatch, FillWatchError, parse_fills};
+use glitch_exec_hl::{CHECKED_FILL_CAPACITY, Fill, FillWatch, FillWatchError, parse_fills};
 use glitch_journal::{Binding, Error, Intent, Journal, Market, Side};
 use glitch_num::Dec;
 use tempfile::{TempDir, tempdir};
@@ -311,12 +311,6 @@ fn checked_fills_are_pruned_and_the_watermark_only_advances() {
     watch.check_snapshot(&mut journal, &both, LATER_MS).unwrap();
     assert_eq!(watch.since_ms(), 5_000);
     watch
-        .record(
-            &mut journal,
-            fills(&[fill(1, "0.02", 1_500)]).into_iter().next().unwrap(),
-        )
-        .unwrap();
-    watch
         .check_snapshot(&mut journal, &fills(&[fill(2, "0.01", 9_000)]), 20_000)
         .unwrap();
     assert_eq!(watch.since_ms(), 15_000);
@@ -343,4 +337,103 @@ fn venue_duplicate_with_different_details_halts() {
         &journal,
         "venue repeated a fill with different details",
     );
+}
+
+fn one(item: String) -> Fill {
+    fills(&[item]).into_iter().next().unwrap()
+}
+
+#[test]
+fn replayed_checked_fill_with_different_details_halts() {
+    for changed in [
+        fill(1, "0.02", 1_500),
+        fill_with_fee(1, "0.01", 1_500, "0.2"),
+        fill(1, "0.01", 1_400),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut journal = journal(&dir);
+        let mut watch = self::watch(&journal);
+        watch
+            .record(&mut journal, one(fill(1, "0.01", 1_500)))
+            .unwrap();
+        watch
+            .check_snapshot(&mut journal, &fills(&[fill(1, "0.01", 1_500)]), LATER_MS)
+            .unwrap();
+        watch
+            .record(&mut journal, one(fill(1, "0.010", 1_500)))
+            .unwrap();
+        assert_eq!(watch.unverified_replays(), 0);
+        assert_halted(
+            watch.record(&mut journal, one(changed)),
+            &journal,
+            "account stream repeated a fill with different details",
+        );
+    }
+}
+
+#[test]
+fn replay_older_than_the_retained_digest_is_counted() {
+    let dir = tempdir().unwrap();
+    let mut journal = journal(&dir);
+    journal.advance_fill_watermark(LATER_MS).unwrap();
+    let mut watch = self::watch(&journal);
+    watch
+        .record(&mut journal, one(fill(1, "0.01", 1_500)))
+        .unwrap();
+    assert_eq!(watch.unverified_replays(), 1);
+    assert_eq!(journal.halt_reason().unwrap(), None);
+
+    let dir = tempdir().unwrap();
+    let mut journal = self::journal(&dir);
+    let mut watch = self::watch(&journal);
+    let streamed: Vec<_> = (0..=CHECKED_FILL_CAPACITY as u64)
+        .map(|tid| fill(tid, "0.01", 2_000 + i64::try_from(tid).unwrap()))
+        .collect();
+    let snapshot = fills(&streamed);
+    for fill in snapshot.clone() {
+        watch.record(&mut journal, fill).unwrap();
+    }
+    watch
+        .check_snapshot(&mut journal, &snapshot, 100_000)
+        .unwrap();
+    watch
+        .record(&mut journal, one(fill(0, "0.02", 2_000)))
+        .unwrap();
+    assert_eq!(watch.unverified_replays(), 1);
+    assert_eq!(journal.halt_reason().unwrap(), None);
+    assert_halted(
+        watch.record(&mut journal, one(fill(1, "0.02", 2_001))),
+        &journal,
+        "account stream repeated a fill with different details",
+    );
+}
+
+#[test]
+fn negative_start_is_rejected() {
+    let dir = tempdir().unwrap();
+    let journal = journal(&dir);
+    assert!(matches!(
+        FillWatch::open(&journal, -1, GRACE_MS),
+        Err(FillWatchError::InvalidWindow)
+    ));
+    assert!(FillWatch::open(&journal, 0, 0).is_ok());
+}
+
+#[test]
+fn watermark_rejects_a_negative_value_and_a_halted_journal() {
+    let dir = tempdir().unwrap();
+    let mut journal = journal(&dir);
+    assert!(matches!(
+        journal.advance_fill_watermark(-1),
+        Err(Error::InvalidInput)
+    ));
+    assert_eq!(journal.fill_watermark().unwrap(), None);
+    journal.advance_fill_watermark(0).unwrap();
+
+    journal.halt("operator review").unwrap();
+    assert!(matches!(
+        journal.advance_fill_watermark(LATER_MS),
+        Err(Error::Halted)
+    ));
+    assert_eq!(journal.fill_watermark().unwrap(), Some(0));
 }

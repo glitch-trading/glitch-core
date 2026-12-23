@@ -24,6 +24,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "IntentLog::append (preallocated record + fdatasync)",
         &mut log(dir.path(), samples)?,
     );
+    report(
+        "record_logged_intent (checks + IntentLog::append; projection after send)",
+        &mut logged(dir.path(), samples)?,
+    );
     Ok(())
 }
 
@@ -57,6 +61,27 @@ fn log(dir: &Path, samples: usize) -> Result<Vec<Duration>, Box<dyn std::error::
         let start = Instant::now();
         log.append(&intent)?;
         let elapsed = start.elapsed();
+        if index >= WARMUP {
+            timings.push(elapsed);
+        }
+    }
+    Ok(timings)
+}
+
+fn logged(dir: &Path, samples: usize) -> Result<Vec<Duration>, Box<dyn std::error::Error>> {
+    let binding = Binding::new(Market::Hyperliquid, "latency", "example-account")?;
+    let mut journal = Journal::open(&dir.join("logged.sqlite3"), &binding)?;
+    let mut log = IntentLog::create(&dir.join("logged.log"), &binding, (WARMUP + samples) as u64)?;
+    let (price, quantity) = (Dec::parse("100.5")?, Dec::parse("0.01")?);
+    let mut timings = Vec::with_capacity(samples);
+    for index in 0..WARMUP + samples {
+        let id = format!("latency-{index:08}");
+        let intent = Intent::new(&id, "BTC", Side::Buy, price, quantity, false)?;
+        let start = Instant::now();
+        let _permit = journal.record_logged_intent(&mut log, &intent)?;
+        let elapsed = start.elapsed();
+        journal.project(&mut log)?;
+        journal.mark(&id, Outcome::Rejected)?;
         if index >= WARMUP {
             timings.push(elapsed);
         }
