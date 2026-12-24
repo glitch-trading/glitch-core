@@ -279,24 +279,42 @@ fn verdict_inputs_must_match_their_digest() {
     }
 }
 
-#[test]
-fn stored_record_for_a_different_strategy_is_refused_on_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
-    gated(&registry, STUDY, "PASS");
-    let digest = promotion::strategy_sha256(OTHER);
-    let forged = json!({
-        "identity": format!("live_promotion:{digest}"), "kind": "live_promotion",
+fn store(registry: &Registry, digest: &str, kind: &str) {
+    let record = json!({
+        "identity": format!("live_promotion:{digest}"), "kind": kind,
         "strategy_sha256": digest, "declaration_sha256": STUDY,
         "gate_inputs_sha256": inputs_sha256(&inputs(SOURCE)),
         "gates_passed": ["holdout_sharpe", "look_ahead"], "instruments": ["BTC"],
         "limits": {"max_leverage": "2", "max_position_notional_usd": "500", "max_daily_loss_usd": "50"},
         "approved_by": "owner", "approved_at_ms": 10,
     });
-    registry.append(Table::Artifacts, 10, &forged).unwrap();
+    registry.append(Table::Artifacts, 10, &record).unwrap();
+}
+
+#[test]
+fn stored_record_for_a_different_strategy_is_refused_on_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+    let digest = promotion::strategy_sha256(OTHER);
+    store(&registry, &digest, "live_promotion");
     assert!(matches!(
         promotion::require(&registry, OTHER),
         Err(Error::StrategyMismatch { .. })
+    ));
+    assert!(promotion::live_eligible(&registry, &digest).is_err());
+}
+
+#[test]
+fn stored_record_of_another_kind_is_refused_on_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+    let digest = promotion::strategy_sha256(SOURCE);
+    store(&registry, &digest, "live_promotion_draft");
+    assert!(matches!(
+        promotion::require(&registry, SOURCE),
+        Err(Error::Invalid(_))
     ));
     assert!(promotion::live_eligible(&registry, &digest).is_err());
 }
