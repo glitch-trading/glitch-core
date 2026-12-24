@@ -808,8 +808,9 @@ fn replay(
 #[cfg(test)]
 mod tests {
     use super::{
-        Bar, Config, Error, ExitLimits, HOUR, LimitExit, MarginMode, MarginSpec, MarginTier,
-        PaperModels, Replay, replay, simulate_recorded,
+        Bar, Config, Error, ExitLimits, HOUR, ImpactModel, LEVERAGED_ENGINE_ID,
+        LEVERAGED_MODELED_ENGINE_ID, LimitExit, MarginMode, MarginSpec, MarginTier, PaperModels,
+        Replay, replay, simulate_recorded,
     };
     use glitch_num::Dec;
 
@@ -894,6 +895,51 @@ mod tests {
             |_| {},
         );
         assert!(matches!(result, Err(Error::InvalidInput)));
+        Ok(())
+    }
+
+    #[test]
+    fn leverage_with_limits_and_paper_models_keeps_the_stop_and_records_impact() -> Result<(), Error>
+    {
+        let spec = margin(MarginMode::Cross)?;
+        let run = |models: PaperModels| {
+            replay(
+                &bars(["100", "101", "90", "95"])?,
+                &[],
+                &[1; 4],
+                config()?,
+                models,
+                Some(&spec),
+                |_| {},
+            )
+        };
+        assert_eq!(run(limits("5", None)?)?.engine_id, LEVERAGED_ENGINE_ID);
+        let modeled = || {
+            Ok::<_, Error>(PaperModels {
+                impact: Some(ImpactModel::new(dec("1")?, dec("0.1")?, dec("9990000")?)?),
+                ..limits("5", None)?
+            })
+        };
+        let replay = run(modeled()?)?;
+        assert_eq!(replay.engine_id, LEVERAGED_MODELED_ENGINE_ID);
+        let [entry, exit] = replay.fills.as_slice() else {
+            return Err(Error::InvalidInput);
+        };
+        assert_eq!(exit.exit, Some(LimitExit::StopLoss));
+        assert!(!exit.liquidation);
+        assert!(entry.impact_cost.compare(&dec("0")?).is_gt());
+        assert!(exit.impact_cost.compare(&dec("0")?).is_gt());
+        assert!(replay.liquidations.is_empty());
+        let refused = simulate_recorded(
+            &bars(["100", "101", "90", "95"])?,
+            &[],
+            &[1; 4],
+            config()?,
+            modeled()?,
+            Some(&spec),
+            |_| {},
+        );
+        assert!(matches!(refused, Err(Error::InvalidInput)));
         Ok(())
     }
 
