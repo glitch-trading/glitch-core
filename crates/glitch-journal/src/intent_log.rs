@@ -9,12 +9,14 @@ pub const RECORD_BYTES: usize = 256;
 pub const MAX_CAPACITY: u64 = 1 << 20;
 const HEADER_MAGIC: &[u8; 4] = b"GJIL";
 const RECORD_MAGIC: &[u8; 4] = b"GJIR";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const ID_BYTES: usize = 16;
 const BODY: usize = RECORD_BYTES - 4;
 
 pub struct IntentLog {
     file: File,
     binding: Binding,
+    id: [u8; ID_BYTES],
     capacity: u64,
     intents: Vec<Intent>,
     ids: HashSet<String>,
@@ -27,9 +29,12 @@ impl IntentLog {
         if capacity == 0 || capacity > MAX_CAPACITY {
             return Err(Error::InvalidInput);
         }
+        let mut id = [0; ID_BYTES];
+        getrandom::fill(&mut id).map_err(std::io::Error::other)?;
         let mut header = Writer::new(HEADER_MAGIC);
         header.bytes(&VERSION.to_le_bytes());
         header.bytes(&capacity.to_le_bytes());
+        header.bytes(&id);
         header.bytes(&[market_code(binding.market())]);
         header.text(binding.network())?;
         header.text(binding.account())?;
@@ -56,6 +61,7 @@ impl IntentLog {
         Ok(Self {
             file,
             binding: binding.clone(),
+            id,
             capacity,
             intents: Vec::new(),
             ids: HashSet::new(),
@@ -82,6 +88,7 @@ impl IntentLog {
         if capacity != slots.len() as u64 {
             return Err(Error::Format);
         }
+        let id = header.array()?;
         let saved = (header.u8()?, header.text()?, header.text()?);
         if saved
             != (
@@ -113,6 +120,7 @@ impl IntentLog {
         Ok(Self {
             file,
             binding: binding.clone(),
+            id,
             capacity,
             intents,
             ids,
@@ -164,6 +172,10 @@ impl IntentLog {
 
     pub fn binding(&self) -> &Binding {
         &self.binding
+    }
+
+    pub(crate) fn id(&self) -> &[u8] {
+        &self.id
     }
 
     pub(crate) fn mark_projected(&mut self) {

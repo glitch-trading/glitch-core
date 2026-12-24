@@ -262,6 +262,8 @@ pub enum Error {
     LogFull,
     #[error("intent log write outcome is uncertain; reopen to rescan")]
     LogUncertain,
+    #[error("journal is bound to an intent log; record intents through it")]
+    LogBound,
     #[error("opening equity disagrees with the immutable daily opening")]
     DailyOpeningConflict,
     #[error("journal I/O failed")]
@@ -390,6 +392,7 @@ impl Journal {
         }
         tx.execute_batch(include_str!("compound.sql"))?;
         tx.execute_batch(include_str!("fill_watermark.sql"))?;
+        tx.execute_batch(include_str!("intent_log.sql"))?;
         if binding.tracks_cumulative_fills() && version < 2 {
             tx.execute_batch(
                 "ALTER TABLE events ADD COLUMN cumulative_fill TEXT;
@@ -518,6 +521,7 @@ impl Journal {
     pub fn record_intent<'a>(&'a mut self, intent: &'a Intent) -> Result<SendPermit<'a>, Error> {
         let tx = self.db.transaction()?;
         require_running(&tx)?;
+        refuse_bound_log(&tx)?;
         if current_state(&tx, &intent.client_id)?.is_some()
             || compound::exists(&tx, &intent.client_id)?
         {
@@ -540,19 +544,19 @@ impl Journal {
         log: &mut IntentLog,
         intent: &'a Intent,
     ) -> Result<SendPermit<'a>, Error> {
-        if log.binding() != &self.binding {
-            return Err(Error::Binding);
-        }
-        require_running(&self.db)?;
+        let tx = self.db.transaction()?;
+        bind_log(&tx, &self.binding, log)?;
+        require_running(&tx)?;
         if log.contains(&intent.client_id)
-            || current_state(&self.db, &intent.client_id)?.is_some()
-            || compound::exists(&self.db, &intent.client_id)?
+            || current_state(&tx, &intent.client_id)?.is_some()
+            || compound::exists(&tx, &intent.client_id)?
         {
             return Err(Error::Duplicate);
         }
-        if !log.is_projected() || !lookup_ids(&self.db)?.is_empty() {
+        if !log.is_projected() || !lookup_ids(&tx)?.is_empty() {
             return Err(Error::Unresolved);
         }
+        tx.commit()?;
         log.append(intent)?;
         Ok(SendPermit {
             binding: &self.binding,
@@ -561,10 +565,8 @@ impl Journal {
     }
 
     pub fn project(&mut self, log: &mut IntentLog) -> Result<(), Error> {
-        if log.binding() != &self.binding {
-            return Err(Error::Binding);
-        }
         let tx = self.db.transaction()?;
+        bind_log(&tx, &self.binding, log)?;
         let mut conflict = false;
         for intent in log.intents() {
             match saved_intent(&tx, &intent.client_id)? {
@@ -837,6 +839,30 @@ fn lookup_ids(db: &Connection) -> Result<Vec<String>, Error> {
     Ok(query
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?)
+}
+
+fn bind_log(db: &Connection, binding: &Binding, log: &IntentLog) -> Result<(), Error> {
+    if log.binding() != binding {
+        return Err(Error::Binding);
+    }
+    let saved: Option<Vec<u8>> = db
+        .query_row("SELECT log_id FROM intent_log", [], |r| r.get(0))
+        .optional()?;
+    match saved {
+        Some(saved) if saved != log.id() => Err(Error::Binding),
+        Some(_) => Ok(()),
+        None => {
+            db.execute("INSERT INTO intent_log VALUES (1, ?1)", [log.id()])?;
+            Ok(())
+        }
+    }
+}
+
+fn refuse_bound_log(db: &Connection) -> Result<(), Error> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM intent_log)", [], |r| r.get(0))? {
+        return Err(Error::LogBound);
+    }
+    Ok(())
 }
 
 fn require_running(db: &Connection) -> Result<(), Error> {
