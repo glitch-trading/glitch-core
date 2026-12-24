@@ -2,7 +2,7 @@
 
 use glitch_canon::sha256_hex;
 use glitch_lab::{
-    promotion::{self, Error, Limits, Request},
+    promotion::{self, Bounds, Error, Limits, Request, Status},
     registry_command,
 };
 use glitch_store::{Registry, Table};
@@ -48,6 +48,22 @@ fn gated_with(registry: &Registry, study: &str, status: &str, inputs: Value) {
         .unwrap();
 }
 
+const LIMITS: &str = r#"
+[operator]
+max_leverage = "10"
+max_position_notional_usd = "1000"
+max_daily_loss_usd = "100"
+
+[venue_max_leverage]
+BTC = 40
+ETH = 25
+SOL = 2
+"#;
+
+fn bounds() -> Bounds {
+    Bounds::parse(LIMITS).unwrap()
+}
+
 fn request(source: &[u8]) -> Request {
     Request {
         strategy_sha256: promotion::strategy_sha256(source),
@@ -81,7 +97,7 @@ fn promotion_binds_the_exact_source_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
     gated(&registry, STUDY, "PASS");
-    let record = promotion::promote(&mut registry, 10, request(SOURCE)).unwrap();
+    let record = promotion::promote(&mut registry, 10, request(SOURCE), &bounds()).unwrap();
 
     assert_eq!(promotion::require(&registry, SOURCE).unwrap(), record);
     assert_eq!(record.gates_passed, ["holdout_sharpe", "look_ahead"]);
@@ -104,12 +120,12 @@ fn promotion_requires_a_stored_passing_gate_verdict() {
     let dir = tempfile::tempdir().unwrap();
     let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
     assert!(matches!(
-        promotion::promote(&mut registry, 10, request(SOURCE)),
+        promotion::promote(&mut registry, 10, request(SOURCE), &bounds()),
         Err(Error::NotPassed(_))
     ));
     gated(&registry, STUDY, "FAIL");
     assert!(matches!(
-        promotion::promote(&mut registry, 10, request(SOURCE)),
+        promotion::promote(&mut registry, 10, request(SOURCE), &bounds()),
         Err(Error::NotPassed(_))
     ));
     assert!(registry.records(Table::Artifacts).unwrap().is_empty());
@@ -124,6 +140,7 @@ fn promotion_rejects_missing_limits_and_conflicting_records() {
         |r: &mut Request| r.instruments.clear(),
         |r: &mut Request| r.instruments.push("BTC".into()),
         |r: &mut Request| r.limits.max_leverage = "0".into(),
+        |r: &mut Request| r.limits.max_leverage = "x".into(),
         |r: &mut Request| r.limits.max_daily_loss_usd = "-5".into(),
         |r: &mut Request| r.limits.max_position_notional_usd = "NaN".into(),
         |r: &mut Request| r.approved_by = " ".into(),
@@ -131,17 +148,17 @@ fn promotion_rejects_missing_limits_and_conflicting_records() {
         let mut invalid = request(SOURCE);
         change(&mut invalid);
         assert!(matches!(
-            promotion::promote(&mut registry, 10, invalid),
+            promotion::promote(&mut registry, 10, invalid, &bounds()),
             Err(Error::Invalid(_))
         ));
     }
     assert!(registry.records(Table::Artifacts).unwrap().is_empty());
 
-    promotion::promote(&mut registry, 10, request(SOURCE)).unwrap();
+    promotion::promote(&mut registry, 10, request(SOURCE), &bounds()).unwrap();
     let mut wider = request(SOURCE);
     wider.limits.max_leverage = "5".into();
     assert!(matches!(
-        promotion::promote(&mut registry, 11, wider),
+        promotion::promote(&mut registry, 11, wider, &bounds()),
         Err(Error::AlreadyPromoted(_))
     ));
     assert_eq!(registry.records(Table::Artifacts).unwrap().len(), 1);
@@ -172,7 +189,7 @@ fn eligibility_command_reports_the_promotion() {
     assert_eq!(eligibility()["promotion"], Value::Null);
 
     registry = Registry::open_rw(&registry_path).unwrap();
-    promotion::promote(&mut registry, 10, request(SOURCE)).unwrap();
+    promotion::promote(&mut registry, 10, request(SOURCE), &bounds()).unwrap();
     drop(registry);
     let report = eligibility();
     assert_eq!(report["live_eligible"], true);
@@ -210,7 +227,7 @@ fn passing_study_cannot_promote_a_different_strategy() {
     let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
     gated(&registry, STUDY, "PASS");
 
-    let error = promotion::promote(&mut registry, 10, request(OTHER)).unwrap_err();
+    let error = promotion::promote(&mut registry, 10, request(OTHER), &bounds()).unwrap_err();
     assert!(matches!(
         &error,
         Error::StrategyMismatch { declaration, strategy }
@@ -231,7 +248,7 @@ fn verdict_without_a_strategy_digest_cannot_promote() {
     legacy.as_object_mut().unwrap().remove("strategy_sha256");
     gated_with(&registry, STUDY, "PASS", legacy);
     assert!(matches!(
-        promotion::promote(&mut registry, 10, request(SOURCE)),
+        promotion::promote(&mut registry, 10, request(SOURCE), &bounds()),
         Err(Error::StrategyMismatch { .. })
     ));
     assert!(registry.records(Table::Artifacts).unwrap().is_empty());
@@ -256,7 +273,7 @@ fn verdict_inputs_must_match_their_digest() {
         .unwrap();
     for source in [SOURCE, OTHER] {
         assert!(matches!(
-            promotion::promote(&mut registry, 10, request(source)),
+            promotion::promote(&mut registry, 10, request(source), &bounds()),
             Err(Error::Invalid(_))
         ));
     }
@@ -361,7 +378,7 @@ fn study_reports_derive_live_eligibility_from_the_promotion_record() {
     }
 
     gated(&registry, STUDY, "PASS");
-    promotion::promote(&mut registry, 10, request(SOURCE)).unwrap();
+    promotion::promote(&mut registry, 10, request(SOURCE), &bounds()).unwrap();
     for report in reports() {
         assert_eq!(report["live_eligible"], false);
         assert_eq!(report["promotion"], Value::Null);
@@ -375,6 +392,7 @@ fn study_reports_derive_live_eligibility_from_the_promotion_record() {
             declaration_sha256: study,
             ..request(SOURCE)
         },
+        &bounds(),
     )
     .unwrap();
     let reports =
@@ -382,6 +400,185 @@ fn study_reports_derive_live_eligibility_from_the_promotion_record() {
     for report in reports {
         assert_eq!(report["live_eligible"], true);
         assert_eq!(report["promotion"], serde_json::to_value(&record).unwrap());
+    }
+}
+
+#[test]
+fn revoked_record_fails_require_with_the_revocation_id_until_superseded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+    let digest = promotion::strategy_sha256(SOURCE);
+    assert!(matches!(
+        promotion::revoke(&mut registry, 11, &digest, "owner".into(), "typo".into()),
+        Err(Error::Missing(missing)) if missing == digest
+    ));
+    let mut typo = request(SOURCE);
+    typo.limits.max_leverage = "10".into();
+    promotion::promote(&mut registry, 10, typo, &bounds()).unwrap();
+
+    let revocation = promotion::revoke(
+        &mut registry,
+        11,
+        &digest,
+        "owner".into(),
+        "leverage typo".into(),
+    )
+    .unwrap();
+    assert_eq!(
+        revocation.identity,
+        format!("revoked:live_promotion:{digest}")
+    );
+    let error = promotion::require(&registry, SOURCE).unwrap_err();
+    assert!(matches!(
+        &error,
+        Error::Revoked { strategy, revocation: id } if *strategy == digest && *id == revocation.identity
+    ));
+    assert!(error.to_string().contains(&revocation.identity));
+    assert!(!promotion::live_eligible(&registry, &digest).unwrap());
+    assert!(matches!(
+        promotion::revoke(&mut registry, 12, &digest, "owner".into(), "again".into()),
+        Err(Error::Revoked { .. })
+    ));
+    for (by, reason) in [(" ", "reason"), ("owner", "")] {
+        let path = dir.path().join(format!("other-{}.sqlite3", by.len()));
+        let mut fresh = Registry::open_rw(&path).unwrap();
+        gated(&fresh, STUDY, "PASS");
+        promotion::promote(&mut fresh, 10, request(SOURCE), &bounds()).unwrap();
+        assert!(matches!(
+            promotion::revoke(&mut fresh, 11, &digest, by.into(), reason.into()),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    let corrected = promotion::promote(&mut registry, 12, request(SOURCE), &bounds()).unwrap();
+    assert_eq!(corrected.identity, format!("live_promotion:{digest}:1"));
+    assert_eq!(promotion::require(&registry, SOURCE).unwrap(), corrected);
+    assert_eq!(corrected.limits.max_leverage, "2");
+    assert_eq!(registry.records(Table::Artifacts).unwrap().len(), 3);
+}
+
+#[test]
+fn malformed_revocation_row_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+    promotion::promote(&mut registry, 10, request(SOURCE), &bounds()).unwrap();
+    let digest = promotion::strategy_sha256(SOURCE);
+    registry
+        .append(
+            Table::Artifacts,
+            11,
+            &json!({"identity": format!("revoked:live_promotion:{digest}"), "kind": "other"}),
+        )
+        .unwrap();
+    assert!(promotion::require(&registry, SOURCE).is_err());
+    assert!(promotion::live_eligible(&registry, &digest).is_err());
+}
+
+fn require_with_revocation(change: impl FnOnce(&mut Value)) -> Error {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+    promotion::promote(&mut registry, 10, request(SOURCE), &bounds()).unwrap();
+    let digest = promotion::strategy_sha256(SOURCE);
+    let mut revocation = json!({
+        "identity": format!("revoked:live_promotion:{digest}"), "kind": "live_promotion_revocation",
+        "strategy_sha256": digest, "reason": "typo", "revoked_by": "owner", "revoked_at_ms": 11,
+    });
+    change(&mut revocation);
+    registry.append(Table::Artifacts, 11, &revocation).unwrap();
+    assert!(promotion::live_eligible(&registry, &digest).is_err());
+    promotion::require(&registry, SOURCE).unwrap_err()
+}
+
+#[test]
+fn revocation_naming_a_different_strategy_fails_closed() {
+    let error = require_with_revocation(|revocation| {
+        revocation["strategy_sha256"] = promotion::strategy_sha256(OTHER).into();
+    });
+    assert!(matches!(
+        error,
+        Error::Invalid("revocation names a different strategy")
+    ));
+}
+
+#[test]
+fn revocation_with_a_different_kind_fails_closed() {
+    let error = require_with_revocation(|revocation| revocation["kind"] = "live_promotion".into());
+    assert!(matches!(
+        error,
+        Error::Invalid("expected a revocation with a reason, revoker and time")
+    ));
+}
+
+#[test]
+fn promotion_above_venue_or_operator_bounds_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+
+    let mut above_venue = request(SOURCE);
+    above_venue.instruments.push("SOL".into());
+    above_venue.limits.max_leverage = "2.5".into();
+    let error = promotion::promote(&mut registry, 10, above_venue, &bounds()).unwrap_err();
+    assert!(matches!(
+        &error,
+        Error::AboveBound { limit: "max_leverage", value, bound, maximum }
+            if value == "2.5" && bound == "SOL venue" && maximum == "2"
+    ));
+
+    let mut twenty = request(SOURCE);
+    twenty.limits.max_leverage = "20".into();
+    assert!(matches!(
+        promotion::promote(&mut registry, 10, twenty, &bounds()),
+        Err(Error::AboveBound { limit: "max_leverage", bound, .. }) if bound == "operator"
+    ));
+    let mut notional = request(SOURCE);
+    notional.limits.max_position_notional_usd = "1000.01".into();
+    assert!(matches!(
+        promotion::promote(&mut registry, 10, notional, &bounds()),
+        Err(Error::AboveBound {
+            limit: "max_position_notional_usd",
+            ..
+        })
+    ));
+    let mut loss = request(SOURCE);
+    loss.limits.max_daily_loss_usd = "101".into();
+    assert!(matches!(
+        promotion::promote(&mut registry, 10, loss, &bounds()),
+        Err(Error::AboveBound {
+            limit: "max_daily_loss_usd",
+            ..
+        })
+    ));
+    let mut unknown = request(SOURCE);
+    unknown.instruments.push("DOGE".into());
+    assert!(matches!(
+        promotion::promote(&mut registry, 10, unknown, &bounds()),
+        Err(Error::UnknownInstrument(name)) if name == "DOGE"
+    ));
+    assert!(registry.records(Table::Artifacts).unwrap().is_empty());
+
+    let mut at_bound = request(SOURCE);
+    at_bound.instruments = vec!["SOL".into()];
+    at_bound.limits = Limits {
+        max_leverage: "2".into(),
+        max_position_notional_usd: "1000".into(),
+        max_daily_loss_usd: "100".into(),
+    };
+    promotion::promote(&mut registry, 10, at_bound, &bounds()).unwrap();
+}
+
+#[test]
+fn limits_file_rejects_unknown_fields_and_invalid_bounds() {
+    for text in [
+        LIMITS.replace("SOL = 2", "SOL = 0"),
+        LIMITS.replace("max_leverage = \"10\"", "max_leverage = \"-1\""),
+        LIMITS.replace("[venue_max_leverage]", "extra = 1\n[venue_max_leverage]"),
+        LIMITS.replace("max_daily_loss_usd = \"100\"\n", ""),
+    ] {
+        assert!(Bounds::parse(&text).is_err(), "{text}");
     }
 }
 
@@ -400,5 +597,100 @@ fn study_report_fails_closed_on_a_record_without_a_passing_verdict() {
     for command in ["plan", "ledger"] {
         let error = lab(dir.path(), command, "promoted-study").unwrap_err();
         assert!(error.contains("no stored PASS gate verdict"), "{error}");
+    }
+}
+
+#[test]
+fn revoke_and_promote_commands_use_the_limits_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_str().unwrap().to_owned();
+    let strategy = dir.path().join("strategy.py");
+    std::fs::write(&strategy, SOURCE).unwrap();
+    let strategy = strategy.to_str().unwrap().to_owned();
+    let run = |command: &str, extra: &[&str]| {
+        let mut args = vec![strategy.clone(), "--home".into(), home.clone()];
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        registry_command::dispatch(command, &args).unwrap()
+    };
+    let registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+    drop(registry);
+
+    assert!(run("revoke", &["--reason", "typo"]).is_err());
+    let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    promotion::promote(&mut registry, 10, request(SOURCE), &bounds()).unwrap();
+    drop(registry);
+    let report: Value = serde_json::from_str(
+        &run(
+            "revoke",
+            &["--reason", "leverage typo", "--revoked-by", "owner"],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["status"], "revoked");
+
+    let eligibility: Value = serde_json::from_str(&run("eligibility", &[]).unwrap()).unwrap();
+    assert_eq!(eligibility["live_eligible"], false);
+    assert_eq!(eligibility["promotion"], Value::Null);
+    assert_eq!(eligibility["revocation"]["reason"], "leverage typo");
+    let registry = Registry::open_ro(&dir.path().join("registry.sqlite3")).unwrap();
+    assert!(matches!(
+        promotion::status(&registry, &promotion::strategy_sha256(SOURCE)).unwrap(),
+        Status::Revoked(_)
+    ));
+
+    let error = run(
+        "promote",
+        &[
+            "--study",
+            "x",
+            "--instrument",
+            "BTC",
+            "--max-leverage",
+            "2",
+            "--max-position-notional-usd",
+            "500",
+            "--max-daily-loss-usd",
+            "50",
+            "--approved-by",
+            "owner",
+        ],
+    )
+    .unwrap_err();
+    assert!(error.to_string().starts_with("Usage:"), "{error}");
+}
+
+#[test]
+fn revoked_promotion_makes_the_study_report_not_eligible() {
+    let (dir, mut registry, study) = declared_study("PASS");
+    let record = promotion::promote(
+        &mut registry,
+        10,
+        Request {
+            declaration_sha256: study.clone(),
+            ..request(SOURCE)
+        },
+        &bounds(),
+    )
+    .unwrap();
+    assert_eq!(
+        promotion::for_declaration(&registry, &study).unwrap(),
+        Some(record)
+    );
+    promotion::revoke(
+        &mut registry,
+        11,
+        &promotion::strategy_sha256(SOURCE),
+        "owner".into(),
+        "leverage typo".into(),
+    )
+    .unwrap();
+
+    assert_eq!(promotion::for_declaration(&registry, &study).unwrap(), None);
+    for command in ["plan", "ledger"] {
+        let report = lab(dir.path(), command, "promoted-study").unwrap();
+        assert_eq!(report["live_eligible"], false);
+        assert_eq!(report["promotion"], Value::Null);
     }
 }

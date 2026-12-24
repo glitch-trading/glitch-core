@@ -32,6 +32,7 @@ const USAGES: &[(&str, &str)] = &[
     ),
     ("replay-binary-book", crate::binary_replay::USAGE),
     ("promote", crate::promotion::PROMOTE_USAGE),
+    ("revoke", crate::promotion::REVOKE_USAGE),
     ("eligibility", crate::promotion::ELIGIBILITY_USAGE),
     ("verify", "glitch-lab verify [--home PATH] [--json]"),
 ];
@@ -48,7 +49,7 @@ pub fn dispatch(command: &str, args: &[String]) -> Option<Result<String, Box<dyn
     if command == "replay-binary-book" {
         return Some(crate::binary_replay::command(args));
     }
-    if matches!(command, "promote" | "eligibility") {
+    if matches!(command, "promote" | "revoke" | "eligibility") {
         return Some(
             crate::promotion::command(command, args, usage)
                 .and_then(|report| Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))),
