@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glitch_num::{Dec, py_context::PyContext};
-use glitch_risk::account::{OpenOrder, OrderIdentity, Side, Venue, check_bounded};
+use glitch_risk::account::{CrossMargin, OpenOrder, OrderIdentity, Side, Venue, check_bounded};
 use glitch_risk::leverage::{LeverageSetting, MarginMode, PositionMargin};
 use serde_json::{Map, Value};
 
@@ -94,6 +94,7 @@ pub(super) struct NativeState {
     pub positions: BTreeMap<String, Dec>,
     pub marks: BTreeMap<String, Dec>,
     pub margins: BTreeMap<String, PositionMargin>,
+    pub cross: CrossMargin,
     pub at: i64,
     pub withdrawable: Dec,
 }
@@ -117,9 +118,9 @@ pub(super) fn state(value: &Value, venue: Venue) -> Result<NativeState, ReadErro
         "assetPositions crossMaintenanceMarginUsed crossMarginSummary marginSummary time withdrawable",
         "",
     )?;
-    nonnegative(&root, "crossMaintenanceMarginUsed")?;
+    let maintenance_used = nonnegative(&root, "crossMaintenanceMarginUsed")?;
     let withdrawable = nonnegative(&root, "withdrawable")?;
-    summary(&root, "crossMarginSummary")?;
+    let (account_value, _) = summary(&root, "crossMarginSummary")?;
     let (equity, total_notional) = summary(&root, "marginSummary")?;
     let equity = check_bounded(equity, "equity", true)?;
     let zero = Dec::parse("0")?;
@@ -147,7 +148,7 @@ pub(super) fn state(value: &Value, venue: Venue) -> Result<NativeState, ReadErro
         if size.compare(&zero).is_eq() || !value.compare(&zero).is_gt() {
             return Err(error("Position must have nonzero size and positive value"));
         }
-        margins.insert(symbol.to_owned(), position_margin(&row)?);
+        margins.insert(symbol.to_owned(), position_margin(&row, value)?);
         let magnitude = if size.compare(&zero).is_lt() {
             zero.checked_sub(&size)?
         } else {
@@ -167,12 +168,16 @@ pub(super) fn state(value: &Value, venue: Venue) -> Result<NativeState, ReadErro
         positions,
         marks,
         margins,
+        cross: CrossMargin {
+            account_value,
+            maintenance_used,
+        },
         at: timestamp(root.get("time"))?,
         withdrawable,
     })
 }
 
-fn position_margin(row: &Fields<'_>) -> Result<PositionMargin, ReadError> {
+fn position_margin(row: &Fields<'_>, position_value: Dec) -> Result<PositionMargin, ReadError> {
     if !row.get("entryPx").is_null() {
         decimal(row.get("entryPx"), "entryPx", true)?;
     }
@@ -206,6 +211,7 @@ fn position_margin(row: &Fields<'_>) -> Result<PositionMargin, ReadError> {
             leverage: value,
         },
         max_leverage,
+        position_value,
         liquidation_price,
     })
 }
