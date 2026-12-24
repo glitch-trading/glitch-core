@@ -135,7 +135,7 @@ docker compose -f compose.yaml -f "$work/landlock.compose.yaml" run --no-deps --
 ok "strategy worker cannot read or create files outside its runtime and refuses to run without Landlock ABI 3"
 
 docker compose exec -T feeds python3 -I -B - < deploy/check-runner-accounting.py
-ok "sandbox backtest charges fees and books PnL in decimal"
+ok "sandbox backtest charges fees, books PnL in decimal and runs shared indicators"
 
 python3 -I - <<'PY'
 import json

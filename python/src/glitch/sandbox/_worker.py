@@ -248,7 +248,7 @@ _MEMBERS = set(_MATH) | set(
     "time_ns kind detail price size bid ask order_id "
     "asset venue candles funding validate_closes start_ms end_ms time_ms rate open high low close "
     "append appendleft extend extendleft pop popleft clear copy count index reverse sort add discard remove "
-    "get items keys values update setdefault is_finite is_nan sqrt quantize to_integral_value".split()
+    "get items keys values update setdefault is_finite is_nan sqrt quantize to_integral_value ready value reset".split()
 )
 
 
@@ -337,6 +337,7 @@ def _value_type(value: object) -> type[object]:
 
 def _signals(source: str, batch: Batch, params: object, events: list[Event] | None = None) -> array[int]:
     from glitch.sandbox._events import MS, Event, declarations
+    from glitch.sandbox._indicators import Atr, Ema, RollingZScore, Rsi, SessionVwap
     from glitch.techniques._inputs import Batch, FundingEvent
 
     tree = _strategy_tree(source)
@@ -372,6 +373,11 @@ def _signals(source: str, batch: Batch, params: object, events: list[Event] | No
         "Funding": Funding,
         "FundingEvent": FundingEvent,
         "Mapping": Mapping,
+        "Ema": Ema,
+        "SessionVwap": SessionVwap,
+        "Rsi": Rsi,
+        "Atr": Atr,
+        "RollingZScore": RollingZScore,
         "batch": visible,
         "params": params,
     }

@@ -9,3 +9,4 @@
 !python/src/glitch/techniques/
 !python/src/glitch/techniques/_inputs.py
 !python/src/glitch/sandbox/_events.py
+!python/src/glitch/sandbox/_indicators.py
