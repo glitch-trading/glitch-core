@@ -196,16 +196,25 @@ fn accepts_limits_at_one_hundred_percent() -> Result<(), Error> {
 #[test]
 fn rejects_missing_or_out_of_range_limits() -> Result<(), Error> {
     let rows = [FLAT, FLAT, FLAT];
-    for (stop, target) in [
-        (None, None),
-        (Some("0"), None),
-        (None, Some("-1")),
-        (Some("100.01"), Some("5")),
+    let stop_range = "exit limit stop_loss_pct must be in (0, 100]";
+    let target_range = "exit limit take_profit_pct must be in (0, 100]";
+    for (stop, target, message) in [
+        (
+            None,
+            None,
+            "exit limits declare neither stop_loss_pct nor take_profit_pct",
+        ),
+        (Some("0"), None, stop_range),
+        (None, Some("-1"), target_range),
+        (Some("100.01"), Some("5"), stop_range),
+        (Some("5"), Some("0"), target_range),
     ] {
-        assert!(matches!(
-            run(&rows, &[1, 1, 0], stop, target),
-            Err(Error::InvalidInput)
-        ));
+        let error = run(&rows, &[1, 1, 0], stop, target).err();
+        assert!(matches!(error, Some(Error::ExitLimit(_))), "{error:?}");
+        assert_eq!(
+            error.map(|error| error.to_string()).as_deref(),
+            Some(message)
+        );
     }
     Ok(())
 }

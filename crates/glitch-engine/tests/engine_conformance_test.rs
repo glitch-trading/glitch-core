@@ -216,7 +216,7 @@ impl Engine for Candle {
     }
 
     fn evaluate(&self, _: &EngineSpec, _: &Feed, _: &()) -> Result<RunLedger, EngineError> {
-        let time = if self.source == FillSource::Liquidation {
+        let time = if matches!(self.source, FillSource::Liquidation | FillSource::LimitExit) {
             EventTime {
                 source_ms: self.open_ms,
                 received_ms: self.open_ms,
@@ -345,4 +345,26 @@ fn liquidation_fills_belong_to_the_leveraged_candle_engine_at_a_covered_bar() {
         run(&candle, &spec, &Feed, &()).is_ok(),
         "the leveraged engine still reports ordinary next-open fills"
     );
+}
+
+#[test]
+fn limit_exit_fills_sit_inside_a_covered_candle_bar() {
+    for engine in [CANDLE_PERP_V1, CANDLE_PERP_LEVERAGED_V1] {
+        let spec = candle_spec(engine);
+        let mut candle = Candle {
+            engine,
+            source: FillSource::LimitExit,
+            open_ms: 61,
+            funding: dec("-0.02"),
+        };
+        assert!(check_conformance(&candle, &spec, || (Feed, ())).is_ok());
+
+        candle.open_ms = 60;
+        assert!(matches!(
+            run(&candle, &spec, &Feed, &()),
+            Err(EngineError::Invalid(
+                "limit-exit fill is outside a covered bar"
+            ))
+        ));
+    }
 }
