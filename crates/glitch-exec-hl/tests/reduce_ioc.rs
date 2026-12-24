@@ -17,7 +17,8 @@ use glitch_exec_hl::{
 use glitch_journal::{Binding, Intent, Journal, Market, Observation, State, VenueStatus};
 use glitch_num::{Dec, Price, Qty};
 use glitch_risk::account::{
-    AccountSnapshot, Binding as AccountBinding, ClockEvidence, ClockSample, Network, Venue,
+    AccountSnapshot, Binding as AccountBinding, ClockEvidence, ClockSample, CrossMargin, Network,
+    Venue,
 };
 
 const ACCOUNT: &str = "0x0000000000000000000000000000000000000001";
@@ -69,6 +70,10 @@ impl Fixture {
                 orders: vec![],
                 marks: [("BTC".into(), dec("40000"))].into(),
                 margins: [].into(),
+                cross: CrossMargin {
+                    account_value: dec("1000"),
+                    maintenance_used: dec("0"),
+                },
                 daily_pnl: Some(dec("0")),
                 started: now,
                 clock: ClockEvidence {

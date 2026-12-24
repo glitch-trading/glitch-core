@@ -112,6 +112,37 @@ def test_hourly_models_reject_invalid_declarations(section: str, field: str, val
         modeled_replay(models)
 
 
+@pytest.mark.parametrize(
+    "limits",
+    [{}, {"stop_loss_pct": "0"}, {"take_profit_pct": "100.01"}, {"stop_loss_pct": "x"}, {"trailing_pct": "1"}],
+)
+def test_hourly_exit_limits_reject_invalid_declarations(limits: dict[str, str]) -> None:
+    with pytest.raises(ValueError):
+        modeled_replay({"exit_limits": limits})
+
+
+@pytest.mark.parametrize(
+    ("limits", "message"),
+    [
+        ({}, r"^exit limits declare neither stop_loss_pct nor take_profit_pct$"),
+        ({"stop_loss_pct": "0"}, r"^exit limit stop_loss_pct must be in \(0, 100\]$"),
+        ({"take_profit_pct": "100.01"}, r"^exit limit take_profit_pct must be in \(0, 100\]$"),
+    ],
+)
+def test_hourly_exit_limit_ranges_name_the_field(limits: dict[str, str], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        modeled_replay({"exit_limits": limits})
+
+
+def test_hourly_exit_limits_fill_inside_the_bar_under_a_new_engine_id() -> None:
+    result = json.loads(modeled_replay({**paper_models(), "exit_limits": {"take_profit_pct": "5"}}))
+    assert result["engine_id"] == "hourly-paper-v4"
+    exits = [(fill["time_ms"], Decimal(fill["price"]), fill["exit"]) for fill in result["fills"] if fill["exit"]]
+    assert exits == [(HOUR, Decimal(105), "take_profit")]
+    assert "impact_cost" in result["fills"][0]
+    assert result["stop_and_target_bars"] == result["statistics"]["stop_and_target_bars"] == 0
+
+
 def paper_models() -> dict[str, dict[str, str]]:
     return {
         "volatility_target": {"target": "0.01", "seed_variance": "0.000001", "annual_excess_return": "0.1"},
@@ -282,7 +313,8 @@ def test_bad_margin_decimals_name_the_field(declaration: dict[str, object], fiel
         leveraged_replay("1", ("100", "101", "99", "100"), json.dumps(declaration))
 
 
-def test_margin_cannot_be_combined_with_paper_models() -> None:
+@pytest.mark.parametrize("models", [paper_models(), {"exit_limits": {"stop_loss_pct": "2", "take_profit_pct": "3"}}])
+def test_margin_cannot_be_combined_with_paper_models_or_exit_limits(models: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="cannot be combined"):
         replay_hourly(
             [(0, "100", "101", "99", "100"), (HOUR, "100", "101", "99", "100")],
@@ -295,6 +327,6 @@ def test_margin_cannot_be_combined_with_paper_models() -> None:
             fee_bps="0",
             slippage_bps="0",
             credit_funding=True,
-            paper_models_json=json.dumps(paper_models()),
+            paper_models_json=json.dumps(models),
             margin_json=json.dumps(margin()),
         )

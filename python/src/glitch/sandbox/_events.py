@@ -5,13 +5,14 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Context, Decimal, Inexact, localcontext
 
 MS = 1_000_000
 MINUTE = 60_000 * MS
 HOUR = 60 * MINUTE
 FRAMES = {"1s": 1000, "1m": 60000, "5m": 300000, "15m": 900000, "1h": 3600000, "4h": 14400000, "1d": 86400000}
 ORDERS = {"accepted", "partial", "filled", "cancelled", "rejected"}
+_EXACT = Context(prec=400, traps=[Inexact])
 OPTIONS = {"order": ORDERS | {"any"}, "trade": {"any", "buy", "sell"}, "quote": {"any"}, "candle": set(FRAMES)}
 
 
@@ -186,31 +187,44 @@ class Limits:
     entry: Decimal | None = None
     started: int = 0
 
+    def touch(self, event: Event, position: int) -> int:
+        if not position or self.stop_loss is None and self.take_profit is None:
+            return position
+        if self.entry is None:
+            self.entry = event.open
+        adverse, favorable = (event.low, event.high) if position > 0 else (event.high, event.low)
+        with localcontext(_EXACT):
+            hit = any(
+                limit is not None and side * (price * 100 - self.entry * (100 - side * limit)) <= 0
+                for limit, price, side in (
+                    (self.stop_loss, adverse, position),
+                    (self.take_profit, favorable, -position),
+                )
+            )
+        if not hit:
+            return position
+        self.blocked = position
+        self.entry = None
+        return 0
+
     def apply(self, event: Event, position: int, target: int) -> int:
         if self.stop_loss is None and self.take_profit is None and self.max_hold is None:
             return target
         if target != self.blocked:
             self.blocked = 0
-        if position:
-            if self.entry is None:
-                self.entry = event.open or event.price
-            move = position * (event.price - self.entry) * 100 / self.entry
-            if (
-                self.stop_loss is not None
-                and move <= -self.stop_loss
-                or self.take_profit is not None
-                and move >= self.take_profit
-                or self.max_hold is not None
-                and event.time_ns - self.started >= self.max_hold * HOUR
-            ):
-                self.blocked = position
-                target = 0
+        if position and self.max_hold is not None and event.time_ns - self.started >= self.max_hold * HOUR:
+            self.blocked = position
+            target = 0
         if target == self.blocked:
             target = 0
         if target != position:
             self.started = event.time_ns
             self.entry = None if event.kind == "candle" else event.price
         return target
+
+    def exit_levels(self) -> dict[str, str]:
+        levels = {"stop_loss_pct": self.stop_loss, "take_profit_pct": self.take_profit}
+        return {key: format(value, "f") for key, value in levels.items() if value is not None}
 
 
 def _call(node: ast.AST, name: str) -> bool:

@@ -52,6 +52,7 @@ impl<'a, T: PublicInfo, C: FnMut() -> ClockSample> AccountReader<'a, T, C> {
             positions: observed.state.positions,
             marks: observed.state.marks,
             margins: observed.state.margins,
+            cross: observed.state.cross,
             orders: observed.orders,
             daily_pnl: None,
             started: observed.started,

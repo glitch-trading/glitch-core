@@ -131,10 +131,10 @@ fn evaluate(
             let regime_tag = spec.costs.regime_tag.clone();
             events.push(match execution {
                 Execution::Fill(fill, pnl) => Event::Fill(Fill {
-                    time: if fill.liquidation {
-                        event_time(fill.time_ms, fill.time_ms)
-                    } else {
+                    time: if source(fill) == FillSource::CandleOpen {
                         event_time(fill.time_ms - 1, fill.time_ms)
+                    } else {
+                        event_time(fill.time_ms, fill.time_ms)
                     },
                     instrument,
                     side: if fill.direction > 0 {
@@ -147,11 +147,7 @@ fn evaluate(
                     fee: fill.fee,
                     pnl,
                     liquidity: Liquidity::Taker,
-                    source: if fill.liquidation {
-                        FillSource::Liquidation
-                    } else {
-                        FillSource::CandleOpen
-                    },
+                    source: source(fill),
                     depth_id: None,
                     regime_tag,
                 }),
@@ -166,6 +162,7 @@ fn evaluate(
     )
     .map_err(|error| match error {
         Error::InvalidInput => EngineError::Invalid("invalid hourly replay inputs"),
+        Error::ExitLimit(message) => EngineError::Invalid(message),
         Error::Insolvent | Error::Leverage { .. } => EngineError::Rejected(error.to_string()),
         Error::Numeric(error) => EngineError::Decimal(error),
     })?;
@@ -189,6 +186,16 @@ fn evaluate(
     })
 }
 
+fn source(fill: &super::Fill) -> FillSource {
+    if fill.liquidation {
+        FillSource::Liquidation
+    } else if fill.exit.is_some() {
+        FillSource::LimitExit
+    } else {
+        FillSource::CandleOpen
+    }
+}
+
 fn event_time(decision_ms: u64, effective_ms: u64) -> EventTime {
     EventTime {
         source_ms: decision_ms,
@@ -202,12 +209,14 @@ fn event_time(decision_ms: u64, effective_ms: u64) -> EventTime {
 mod tests {
     use glitch_num::Dec;
 
-    use super::{Bar, CandleFeed, CandlePipeline, Error, HOUR, LeveragedCandleEngine, MarginSpec};
+    use super::{
+        Bar, CandleFeed, CandlePipeline, Error, HOUR, LeveragedCandleEngine, MarginSpec, source,
+    };
     use crate::contract::{
         CANDLE_PERP_LEVERAGED_V1, CostModel, EngineSpec, Event, FillSource, FundingPolicy, Side,
         TerminalPolicy, check_conformance,
     };
-    use crate::hourly_paper::{MarginMode, MarginTier};
+    use crate::hourly_paper::{Fill, LimitExit, MarginMode, MarginTier};
 
     fn dec(text: &str) -> Result<Dec, Error> {
         Ok(Dec::parse(text)?)
@@ -309,6 +318,29 @@ mod tests {
                 .compare(&dec("-93.164564556962025316455688")?)
                 .is_eq()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn limit_exits_are_labelled_at_their_level_not_the_open() -> Result<(), Error> {
+        let fill = |exit, liquidation| -> Result<Fill, Error> {
+            Ok(Fill {
+                time_ms: HOUR,
+                direction: -1,
+                quantity: dec("1")?,
+                price: dec("98")?,
+                fee: dec("0")?,
+                impact_cost: dec("0")?,
+                reduce_only: true,
+                exit,
+                liquidation,
+            })
+        };
+        assert_eq!(source(&fill(None, false)?), FillSource::CandleOpen);
+        assert_eq!(source(&fill(None, true)?), FillSource::Liquidation);
+        for exit in [LimitExit::StopLoss, LimitExit::TakeProfit] {
+            assert_eq!(source(&fill(Some(exit), false)?), FillSource::LimitExit);
+        }
         Ok(())
     }
 }

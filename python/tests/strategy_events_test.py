@@ -85,6 +85,18 @@ def test_price_and_elapsed_risk_limits(side: int) -> None:
     check('risk("max_hold", 2)\nrisk("take_profit", 5)', "5", [side, 0, 0, 0, side])
 
 
+def test_hourly_limits_use_the_bar_range_on_every_bar() -> None:
+    flat, wick = ("100", "100.5", "99.5", "100"), ("100", "100.5", "95", "99.5")
+
+    def batch(*prices: tuple[str, ...]) -> Batch:
+        return Batch(tuple(Candle(n * 3600000, (n + 1) * 3600000, *map(Decimal, p)) for n, p in enumerate(prices)), ())
+
+    candle = 'trigger("candle", "1h")\nrisk("stop_loss", 2)\nassert position == 0 or i == 0\ntarget = 1'
+    assert list(_signals(candle, batch(flat, wick, flat, flat), None)) == [1, 0, 0, 0]
+    clock = 'trigger("cron", "0 */2 * * *")\nrisk("stop_loss", 2)\ntarget = 0 if i == 1 else 1'
+    assert list(_signals(clock, batch(flat, flat, wick, flat, flat, flat), None)) == [0, 1, 0, 0, 0, 1]
+
+
 @pytest.mark.parametrize(
     "source",
     [

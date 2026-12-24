@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
 use glitch_engine::portfolio::{
@@ -9,6 +10,12 @@ use glitch_engine::portfolio::{
 };
 use glitch_engine::position_plan::{InstrumentId, Product};
 use glitch_num::Dec;
+
+// keep: Tests share one process-wide claim registry, so each book gets its own custody account.
+fn account() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("plain-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
 
 fn dec(value: &str) -> Dec {
     Dec::parse(value).unwrap()
@@ -64,6 +71,7 @@ fn limit(scope: Scope, metric: Metric, maximum: &str) -> Limit {
 #[test]
 fn conflicting_strategies_share_one_account_reservation_budget() {
     let book = AccountBook::new(
+        account(),
         10..=20,
         BTreeMap::from([valuation(Product::Perpetual {})]),
         vec![],
@@ -100,6 +108,7 @@ fn conflicting_strategies_share_one_account_reservation_budget() {
 #[test]
 fn net_and_gross_include_pending_fills_without_assuming_they_offset() {
     let book = AccountBook::new(
+        account(),
         10..=20,
         BTreeMap::from([valuation(Product::Perpetual {})]),
         vec![exposure("first", "10"), exposure("second", "-8")],
@@ -122,6 +131,7 @@ fn same_native_name_across_products_never_offsets_net() {
     let mut spot = exposure("first", "8");
     spot.instrument = instrument(Product::Spot {});
     let book = AccountBook::new(
+        account(),
         10..=20,
         BTreeMap::from([
             valuation(Product::Perpetual {}),
@@ -163,6 +173,7 @@ fn stale_and_unpriced_books_fail_closed() {
         ),
     ] {
         let book = AccountBook::new(
+            account(),
             10..=20,
             quotes,
             vec![],
@@ -188,6 +199,7 @@ fn narrow_leg_cash_limit_rejects_the_whole_group() {
         leg: "leg".into(),
     };
     let book = AccountBook::new(
+        account(),
         10..=20,
         BTreeMap::from([valuation(Product::Perpetual {})]),
         vec![],
@@ -235,6 +247,7 @@ fn asset_gross_cap_counts_opposing_products_and_pending_fills() {
         valuation(Product::Perpetual {}).1,
     );
     let book = AccountBook::new(
+        account(),
         10..=20,
         quotes,
         vec![spot, unrelated],
@@ -263,6 +276,7 @@ fn asset_gross_cap_counts_opposing_products_and_pending_fills() {
 #[test]
 fn rejects_empty_asset_scope() {
     let result = AccountBook::new(
+        account(),
         10..=20,
         BTreeMap::new(),
         vec![],
@@ -285,6 +299,7 @@ fn rejects_empty_asset_scope() {
 #[test]
 fn pending_orders_and_proposals_use_the_higher_of_mark_and_fill_bound() {
     let book = AccountBook::new(
+        account(),
         10..=20,
         BTreeMap::from([valuation(Product::Perpetual {})]),
         vec![exposure("first", "1")],
@@ -312,6 +327,7 @@ fn pending_orders_and_proposals_use_the_higher_of_mark_and_fill_bound() {
 #[test]
 fn rejects_nonpositive_pending_fill_bound_without_reserving() {
     let book = AccountBook::new(
+        account(),
         10..=20,
         BTreeMap::from([valuation(Product::Perpetual {})]),
         vec![],
@@ -329,6 +345,7 @@ fn rejects_nonpositive_pending_fill_bound_without_reserving() {
 
 fn timed_book(duration: UnhedgedLimit) -> Result<AccountBook, Rejection> {
     AccountBook::new(
+        account(),
         10..=20,
         BTreeMap::from([valuation(Product::Perpetual {})]),
         vec![],
@@ -402,4 +419,33 @@ fn duration_policy_requires_positive_duration_and_named_scope() {
         timed_book(policy),
         Err(Rejection::InvalidUnhedgedPolicy)
     ));
+}
+
+#[test]
+fn every_book_claims_its_custody_account_before_any_reservation() {
+    let build = |account: &str| {
+        AccountBook::new(
+            account.into(),
+            10..=20,
+            BTreeMap::from([valuation(Product::Perpetual {})]),
+            vec![],
+            vec![],
+            vec![limit(Scope::Account, Metric::Gross, "10")],
+        )
+    };
+    let live = build("claimed").unwrap();
+    assert!(matches!(build("claimed"), Err(Rejection::AccountInUse)));
+    assert!(matches!(build(" "), Err(Rejection::InvalidPolicy)));
+    let address = build("0xAbCd00000000000000000000000000000000Ef12").unwrap();
+    for alias in [
+        "0xabcd00000000000000000000000000000000ef12",
+        " 0XABCD00000000000000000000000000000000EF12 ",
+    ] {
+        assert!(matches!(build(alias), Err(Rejection::AccountInUse)));
+    }
+    drop(address);
+    build("0xabcd00000000000000000000000000000000ef12").unwrap();
+    live.reserve(15, vec![pending("first", "1", "1")]).unwrap();
+    drop(live);
+    build("claimed").unwrap();
 }

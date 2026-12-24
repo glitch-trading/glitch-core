@@ -82,6 +82,7 @@ def test_lab_entrypoint_offline(tmp_path: Path) -> None:
         "replay-binary-book",
         "report",
         "research-polymarket",
+        "revoke",
         "serve",
         "verify",
     }

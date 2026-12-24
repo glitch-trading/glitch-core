@@ -1,12 +1,9 @@
-use std::{
-    collections::{BTreeMap, VecDeque},
-    fmt,
-};
+use std::{collections::BTreeMap, fmt};
 
 use glitch_journal::Journal;
 use glitch_num::Dec;
 use glitch_risk::account::Side;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug)]
 pub struct Fill {
     pub trade_id: u64,
@@ -29,6 +26,71 @@ impl Fill {
             && self.time_ms == other.time_ms
             && self.fee.compare(&other.fee).is_eq()
             && self.fee_token == other.fee_token
+    }
+
+    fn stored_key(&self) -> String {
+        format!("{}:{}", self.trade_id, self.order_id)
+    }
+
+    fn stored(&self) -> Result<(String, String), FillWatchError> {
+        let detail = serde_json::to_string(&StoredFill {
+            coin: self.coin.clone(),
+            side: side_code(self.side).into(),
+            px: self.price.to_canonical_string(),
+            sz: self.size.to_canonical_string(),
+            time: self.time_ms,
+            fee: self.fee.to_canonical_string(),
+            fee_token: self.fee_token.clone(),
+        })
+        .map_err(|_| FillWatchError::Malformed)?;
+        Ok((self.stored_key(), detail))
+    }
+
+    fn checked(&self, journal: &Journal) -> Result<Option<Self>, FillWatchError> {
+        let Some(detail) = journal.checked_fill(&self.stored_key())? else {
+            return Ok(None);
+        };
+        let corrupt = || FillWatchError::Journal(glitch_journal::Error::Format);
+        let stored: StoredFill = serde_json::from_str(&detail).map_err(|_| corrupt())?;
+        let dec = |text: &str| Dec::parse(text).map_err(|_| corrupt());
+        Ok(Some(Self {
+            trade_id: self.trade_id,
+            order_id: self.order_id,
+            side: parse_side(&stored.side).ok_or_else(corrupt)?,
+            price: dec(&stored.px)?,
+            size: dec(&stored.sz)?,
+            fee: dec(&stored.fee)?,
+            coin: stored.coin,
+            time_ms: stored.time,
+            fee_token: stored.fee_token,
+        }))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredFill {
+    coin: String,
+    side: String,
+    px: String,
+    sz: String,
+    time: i64,
+    fee: String,
+    fee_token: String,
+}
+
+fn side_code(side: Side) -> &'static str {
+    match side {
+        Side::Buy => "B",
+        Side::Sell => "A",
+    }
+}
+
+fn parse_side(code: &str) -> Option<Side> {
+    match code {
+        "B" => Some(Side::Buy),
+        "A" => Some(Side::Sell),
+        _ => None,
     }
 }
 
@@ -76,11 +138,7 @@ pub fn parse_fills(body: &[u8]) -> Result<Vec<Fill>, FillWatchError> {
     let zero = Dec::parse("0").map_err(|_| FillWatchError::Malformed)?;
     raw.into_iter()
         .map(|fill| {
-            let side = match fill.side.as_str() {
-                "B" => Side::Buy,
-                "A" => Side::Sell,
-                _ => return Err(FillWatchError::Malformed),
-            };
+            let side = parse_side(&fill.side).ok_or(FillWatchError::Malformed)?;
             let positive = |text: &str| {
                 Dec::parse(text)
                     .ok()
@@ -113,8 +171,6 @@ pub struct FillWatch {
     since_ms: i64,
     grace_ms: i64,
     seen: BTreeMap<FillKey, Fill>,
-    checked: BTreeMap<FillKey, Fill>,
-    checked_order: VecDeque<FillKey>,
     unverified_replays: u64,
 }
 
@@ -127,8 +183,6 @@ impl FillWatch {
             since_ms: journal.fill_watermark()?.unwrap_or(start_ms),
             grace_ms,
             seen: BTreeMap::new(),
-            checked: BTreeMap::new(),
-            checked_order: VecDeque::new(),
             unverified_replays: 0,
         })
     }
@@ -141,7 +195,11 @@ impl FillWatch {
     pub fn record(&mut self, journal: &mut Journal, fill: Fill) -> Result<(), FillWatchError> {
         require_running(journal)?;
         let key = (fill.trade_id, fill.order_id);
-        match self.seen.get(&key).or_else(|| self.checked.get(&key)) {
+        let known = match self.seen.get(&key) {
+            Some(known) => Some(known.clone()),
+            None => fill.checked(journal)?,
+        };
+        match known {
             Some(known) if !known.same_as(&fill) => halt(
                 journal,
                 "account stream repeated a fill with different details",
@@ -193,21 +251,18 @@ impl FillWatch {
         {
             return halt(journal, "account stream fill is missing from venue fills");
         }
-        journal.advance_fill_watermark(cutoff)?;
-        let (mut confirmed, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.seen)
+        let mut confirmed: Vec<_> = self
+            .seen
+            .values()
+            .filter(|fill| fill.time_ms < cutoff)
+            .collect();
+        confirmed.sort_by_key(|fill| fill.time_ms);
+        let stored = confirmed
             .into_iter()
-            .partition(|(_, fill)| fill.time_ms < cutoff);
-        self.seen = pending.into_iter().collect();
-        confirmed.sort_by_key(|(_, fill)| fill.time_ms);
-        for (key, fill) in confirmed {
-            self.checked_order.push_back(key);
-            self.checked.insert(key, fill);
-        }
-        while self.checked_order.len() > CHECKED_FILL_CAPACITY {
-            if let Some(oldest) = self.checked_order.pop_front() {
-                self.checked.remove(&oldest);
-            }
-        }
+            .map(Fill::stored)
+            .collect::<Result<Vec<_>, _>>()?;
+        journal.confirm_fills(cutoff, &stored, CHECKED_FILL_CAPACITY)?;
+        self.seen.retain(|_, fill| fill.time_ms >= cutoff);
         self.since_ms = cutoff;
         Ok(())
     }

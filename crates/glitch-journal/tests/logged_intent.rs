@@ -4,6 +4,7 @@
     reason = "test failures should identify their assertion"
 )]
 
+use glitch_journal::compound::Attempt;
 use glitch_journal::intent_log::IntentLog;
 use glitch_journal::{Binding, Error, Intent, Journal, Market, Outcome, Side, State};
 use glitch_num::Dec;
@@ -62,6 +63,13 @@ fn logged_intent_is_projected_after_send_and_then_marked() -> Result<(), Error> 
 fn logged_intent_refuses_what_record_intent_refuses() -> Result<(), Error> {
     let dir = tempdir()?;
     let (mut journal, mut log) = open(dir.path())?;
+    let _permit = journal.record_intent(&order("sqlite-only", "100.01"))?;
+    journal.mark("sqlite-only", Outcome::Rejected)?;
+    let duplicate = journal
+        .record_logged_intent(&mut log, &order("sqlite-only", "100.01"))
+        .map(drop);
+    assert!(matches!(duplicate, Err(Error::Duplicate)));
+
     let _permit = journal.record_logged_intent(&mut log, &order("client-1", "100.01"))?;
     let unprojected = journal
         .record_logged_intent(&mut log, &order("client-2", "100.01"))
@@ -80,13 +88,6 @@ fn logged_intent_refuses_what_record_intent_refuses() -> Result<(), Error> {
     journal.mark("client-1", Outcome::Rejected)?;
     let duplicate = journal
         .record_logged_intent(&mut log, &order("client-1", "100.01"))
-        .map(drop);
-    assert!(matches!(duplicate, Err(Error::Duplicate)));
-
-    let _permit = journal.record_intent(&order("sqlite-only", "100.01"))?;
-    journal.mark("sqlite-only", Outcome::Rejected)?;
-    let duplicate = journal
-        .record_logged_intent(&mut log, &order("sqlite-only", "100.01"))
         .map(drop);
     assert!(matches!(duplicate, Err(Error::Duplicate)));
 
@@ -159,5 +160,89 @@ fn projection_that_disagrees_with_sqlite_halts() -> Result<(), Error> {
         journal.intent("client-1")?.price().to_canonical_string(),
         "100.01"
     );
+    Ok(())
+}
+
+#[test]
+fn unprojected_logged_id_cannot_be_recorded_again_through_sqlite() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let (mut journal, mut log) = open(dir.path())?;
+    let _permit = journal.record_logged_intent(&mut log, &order("client-1", "100.01"))?;
+    let resend = journal
+        .record_intent(&order("client-1", "100.01"))
+        .map(drop);
+    assert!(matches!(resend, Err(Error::LogBound)));
+    assert!(matches!(journal.state("client-1"), Err(Error::Missing)));
+
+    journal.project(&mut log)?;
+    journal.mark("client-1", Outcome::Rejected)?;
+    let fresh = journal
+        .record_intent(&order("client-2", "100.01"))
+        .map(drop);
+    assert!(
+        matches!(fresh, Err(Error::LogBound)),
+        "a bound journal refuses the SQLite-only path even when resolved"
+    );
+    drop((journal, log));
+    let (mut journal, _log) = open(dir.path())?;
+    let reopened = journal
+        .record_intent(&order("client-2", "100.01"))
+        .map(drop);
+    assert!(matches!(reopened, Err(Error::LogBound)));
+    Ok(())
+}
+
+#[test]
+fn fresh_log_with_the_same_binding_is_refused() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let (mut journal, mut log) = open(dir.path())?;
+    let _permit = journal.record_logged_intent(&mut log, &order("client-1", "100.01"))?;
+    let other = tempdir()?;
+    let mut fresh = IntentLog::create(&other.path().join("intent.log"), &binding(), 8)?;
+    let refused = journal
+        .record_logged_intent(&mut fresh, &order("client-2", "100.01"))
+        .map(drop);
+    assert!(matches!(refused, Err(Error::Binding)));
+    assert!(matches!(journal.project(&mut fresh), Err(Error::Binding)));
+    assert!(fresh.intents().is_empty());
+
+    drop((journal, log));
+    let mut journal = Journal::open(&dir.path().join("orders.db"), &binding())?;
+    let refused = journal
+        .record_logged_intent(&mut fresh, &order("client-2", "100.01"))
+        .map(drop);
+    assert!(
+        matches!(refused, Err(Error::Binding)),
+        "the log identity survives a journal reopen"
+    );
+    let mut log = IntentLog::open(&dir.path().join("intent.log"), &binding())?;
+    let unprojected = journal
+        .record_logged_intent(&mut log, &order("client-2", "100.01"))
+        .map(drop);
+    assert!(matches!(unprojected, Err(Error::Unresolved)));
+    Ok(())
+}
+
+#[test]
+fn bound_journal_refuses_compound_attempts() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let (mut journal, mut log) = open(dir.path())?;
+    let _permit = journal.record_logged_intent(&mut log, &order("client-1", "100.01"))?;
+    let attempt = Attempt {
+        run: "r",
+        version: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        plan_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        group: "basket",
+        instance: 1,
+        decision: 1,
+        leg: "btc",
+        attempt: 1,
+        decision_ms: 100,
+        quantity_unit: "BTC",
+        cash_unit: "USD",
+        cause: None,
+    };
+    let refused = journal.attempt(&binding(), &attempt, &order("client-2", "100.01"));
+    assert!(matches!(refused, Err(Error::LogBound)));
     Ok(())
 }

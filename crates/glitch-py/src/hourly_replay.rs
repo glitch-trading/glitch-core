@@ -1,7 +1,7 @@
 use glitch_engine::hourly_paper::{
-    Bar, Config, Funding, ImpactModel, LEVERAGED_ENGINE_ID, MODELED_ENGINE_ID, MarginMode,
-    MarginSpec, MarginTier, PaperModels, Replay, VolatilitySizing, VolatilityTarget,
-    simulate_leveraged, simulate_with_models,
+    Bar, Config, ExitLimits, Funding, ImpactModel, LEVERAGED_ENGINE_ID, LIMITS_ENGINE_ID,
+    LimitExit, MODELED_ENGINE_ID, MarginMode, MarginSpec, MarginTier, PaperModels, Replay,
+    VolatilitySizing, VolatilityTarget, simulate_leveraged, simulate_with_models,
 };
 use glitch_num::{Dec, NumError, RoundingMode};
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -91,8 +91,14 @@ pub(crate) fn replay_hourly(
                 "fee": fill.fee.to_canonical_string(),
                 "reduce_only": fill.reduce_only,
             });
-            if replay.engine_id == MODELED_ENGINE_ID {
+            if [MODELED_ENGINE_ID, LIMITS_ENGINE_ID].contains(&replay.engine_id) {
                 row["impact_cost"] = json!(fill.impact_cost.to_canonical_string());
+            }
+            if replay.engine_id == LIMITS_ENGINE_ID {
+                row["exit"] = json!(fill.exit.map(|exit| match exit {
+                    LimitExit::StopLoss => "stop_loss",
+                    LimitExit::TakeProfit => "take_profit",
+                }));
             }
             if leveraged {
                 row["liquidation"] = json!(fill.liquidation);
@@ -108,6 +114,9 @@ pub(crate) fn replay_hourly(
         "funding_paid": replay.funding_paid.to_canonical_string(),
         "skipped_entries": replay.skipped_entries,
     });
+    if replay.engine_id == LIMITS_ENGINE_ID {
+        result["stop_and_target_bars"] = json!(replay.stop_and_target_bars);
+    }
     if leveraged {
         result["margin_rejections"] = json!(replay.margin_rejections);
         result["liquidations"] = replay
@@ -137,6 +146,14 @@ pub(crate) fn replay_hourly(
 struct ModelDeclaration {
     volatility_target: Option<VolatilityDeclaration>,
     impact: Option<ImpactDeclaration>,
+    exit_limits: Option<ExitDeclaration>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExitDeclaration {
+    stop_loss_pct: Option<String>,
+    take_profit_pct: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -159,8 +176,13 @@ struct ImpactDeclaration {
 fn parse_models(text: &str, exposure: Dec) -> PyResult<PaperModels> {
     let declaration: ModelDeclaration = serde_json::from_str(text)
         .map_err(|error| PyValueError::new_err(format!("invalid paper models: {error}")))?;
-    if declaration.volatility_target.is_none() && declaration.impact.is_none() {
-        return Err(PyValueError::new_err("declare volatility_target or impact"));
+    if declaration.volatility_target.is_none()
+        && declaration.impact.is_none()
+        && declaration.exit_limits.is_none()
+    {
+        return Err(PyValueError::new_err(
+            "declare volatility_target, impact or exit_limits",
+        ));
     }
     let invalid = |error: NumError| PyValueError::new_err(error.to_string());
     let volatility_target = declaration
@@ -186,9 +208,19 @@ fn parse_models(text: &str, exposure: Dec) -> PyResult<PaperModels> {
             .map_err(invalid)
         })
         .transpose()?;
+    let exit_limits = declaration
+        .exit_limits
+        .map(|limits| {
+            Ok::<_, PyErr>(ExitLimits {
+                stop_loss_pct: limits.stop_loss_pct.as_deref().map(decimal).transpose()?,
+                take_profit_pct: limits.take_profit_pct.as_deref().map(decimal).transpose()?,
+            })
+        })
+        .transpose()?;
     Ok(PaperModels {
         volatility_target,
         impact,
+        exit_limits,
     })
 }
 
@@ -295,7 +327,7 @@ fn summarize(replay: &Replay) -> Result<serde_json::Value, NumError> {
         .fills
         .iter()
         .try_fold(zero, |total, fill| total.checked_add(&fill.fee))?;
-    Ok(json!({
+    let mut summary = json!({
         "trades": replay.closed_pnl.len(),
         "closed_pnl": replay.closed_pnl.iter().map(Dec::to_canonical_string).collect::<Vec<_>>(),
         "return_pct": percent(latest.checked_sub(&initial)?, initial)?.to_canonical_string(),
@@ -304,5 +336,9 @@ fn summarize(replay: &Replay) -> Result<serde_json::Value, NumError> {
         "fees_usdc": fees.to_canonical_string(),
         "funding_paid_usdc": replay.funding_paid.to_canonical_string(),
         "skipped_entries": replay.skipped_entries,
-    }))
+    });
+    if replay.engine_id == LIMITS_ENGINE_ID {
+        summary["stop_and_target_bars"] = json!(replay.stop_and_target_bars);
+    }
+    Ok(summary)
 }
