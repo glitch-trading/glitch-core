@@ -439,6 +439,26 @@ impl Journal {
     }
 
     pub fn advance_fill_watermark(&mut self, through_ms: i64) -> Result<(), Error> {
+        self.confirm_fills(through_ms, &[], usize::MAX)
+    }
+
+    pub fn checked_fill(&self, key: &str) -> Result<Option<String>, Error> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT detail FROM checked_fills WHERE fill_key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn confirm_fills(
+        &mut self,
+        through_ms: i64,
+        checked: &[(String, String)],
+        keep: usize,
+    ) -> Result<(), Error> {
         require_running(&self.db)?;
         if through_ms < 0
             || self
@@ -447,11 +467,27 @@ impl Journal {
         {
             return Err(Error::InvalidInput);
         }
-        self.db.execute(
+        let keep = i64::try_from(keep).unwrap_or(i64::MAX);
+        let tx = self.db.transaction()?;
+        tx.execute(
             "INSERT INTO fill_watermark VALUES (1, ?1)
              ON CONFLICT (id) DO UPDATE SET through_ms = excluded.through_ms",
             [through_ms],
         )?;
+        for (key, detail) in checked {
+            validate_text(key)?;
+            validate_text(detail)?;
+            tx.execute(
+                "INSERT INTO checked_fills (fill_key, detail) VALUES (?1, ?2)",
+                params![key, detail],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM checked_fills WHERE seq NOT IN
+             (SELECT seq FROM checked_fills ORDER BY seq DESC LIMIT ?1)",
+            [keep],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

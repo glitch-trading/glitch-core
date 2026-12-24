@@ -437,3 +437,63 @@ fn watermark_rejects_a_negative_value_and_a_halted_journal() {
     ));
     assert_eq!(journal.fill_watermark().unwrap(), Some(0));
 }
+
+#[test]
+fn replay_after_restart_is_compared_with_the_journal_digest() {
+    let dir = tempdir().unwrap();
+    {
+        let mut journal = journal(&dir);
+        let mut watch = self::watch(&journal);
+        let streamed: Vec<_> = (0..=CHECKED_FILL_CAPACITY as u64)
+            .map(|tid| fill(tid, "0.01", 2_000 + i64::try_from(tid).unwrap()))
+            .collect();
+        let snapshot = fills(&streamed);
+        for fill in snapshot.clone() {
+            watch.record(&mut journal, fill).unwrap();
+        }
+        watch
+            .check_snapshot(&mut journal, &snapshot, 100_000)
+            .unwrap();
+    }
+
+    let mut journal = journal(&dir);
+    let mut watch = self::watch(&journal);
+    watch
+        .record(&mut journal, one(fill(1, "0.010", 2_001)))
+        .unwrap();
+    watch
+        .record(&mut journal, one(fill(0, "0.02", 2_000)))
+        .unwrap();
+    assert_eq!(watch.unverified_replays(), 1);
+    assert_eq!(journal.halt_reason().unwrap(), None);
+    assert_halted(
+        watch.record(&mut journal, one(fill(2, "0.02", 2_002))),
+        &journal,
+        "account stream repeated a fill with different details",
+    );
+}
+
+#[test]
+fn corrupt_journal_digest_is_rejected_on_replay() {
+    for detail in [
+        r#"{"coin":"BTC","side":"X","px":"1","sz":"1","time":1,"fee":"0","fee_token":"USDC"}"#,
+        r#"{"coin":"BTC","side":"B","px":"1","sz":"1","time":1,"fee":"0","fee_token":"USDC","extra":1}"#,
+        r#"{"coin":"BTC","side":"B","px":"one","sz":"1","time":1,"fee":"0","fee_token":"USDC"}"#,
+    ] {
+        let dir = tempdir().unwrap();
+        let mut journal = journal(&dir);
+        journal
+            .confirm_fills(
+                LATER_MS,
+                &[("1:7".into(), detail.into())],
+                CHECKED_FILL_CAPACITY,
+            )
+            .unwrap();
+        let mut watch = self::watch(&journal);
+        assert!(matches!(
+            watch.record(&mut journal, one(fill(1, "0.01", 1_500))),
+            Err(FillWatchError::Journal(Error::Format))
+        ));
+        assert_eq!(watch.unverified_replays(), 0);
+    }
+}
