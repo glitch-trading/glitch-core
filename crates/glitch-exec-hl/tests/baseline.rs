@@ -5,7 +5,9 @@ use std::{collections::BTreeMap, fs, path::Path};
 use glitch_exec_hl::baseline::{BaselineStore, Unverified};
 use glitch_journal::{Binding as JournalBinding, Journal, Market};
 use glitch_num::Dec;
-use glitch_risk::account::{AccountSnapshot, Binding, ClockEvidence, ClockSample, Network, Venue};
+use glitch_risk::account::{
+    AccountSnapshot, Binding, ClockEvidence, ClockSample, CrossMargin, Network, Venue,
+};
 use serde_json::{Value, json};
 
 const MIDNIGHT: i64 = 86_400_000;
@@ -30,6 +32,10 @@ fn snapshot(at: i64, equity: &str) -> AccountSnapshot {
         orders: Vec::new(),
         marks: BTreeMap::new(),
         margins: BTreeMap::new(),
+        cross: CrossMargin {
+            account_value: Dec::parse(equity).unwrap(),
+            maintenance_used: Dec::parse("0").unwrap(),
+        },
         daily_pnl: None,
         opening_equity: None,
     }

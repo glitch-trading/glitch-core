@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 glitch-num = { version = "0.1.0", path = "../glitch-num" }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+getrandom = "0.4"
 thiserror = "2"
 
 [dev-dependencies]

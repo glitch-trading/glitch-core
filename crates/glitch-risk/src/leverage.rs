@@ -49,6 +49,7 @@ impl AcceptedLeverage {
 pub struct PositionMargin {
     pub setting: LeverageSetting,
     pub max_leverage: u32,
+    pub position_value: Dec,
     pub liquidation_price: Option<Dec>,
 }
 
@@ -207,9 +208,10 @@ impl LeverageGate {
     pub fn observe_snapshot(
         &mut self,
         snapshot: &AccountSnapshot,
-    ) -> BTreeMap<String, LeverageError> {
-        // keep: The decoder rejects pre-epoch times; zero is never later than a set request.
-        let at_ms = u64::try_from(snapshot.clock.exchange_ms).unwrap_or(0);
+    ) -> Result<BTreeMap<String, LeverageError>, LeverageError> {
+        let exchange_ms = snapshot.clock.exchange_ms;
+        let at_ms = u64::try_from(exchange_ms)
+            .map_err(|_| LeverageError::InvalidSnapshotClock(exchange_ms))?;
         let mut errors = BTreeMap::new();
         for (instrument, margin) in &snapshot.margins {
             if !self.instruments.contains_key(instrument) {
@@ -219,7 +221,7 @@ impl LeverageGate {
                 errors.insert(instrument.clone(), error);
             }
         }
-        errors
+        Ok(errors)
     }
 
     pub fn admit_entry(&self, instrument: &str) -> Result<LeverageSetting, LeverageError> {
@@ -301,19 +303,13 @@ pub fn check_pre_trade(
     if available.compare(&zero).is_le() {
         return Err(LeverageError::Liquidatable);
     }
-    let denominator = match projection.side {
-        Side::Buy => one.checked_sub(&instrument.maintenance_rate)?,
-        Side::Sell => one.checked_add(&instrument.maintenance_rate)?,
-    };
-    // keep: Round the offset down so the projected liquidation is never farther than exact.
-    let offset = available
-        .div_round(&projection.size, QUANTUM, RoundingMode::Floor)?
-        .div_round(&denominator, QUANTUM, RoundingMode::Floor)?;
-    let liquidation_price = match projection.side {
-        Side::Buy if offset.compare(&projection.mark).is_ge() => None,
-        Side::Buy => Some(projection.mark.checked_sub(&offset)?),
-        Side::Sell => Some(projection.mark.checked_add(&offset)?),
-    };
+    let (liquidation_price, offset) = liquidation(
+        projection.side,
+        &projection.size,
+        &projection.mark,
+        &available,
+        &instrument.maintenance_rate,
+    )?;
     let liquidation_distance = match liquidation_price {
         None => one,
         Some(_) => offset.div_round(&projection.mark, QUANTUM, RoundingMode::Floor)?,
@@ -332,6 +328,105 @@ pub fn check_pre_trade(
         liquidation_price,
         liquidation_distance,
     })
+}
+
+fn liquidation(
+    side: Side,
+    size: &Dec,
+    mark: &Dec,
+    available: &Dec,
+    maintenance_rate: &Dec,
+) -> Result<(Option<Dec>, Dec), LeverageError> {
+    let one = integer(1)?;
+    let denominator = match side {
+        Side::Buy => one.checked_sub(maintenance_rate)?,
+        Side::Sell => one.checked_add(maintenance_rate)?,
+    };
+    // keep: Round the offset down so the projected liquidation is never farther than exact.
+    let offset = available
+        .div_round(size, QUANTUM, RoundingMode::Floor)?
+        .div_round(&denominator, QUANTUM, RoundingMode::Floor)?;
+    let price = match side {
+        Side::Buy if offset.compare(mark).is_ge() => None,
+        Side::Buy => Some(mark.checked_sub(&offset)?),
+        Side::Sell => Some(mark.checked_add(&offset)?),
+    };
+    Ok((price, offset))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiquidationCheck {
+    Within,
+    IsolatedUnchecked,
+    Failed(LeverageError),
+}
+
+pub fn reconcile_liquidation(
+    snapshot: &AccountSnapshot,
+    tolerance: &Dec,
+) -> Result<BTreeMap<String, LiquidationCheck>, LeverageError> {
+    if tolerance.compare(&zero()?).is_lt() {
+        return Err(LeverageError::InvalidProjection);
+    }
+    let mut checks = BTreeMap::new();
+    for (instrument, margin) in &snapshot.margins {
+        let check = match margin.setting.mode {
+            MarginMode::Isolated => LiquidationCheck::IsolatedUnchecked,
+            MarginMode::Cross => match reconcile_cross(snapshot, instrument, margin, tolerance) {
+                Ok(()) => LiquidationCheck::Within,
+                Err(error) => LiquidationCheck::Failed(error),
+            },
+        };
+        checks.insert(instrument.clone(), check);
+    }
+    Ok(checks)
+}
+
+fn reconcile_cross(
+    snapshot: &AccountSnapshot,
+    instrument: &str,
+    margin: &PositionMargin,
+    tolerance: &Dec,
+) -> Result<(), LeverageError> {
+    let zero = zero()?;
+    let size = snapshot
+        .positions
+        .get(instrument)
+        .ok_or(LeverageError::InvalidProjection)?;
+    let (side, magnitude) = if size.compare(&zero).is_lt() {
+        (Side::Sell, zero.checked_sub(size)?)
+    } else {
+        (Side::Buy, *size)
+    };
+    if magnitude.compare(&zero).is_le() || margin.position_value.compare(&zero).is_le() {
+        return Err(LeverageError::InvalidProjection);
+    }
+    // keep: The venue sets maintenance margin to half the initial margin at its maximum leverage.
+    let maintenance_rate = integer(1)?.div_round(
+        &Dec::parse(&(2 * u64::from(margin.max_leverage)).to_string())?,
+        QUANTUM,
+        RoundingMode::Floor,
+    )?;
+    // keep: The venue's position value over size is its mark; the snapshot mark may be a higher midpoint.
+    let mark = margin
+        .position_value
+        .div_round(&magnitude, QUANTUM, RoundingMode::Floor)?;
+    let available = snapshot
+        .cross
+        .account_value
+        .checked_sub(&snapshot.cross.maintenance_used)?;
+    if available.compare(&zero).is_le() {
+        return Err(LeverageError::Liquidatable);
+    }
+    let (engine, _) = liquidation(side, &magnitude, &mark, &available, &maintenance_rate)?;
+    match (&margin.liquidation_price, engine) {
+        (None, None) => Ok(()),
+        (Some(venue), Some(engine)) => check_liquidation_drift(venue, &engine, tolerance),
+        (venue, engine) => Err(LeverageError::LiquidationPresence {
+            venue: venue.as_ref().map(Dec::to_canonical_string),
+            engine: engine.as_ref().map(Dec::to_canonical_string),
+        }),
+    }
 }
 
 pub fn check_liquidation_drift(
@@ -377,6 +472,7 @@ pub enum LeverageError {
     },
     Unverified(String),
     StaleSnapshot(String),
+    InvalidSnapshotClock(i64),
     Halted {
         instrument: String,
         expected: LeverageSetting,
@@ -394,6 +490,10 @@ pub enum LeverageError {
     LiquidationDrift {
         drift: String,
         tolerance: String,
+    },
+    LiquidationPresence {
+        venue: Option<String>,
+        engine: Option<String>,
     },
     Arithmetic,
 }

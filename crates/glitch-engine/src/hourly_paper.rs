@@ -108,6 +108,8 @@ pub struct Replay {
 pub enum Error {
     #[error("invalid hourly replay inputs")]
     InvalidInput,
+    #[error("{0}")]
+    ExitLimit(&'static str),
     #[error("insolvent paper account")]
     Insolvent,
     #[error("exposure {exposure} exceeds the venue maximum leverage {max}")]
@@ -144,6 +146,14 @@ struct Account<'a> {
 
 fn product(left: Dec, right: Dec) -> Result<Dec, NumError> {
     left.mul_round(&right, SCALE, ROUND)
+}
+
+fn beyond(direction: i8, price: &Dec, level: &Dec) -> bool {
+    if direction > 0 {
+        price.compare(level).is_le()
+    } else {
+        price.compare(level).is_ge()
+    }
 }
 
 impl Account<'_> {
@@ -205,6 +215,24 @@ impl Account<'_> {
         Ok(())
     }
 
+    fn liquidation(&self, position: &Position) -> Result<Option<(Dec, Dec)>, NumError> {
+        let Some(margin) = self.margin else {
+            return Ok(None);
+        };
+        let collateral = match margin.mode {
+            MarginMode::Cross => self.cash,
+            MarginMode::Isolated => position.isolated_margin,
+        };
+        Ok(margin
+            .liquidation_price(
+                position.direction,
+                position.quantity,
+                position.entry,
+                collateral,
+            )?
+            .map(|trigger| (trigger, collateral)))
+    }
+
     fn liquidate(
         &mut self,
         time_ms: u64,
@@ -213,33 +241,16 @@ impl Account<'_> {
         result: &mut Replay,
         record: &mut impl FnMut(Execution<'_>),
     ) -> Result<(), Error> {
-        let (Some(margin), Some(position)) = (self.margin, &self.position) else {
+        let Some(position) = &self.position else {
             return Ok(());
         };
-        let collateral = match margin.mode {
-            MarginMode::Cross => self.cash,
-            MarginMode::Isolated => position.isolated_margin,
-        };
-        let Some(trigger) = margin.liquidation_price(
-            position.direction,
-            position.quantity,
-            position.entry,
-            collateral,
-        )?
-        else {
+        let Some((trigger, collateral)) = self.liquidation(position)? else {
             return Ok(());
         };
-        let beyond = |price: &Dec| {
-            if position.direction > 0 {
-                price.compare(&trigger).is_le()
-            } else {
-                price.compare(&trigger).is_ge()
-            }
-        };
-        if !beyond(&extreme) {
+        if !beyond(position.direction, &extreme, &trigger) {
             return Ok(());
         }
-        let at_open = beyond(&reference);
+        let at_open = beyond(position.direction, &reference, &trigger);
         let price = if at_open { reference } else { trigger };
         let notional = product(position.quantity, price)?;
         let fee = product(notional, self.liquidation_fee)?;
@@ -398,6 +409,19 @@ impl Account<'_> {
         } else if reached(bar.open, target)? {
             (LimitExit::TakeProfit, bar.open)
         } else {
+            if let Some((trigger, _)) = self.liquidation(position)?
+                && beyond(position.direction, &adverse, &trigger)
+            {
+                let stop_first = match stop {
+                    Some((scaled, _)) => {
+                        !beyond(position.direction, &scaled, &trigger.checked_mul(&hundred)?)
+                    }
+                    None => false,
+                };
+                if !stop_first {
+                    return Ok(None);
+                }
+            }
             match (reached(adverse, stop)?, reached(favorable, target)?) {
                 (true, both) => {
                     if both {
@@ -617,29 +641,58 @@ fn simulate_recorded(
     config: Config,
     models: PaperModels,
     margin: Option<&MarginSpec>,
+    record: impl FnMut(Execution<'_>),
+) -> Result<Replay, Error> {
+    if margin.is_some() && models.exit_limits.is_some() {
+        return Err(Error::InvalidInput);
+    }
+    replay(bars, funding, signals, config, models, margin, record)
+}
+
+fn validate_limits(limits: &ExitLimits) -> Result<(), Error> {
+    let zero = Dec::parse("0")?;
+    let hundred = Dec::parse("100")?;
+    let fields = [
+        (
+            limits.stop_loss_pct,
+            "exit limit stop_loss_pct must be in (0, 100]",
+        ),
+        (
+            limits.take_profit_pct,
+            "exit limit take_profit_pct must be in (0, 100]",
+        ),
+    ];
+    if fields.iter().all(|(pct, _)| pct.is_none()) {
+        return Err(Error::ExitLimit(
+            "exit limits declare neither stop_loss_pct nor take_profit_pct",
+        ));
+    }
+    for (pct, message) in fields {
+        if pct.is_some_and(|pct| pct.compare(&zero).is_le() || pct.compare(&hundred).is_gt()) {
+            return Err(Error::ExitLimit(message));
+        }
+    }
+    Ok(())
+}
+
+fn replay(
+    bars: &[Bar],
+    funding: &[Funding],
+    signals: &[i8],
+    config: Config,
+    models: PaperModels,
+    margin: Option<&MarginSpec>,
     mut record: impl FnMut(Execution<'_>),
 ) -> Result<Replay, Error> {
     let zero = Dec::parse("0")?;
     let one = Dec::parse("1")?;
     let bps = Dec::parse("10000")?;
     let limits = models.exit_limits;
-    if let Some(declared) = &limits {
-        let hundred = Dec::parse("100")?;
-        let pcts = [declared.stop_loss_pct, declared.take_profit_pct];
-        if pcts.iter().all(Option::is_none)
-            || pcts
-                .iter()
-                .flatten()
-                .any(|pct| pct.compare(&zero).is_le() || pct.compare(&hundred).is_gt())
-        {
-            return Err(Error::InvalidInput);
-        }
-    }
+    limits.as_ref().map(validate_limits).transpose()?;
     let modeled = models.volatility_target.is_some() || models.impact.is_some();
     let engine_id = match (margin.is_some(), limits.is_some(), modeled) {
-        (true, true, _) => return Err(Error::InvalidInput),
-        (true, false, true) => LEVERAGED_MODELED_ENGINE_ID,
-        (true, false, false) => LEVERAGED_ENGINE_ID,
+        (true, _, true) => LEVERAGED_MODELED_ENGINE_ID,
+        (true, _, false) => LEVERAGED_ENGINE_ID,
         (false, true, _) => LIMITS_ENGINE_ID,
         (false, false, true) => MODELED_ENGINE_ID,
         (false, false, false) => ENGINE_ID,
@@ -750,4 +803,164 @@ fn simulate_recorded(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Bar, Config, Error, ExitLimits, HOUR, LimitExit, MarginMode, MarginSpec, MarginTier,
+        PaperModels, Replay, replay, simulate_recorded,
+    };
+    use glitch_num::Dec;
+
+    fn dec(text: &str) -> Result<Dec, Error> {
+        Ok(Dec::parse(text)?)
+    }
+
+    fn bars(shock: [&str; 4]) -> Result<Vec<Bar>, Error> {
+        let flat = ["100", "101", "99", "100"];
+        [flat, flat, shock, flat]
+            .iter()
+            .zip(0..)
+            .map(|([open, high, low, close], index)| {
+                Ok(Bar {
+                    start_ms: index * HOUR,
+                    open: dec(open)?,
+                    high: dec(high)?,
+                    low: dec(low)?,
+                    close: dec(close)?,
+                })
+            })
+            .collect()
+    }
+
+    fn config() -> Result<Config, Error> {
+        Ok(Config {
+            initial_cash: dec("100")?,
+            exposure: dec("10")?,
+            min_notional: dec("10")?,
+            size_decimals: 2,
+            fee_bps: dec("10")?,
+            slippage_bps: dec("0")?,
+            credit_funding: true,
+        })
+    }
+
+    fn margin(mode: MarginMode) -> Result<MarginSpec, Error> {
+        let tiers = [MarginTier {
+            lower_bound: dec("0")?,
+            max_leverage: 40,
+        }];
+        MarginSpec::hyperliquid(mode, &tiers, dec("50")?)
+    }
+
+    fn limits(stop: &str, target: Option<&str>) -> Result<PaperModels, Error> {
+        Ok(PaperModels {
+            exit_limits: Some(ExitLimits {
+                stop_loss_pct: Some(dec(stop)?),
+                take_profit_pct: target.map(dec).transpose()?,
+            }),
+            ..PaperModels::default()
+        })
+    }
+
+    fn unguarded(
+        shock: [&str; 4],
+        signal: i8,
+        mode: MarginMode,
+        stop: &str,
+        target: Option<&str>,
+    ) -> Result<Replay, Error> {
+        replay(
+            &bars(shock)?,
+            &[],
+            &[signal; 4],
+            config()?,
+            limits(stop, target)?,
+            Some(&margin(mode)?),
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn engine_refuses_margin_with_exit_limits() -> Result<(), Error> {
+        let result = simulate_recorded(
+            &bars(["100", "101", "99", "100"])?,
+            &[],
+            &[1; 4],
+            config()?,
+            limits("5", None)?,
+            Some(&margin(MarginMode::Cross)?),
+            |_| {},
+        );
+        assert!(matches!(result, Err(Error::InvalidInput)));
+        Ok(())
+    }
+
+    #[test]
+    fn stop_nearer_the_open_than_liquidation_fires_first() -> Result<(), Error> {
+        for mode in [MarginMode::Cross, MarginMode::Isolated] {
+            let replay = unguarded(["100", "101", "90", "95"], 1, mode, "5", None)?;
+            let [_, exit] = replay.fills.as_slice() else {
+                return Err(Error::InvalidInput);
+            };
+            assert_eq!(exit.exit, Some(LimitExit::StopLoss));
+            assert!(!exit.liquidation);
+            assert!(exit.price.compare(&dec("95")?).is_eq());
+            assert!(replay.liquidations.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn liquidation_nearer_the_open_than_the_stop_fires_first() -> Result<(), Error> {
+        for (mode, trigger) in [
+            (MarginMode::Cross, "91.230369610116445559483535"),
+            (MarginMode::Isolated, "91.139240506329113924050633"),
+        ] {
+            let replay = unguarded(["100", "103", "90", "95"], 1, mode, "10", Some("2"))?;
+            let [_, exit] = replay.fills.as_slice() else {
+                return Err(Error::InvalidInput);
+            };
+            assert!(exit.liquidation, "{mode:?}");
+            assert_eq!(exit.exit, None);
+            assert!(
+                exit.price.compare(&dec(trigger)?).is_eq(),
+                "{mode:?} {}",
+                exit.price.to_canonical_string()
+            );
+            assert_eq!(replay.fills.len(), 2);
+            assert_eq!(replay.stop_and_target_bars, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_stop_beyond_liquidation_yields_to_the_liquidation() -> Result<(), Error> {
+        let replay = unguarded(
+            ["100", "110", "99", "105"],
+            -1,
+            MarginMode::Cross,
+            "10",
+            None,
+        )?;
+        let [_, exit] = replay.fills.as_slice() else {
+            return Err(Error::InvalidInput);
+        };
+        assert!(exit.liquidation);
+        assert!(exit.price.compare(&dec("110")?).is_lt());
+        let stopped = unguarded(
+            ["100", "110", "99", "105"],
+            -1,
+            MarginMode::Cross,
+            "5",
+            None,
+        )?;
+        assert_eq!(
+            stopped.fills.get(1).and_then(|fill| fill.exit),
+            Some(LimitExit::StopLoss)
+        );
+        assert!(stopped.liquidations.is_empty());
+        Ok(())
+    }
 }

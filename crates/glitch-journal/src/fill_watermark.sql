@@ -2,3 +2,9 @@ CREATE TABLE IF NOT EXISTS fill_watermark (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     through_ms INTEGER NOT NULL CHECK (through_ms >= 0)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS checked_fills (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    fill_key TEXT NOT NULL UNIQUE,
+    detail TEXT NOT NULL
+) STRICT;

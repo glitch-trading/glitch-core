@@ -235,6 +235,13 @@ pub fn check_bounded(value: Dec, field: &str, positive: bool) -> Result<Dec, Acc
     Ok(value)
 }
 
+// keep: Cross-margin account value and maintenance from the same venue read as the positions.
+#[derive(Debug, Clone)]
+pub struct CrossMargin {
+    pub account_value: Dec,
+    pub maintenance_used: Dec,
+}
+
 #[derive(Debug, Clone)]
 pub struct AccountSnapshot {
     pub binding: Binding,
@@ -244,6 +251,7 @@ pub struct AccountSnapshot {
     pub orders: Vec<OpenOrder>,
     pub marks: BTreeMap<String, Dec>,
     pub margins: BTreeMap<String, PositionMargin>,
+    pub cross: CrossMargin,
     pub daily_pnl: Option<Dec>,
     pub started: ClockSample,
     pub clock: ClockEvidence,

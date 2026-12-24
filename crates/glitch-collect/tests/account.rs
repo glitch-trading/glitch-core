@@ -3,7 +3,7 @@
 use glitch_collect::account::{AccountReader, PublicInfo, ReadError};
 use glitch_num::Dec;
 use glitch_risk::account::{Binding, ClockEvidence, ClockSample, DailyBaseline, Network, Venue};
-use glitch_risk::leverage::{LeverageSetting, MarginMode};
+use glitch_risk::leverage::{LeverageSetting, LiquidationCheck, MarginMode, reconcile_liquidation};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
@@ -241,6 +241,45 @@ fn snapshot_carries_isolated_leverage_and_liquidation_price() {
         margin.liquidation_price.unwrap().to_canonical_string(),
         "45.5"
     );
+}
+
+fn cross_short(liquidation: &str) -> Value {
+    let mut account = state("100", "100");
+    account["crossMaintenanceMarginUsed"] = json!("2.5");
+    account["crossMarginSummary"]["accountValue"] = json!("80");
+    account["assetPositions"] = json!([{
+        "type":"oneWay", "position":{
+            "coin":"BTC", "szi":"-3", "positionValue":"100", "entryPx":"30",
+            "liquidationPx":liquidation, "marginUsed":"10", "returnOnEquity":"0",
+            "unrealizedPnl":"0", "cumFunding":{"allTime":"0","sinceChange":"0","sinceOpen":"0"},
+            "leverage":{"type":"cross","value":10}, "maxLeverage":20
+        }
+    }]);
+    account
+}
+
+#[test]
+fn decoded_cross_position_reconciles_with_the_venue_liquidation_price() {
+    // keep: Mark 100 / 3; liquidation = mark + (80 - 2.5) / 3 / 1.025 = 58.5366.
+    for (liquidation, within) in [("58.537", true), ("60", false)] {
+        let account = cross_short(liquidation);
+        let mut transport = replay(account.clone(), account, json!([]), json!([]));
+        let snapshot = AccountReader::new(&mut transport, || clock(0, 0))
+            .snapshot_without_baseline(binding(), Venue::Default)
+            .unwrap();
+        assert_eq!(snapshot.cross.account_value.to_canonical_string(), "80");
+        assert_eq!(snapshot.cross.maintenance_used.to_canonical_string(), "2.5");
+        assert_eq!(
+            snapshot.margins["BTC"].position_value.to_canonical_string(),
+            "100"
+        );
+        let checks = reconcile_liquidation(&snapshot, &Dec::parse("0.0001").unwrap()).unwrap();
+        assert_eq!(
+            checks["BTC"] == LiquidationCheck::Within,
+            within,
+            "{checks:?}"
+        );
+    }
 }
 
 #[test]

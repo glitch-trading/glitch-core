@@ -436,6 +436,15 @@ fn every_book_claims_its_custody_account_before_any_reservation() {
     let live = build("claimed").unwrap();
     assert!(matches!(build("claimed"), Err(Rejection::AccountInUse)));
     assert!(matches!(build(" "), Err(Rejection::InvalidPolicy)));
+    let address = build("0xAbCd00000000000000000000000000000000Ef12").unwrap();
+    for alias in [
+        "0xabcd00000000000000000000000000000000ef12",
+        " 0XABCD00000000000000000000000000000000EF12 ",
+    ] {
+        assert!(matches!(build(alias), Err(Rejection::AccountInUse)));
+    }
+    drop(address);
+    build("0xabcd00000000000000000000000000000000ef12").unwrap();
     live.reserve(15, vec![pending("first", "1", "1")]).unwrap();
     drop(live);
     build("claimed").unwrap();
