@@ -97,6 +97,7 @@ fn parse_side(code: &str) -> Option<Side> {
 #[derive(Debug)]
 pub enum FillWatchError {
     Malformed,
+    MalformedClock,
     Journal(glitch_journal::Error),
     Mismatch,
     InvalidWindow,
@@ -112,6 +113,7 @@ impl fmt::Display for FillWatchError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Malformed => "venue fill list is malformed",
+            Self::MalformedClock => "venue account state has no valid time",
             Self::Journal(_) => "journal refused the fill check; inspect journal state",
             Self::Mismatch => "account stream and venue fills disagree; account halted",
             Self::InvalidWindow => "fill watch start and grace must be non-negative",
@@ -162,6 +164,26 @@ pub fn parse_fills(body: &[u8]) -> Result<Vec<Fill>, FillWatchError> {
             })
         })
         .collect()
+}
+// keep: Only the venue clock may set the cutoff; a host clock ahead of the venue skips fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExchangeTime(i64);
+
+impl ExchangeTime {
+    pub fn from_clearinghouse_state(body: &[u8]) -> Result<Self, FillWatchError> {
+        #[derive(Deserialize)]
+        struct State {
+            time: i64,
+        }
+        serde_json::from_slice::<State>(body)
+            .ok()
+            .filter(|state| state.time >= 0)
+            .map(|state| Self(state.time))
+            .ok_or(FillWatchError::MalformedClock)
+    }
+    pub fn ms(self) -> i64 {
+        self.0
+    }
 }
 pub const CHECKED_FILL_CAPACITY: usize = 4_096;
 
@@ -220,11 +242,11 @@ impl FillWatch {
         &mut self,
         journal: &mut Journal,
         snapshot: &[Fill],
-        now_ms: i64,
+        now: ExchangeTime,
     ) -> Result<(), FillWatchError> {
         require_running(journal)?;
-        // keep: Callers page `snapshot` to cover since_ms..now_ms; now_ms is the venue clock, or the watermark skips fills.
-        let cutoff = now_ms.saturating_sub(self.grace_ms).max(self.since_ms);
+        // keep: Callers page `snapshot` to cover since_ms..now.
+        let cutoff = now.0.saturating_sub(self.grace_ms).max(self.since_ms);
         let mut venue = BTreeMap::new();
         for fill in snapshot.iter().filter(|fill| fill.time_ms >= self.since_ms) {
             let key = (fill.trade_id, fill.order_id);
