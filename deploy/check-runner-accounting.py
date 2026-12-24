@@ -35,7 +35,7 @@ if 'ema' not in state:
     state['ema'] = Ema(3, seed='mean')
 state['ema'].update(candle.end_ms, candle.close)
 target = 0
-if state['ema'].ready and state['ema'].value() >= Decimal('102'):
+if state['ema'].ready and state['ema'].value() >= Decimal('101'):
     target = 1
 """
 trend = [(i * HOUR_MS, str(100 + i), str(101 + i), str(99 + i), str(100 + i)) for i in range(5)]

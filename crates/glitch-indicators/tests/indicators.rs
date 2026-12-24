@@ -246,6 +246,9 @@ fn invalid_parameters_inputs_and_flat_windows_are_rejected() {
     assert_eq!(Rsi::new(0).map(|_| ()), invalid);
     assert_eq!(Atr::new(0).map(|_| ()), invalid);
     assert_eq!(RollingZScore::new(1).map(|_| ()), invalid);
+    assert!(RollingZScore::new(1_000_000).is_ok());
+    assert_eq!(RollingZScore::new(1_000_001).map(|_| ()), invalid);
+    assert_eq!(RollingZScore::new(usize::MAX).map(|_| ()), invalid);
     assert_eq!(SessionVwap::new(0).map(|_| ()), invalid);
 
     let mut vwap = SessionVwap::new(DAY_MS).unwrap();
