@@ -3,7 +3,10 @@
 use glitch_collect::account::{AccountReader, PublicInfo, ReadError};
 use glitch_num::Dec;
 use glitch_risk::account::{Binding, ClockEvidence, ClockSample, DailyBaseline, Network, Venue};
-use glitch_risk::leverage::{LeverageSetting, LiquidationCheck, MarginMode, reconcile_liquidation};
+use glitch_risk::leverage::{
+    AcceptedLeverage, InstrumentMargin, LeverageError, LeverageGate, LeverageLimits,
+    LeverageSetting, LiquidationCheck, MarginMode, reconcile_liquidation,
+};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
@@ -357,5 +360,199 @@ fn unsupported_abstraction_stops_before_requesting_exposure() {
             "Only segregated accounts are supported; abstraction must be disabled/default"
         );
         assert!(transport.0.is_empty());
+    }
+}
+
+fn active(coin: &str, leverage: Value) -> Value {
+    json!({"user":ADDRESS,"coin":coin,"leverage":leverage,"markPx":"50",
+           "maxTradeSzs":["10","10"],"availableToTrade":["500","500"]})
+}
+
+fn replay_leverage(first: Value, response: Value, last: Value, coin: &str, dex: &str) -> Replay {
+    let account = json!({"type":"clearinghouseState","user":ADDRESS,"dex":dex});
+    Replay(VecDeque::from([
+        (account.clone(), first),
+        (
+            json!({"type":"activeAssetData","user":ADDRESS,"coin":coin}),
+            response,
+        ),
+        (account, last),
+    ]))
+}
+
+fn read_leverage(
+    transport: &mut Replay,
+    venue: Venue,
+    coin: &str,
+) -> Result<LeverageSetting, String> {
+    AccountReader::new(transport, || clock(0, 0))
+        .user_leverage(&binding(), venue, coin)
+        .map(|reading| reading.setting)
+        .map_err(|error| error.to_string())
+}
+
+fn cross(leverage: u32) -> LeverageSetting {
+    LeverageSetting {
+        mode: MarginMode::Cross,
+        leverage,
+    }
+}
+
+#[test]
+fn user_leverage_verifies_a_flat_instrument_for_entry() {
+    let mut later = state("100", "0");
+    later["time"] = json!(TIME + 3);
+    let mut transport = replay_leverage(
+        state("100", "0"),
+        active("ETH", json!({"type":"cross","value":20})),
+        later,
+        "ETH",
+        "",
+    );
+    let reading = AccountReader::new(&mut transport, || clock(0, 0))
+        .user_leverage(&binding(), Venue::Default, "ETH")
+        .unwrap();
+    assert!(transport.0.is_empty());
+    assert_eq!(reading.instrument, "ETH");
+    assert_eq!(reading.setting, cross(20));
+    // keep: The earlier bracket is the latest time the per-coin read is known to follow.
+    assert_eq!(reading.clock.exchange_ms, TIME);
+
+    let margin = InstrumentMargin::new("ETH", 25, Dec::parse("0.01").unwrap()).unwrap();
+    let limits = LeverageLimits::new(None, Dec::parse("1").unwrap(), Dec::parse("0").unwrap());
+    let target: AcceptedLeverage = limits.unwrap().accept_target(cross(20), &margin).unwrap();
+    let mut gate = LeverageGate::default();
+    let requested_ms = u64::try_from(TIME - 1).unwrap();
+    gate.request(target, requested_ms).unwrap();
+    assert_eq!(
+        gate.admit_entry("ETH"),
+        Err(LeverageError::Unverified("ETH".into()))
+    );
+    gate.observe_reading(&reading).unwrap();
+    assert_eq!(gate.admit_entry("ETH"), Ok(cross(20)));
+}
+
+#[test]
+fn user_leverage_reads_a_prefixed_isolated_coin() {
+    let flat = state("100", "0");
+    let mut transport = replay_leverage(
+        flat.clone(),
+        active(
+            "xyz:TSLA",
+            json!({"type":"isolated","value":10,"rawUsd":"0.0"}),
+        ),
+        flat,
+        "xyz:TSLA",
+        "xyz",
+    );
+    assert_eq!(
+        read_leverage(&mut transport, Venue::Xyz, "xyz:TSLA"),
+        Ok(LeverageSetting {
+            mode: MarginMode::Isolated,
+            leverage: 10
+        })
+    );
+}
+
+#[test]
+fn user_leverage_rejects_another_account_coin_or_unknown_field() {
+    let other_user = {
+        let mut row = active("ETH", json!({"type":"cross","value":20}));
+        row["user"] = json!("0x00000000000000000000000000000000000000cd");
+        row
+    };
+    let mut extra = active("ETH", json!({"type":"cross","value":20}));
+    extra["spare"] = json!(1);
+    let mut one_sided = active("ETH", json!({"type":"cross","value":20}));
+    one_sided["maxTradeSzs"] = json!(["10"]);
+    let cases = [
+        (
+            other_user,
+            "User leverage response names another account or coin",
+        ),
+        (
+            active("BTC", json!({"type":"cross","value":20})),
+            "User leverage response names another account or coin",
+        ),
+        (
+            extra,
+            "Malformed account fields; required: availableToTrade coin leverage markPx maxTradeSzs user; optional: ",
+        ),
+        (one_sided, "maxTradeSzs must hold a buy and a sell amount"),
+        (
+            active("ETH", json!({"type":"cross","value":0})),
+            "Malformed leverage",
+        ),
+    ];
+    for (response, message) in cases {
+        let flat = state("100", "0");
+        let mut transport = replay_leverage(flat.clone(), response, flat, "ETH", "");
+        assert_eq!(
+            read_leverage(&mut transport, Venue::Default, "ETH"),
+            Err(message.to_owned())
+        );
+    }
+}
+
+#[test]
+fn user_leverage_rejects_a_disagreeing_position_row() {
+    let mut transport = replay_leverage(
+        isolated_long(20),
+        active("ETH", json!({"type":"isolated","value":10,"rawUsd":"-95"})),
+        isolated_long(20),
+        "ETH",
+        "",
+    );
+    assert_eq!(
+        read_leverage(&mut transport, Venue::Default, "ETH"),
+        Err("Position leverage disagrees with user leverage".to_owned())
+    );
+}
+
+#[test]
+fn user_leverage_rejects_reversed_bracket_and_slow_reads() {
+    let mut earlier = state("100", "0");
+    earlier["time"] = json!(TIME - 1);
+    let mut transport = replay_leverage(
+        state("100", "0"),
+        active("ETH", json!({"type":"cross","value":20})),
+        earlier,
+        "ETH",
+        "",
+    );
+    assert_eq!(
+        read_leverage(&mut transport, Venue::Default, "ETH"),
+        Err("Initial exchange timestamp stale or reversed".to_owned())
+    );
+
+    let flat = state("100", "0");
+    let mut transport = replay_leverage(
+        flat.clone(),
+        active("ETH", json!({"type":"cross","value":20})),
+        flat,
+        "ETH",
+        "",
+    );
+    let mut clocks = VecDeque::from([clock(0, 0), clock(5_000_001, 5_000_001)]);
+    let result = AccountReader::new(&mut transport, || clocks.pop_front().unwrap()).user_leverage(
+        &binding(),
+        Venue::Default,
+        "ETH",
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Leverage request exceeded 5 seconds or local clock jumped"
+    );
+}
+
+#[test]
+fn user_leverage_rejects_an_invalid_coin_before_any_request() {
+    for (venue, coin) in [
+        (Venue::Default, "ETH/USD"),
+        (Venue::Xyz, "TSLA"),
+        (Venue::Default, ""),
+    ] {
+        let mut transport = Replay(VecDeque::new());
+        assert!(read_leverage(&mut transport, venue, coin).is_err());
     }
 }

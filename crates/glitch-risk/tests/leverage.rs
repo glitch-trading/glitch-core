@@ -9,7 +9,7 @@ use glitch_risk::account::{
 };
 use glitch_risk::leverage::{
     AcceptedLeverage, InstrumentMargin, LeverageError, LeverageGate, LeverageLimits,
-    LeverageSetting, LiquidationCheck, MarginMode, PositionMargin, Projection,
+    LeverageReading, LeverageSetting, LiquidationCheck, MarginMode, PositionMargin, Projection,
     check_liquidation_drift, check_pre_trade, reconcile_liquidation,
 };
 
@@ -528,6 +528,77 @@ fn account_snapshot_before_the_epoch_is_rejected_without_changing_the_gate() {
     let errors = gate.observe_snapshot(&snapshot(101, &[("BTC", cross(20))]));
     assert_eq!(errors, Ok(BTreeMap::new()));
     assert_eq!(gate.admit_entry("BTC"), Ok(cross(20)));
+}
+
+fn reading(instrument: &str, setting: LeverageSetting, at: i64) -> LeverageReading {
+    let received = ClockSample {
+        unix_micros: at * 1000,
+        monotonic_micros: 0,
+    };
+    LeverageReading {
+        instrument: instrument.into(),
+        setting,
+        clock: ClockEvidence {
+            exchange_ms: at,
+            received,
+        },
+    }
+}
+
+#[test]
+fn user_leverage_reading_verifies_a_flat_instrument_before_entry() {
+    let mut gate = LeverageGate::default();
+    gate.request(accepted("ETH", cross(20)), 100).unwrap();
+    // keep: A snapshot without an ETH position row leaves the flat instrument unverified.
+    assert_eq!(
+        gate.observe_snapshot(&snapshot(101, &[])),
+        Ok(BTreeMap::new())
+    );
+    assert_eq!(
+        gate.admit_entry("ETH"),
+        Err(LeverageError::Unverified("ETH".into()))
+    );
+    assert_eq!(
+        gate.observe_reading(&reading("ETH", cross(20), 101)),
+        Ok(())
+    );
+    assert_eq!(gate.admit_entry("ETH"), Ok(cross(20)));
+}
+
+#[test]
+fn user_leverage_reading_rejects_stale_mismatched_and_pre_epoch_evidence() {
+    let mut gate = LeverageGate::default();
+    gate.request(accepted("ETH", cross(20)), 100).unwrap();
+    assert_eq!(
+        gate.observe_reading(&reading("ETH", cross(20), 100)),
+        Err(LeverageError::StaleSnapshot("ETH".into()))
+    );
+    assert_eq!(
+        gate.observe_reading(&reading("ETH", cross(20), -1)),
+        Err(LeverageError::InvalidSnapshotClock(-1))
+    );
+    assert_eq!(
+        gate.admit_entry("ETH"),
+        Err(LeverageError::Unverified("ETH".into()))
+    );
+    let isolated = LeverageSetting {
+        mode: MarginMode::Isolated,
+        leverage: 20,
+    };
+    let halted = LeverageError::Halted {
+        instrument: "ETH".into(),
+        expected: cross(20),
+        observed: isolated,
+    };
+    assert_eq!(
+        gate.observe_reading(&reading("ETH", isolated, 101)),
+        Err(halted.clone())
+    );
+    assert_eq!(gate.admit_entry("ETH"), Err(halted));
+    assert_eq!(
+        gate.observe_reading(&reading("SOL", cross(20), 101)),
+        Err(LeverageError::Unverified("SOL".into()))
+    );
 }
 
 fn position(

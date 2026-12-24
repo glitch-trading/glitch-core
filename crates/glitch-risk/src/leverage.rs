@@ -3,7 +3,7 @@ use std::fmt;
 
 use glitch_num::{Dec, NumError, RoundingMode};
 
-use crate::account::{AccountSnapshot, Side};
+use crate::account::{AccountSnapshot, ClockEvidence, Side};
 
 const QUANTUM: i32 = -24;
 
@@ -51,6 +51,14 @@ pub struct PositionMargin {
     pub max_leverage: u32,
     pub position_value: Dec,
     pub liquidation_price: Option<Dec>,
+}
+
+// keep: Per-coin user leverage; the venue reports it with or without a position row.
+#[derive(Clone, Debug)]
+pub struct LeverageReading {
+    pub instrument: String,
+    pub setting: LeverageSetting,
+    pub clock: ClockEvidence,
 }
 
 #[derive(Clone, Debug)]
@@ -209,9 +217,7 @@ impl LeverageGate {
         &mut self,
         snapshot: &AccountSnapshot,
     ) -> Result<BTreeMap<String, LeverageError>, LeverageError> {
-        let exchange_ms = snapshot.clock.exchange_ms;
-        let at_ms = u64::try_from(exchange_ms)
-            .map_err(|_| LeverageError::InvalidSnapshotClock(exchange_ms))?;
+        let at_ms = snapshot_ms(snapshot.clock)?;
         let mut errors = BTreeMap::new();
         for (instrument, margin) in &snapshot.margins {
             if !self.instruments.contains_key(instrument) {
@@ -224,6 +230,14 @@ impl LeverageGate {
         Ok(errors)
     }
 
+    pub fn observe_reading(&mut self, reading: &LeverageReading) -> Result<(), LeverageError> {
+        self.observe(
+            &reading.instrument,
+            reading.setting,
+            snapshot_ms(reading.clock)?,
+        )
+    }
+
     pub fn admit_entry(&self, instrument: &str) -> Result<LeverageSetting, LeverageError> {
         match self.instruments.get(instrument) {
             Some(GateState::Verified(setting)) => Ok(*setting),
@@ -233,6 +247,11 @@ impl LeverageGate {
             }
         }
     }
+}
+
+fn snapshot_ms(clock: ClockEvidence) -> Result<u64, LeverageError> {
+    u64::try_from(clock.exchange_ms)
+        .map_err(|_| LeverageError::InvalidSnapshotClock(clock.exchange_ms))
 }
 
 #[derive(Clone, Debug)]

@@ -65,7 +65,7 @@ fn timestamp(value: &Value) -> Result<i64, ReadError> {
         .ok_or_else(|| error("Exchange timestamp must be a nonnegative epoch millisecond integer"))
 }
 
-fn symbol(value: &Value, venue: Venue) -> Result<&str, ReadError> {
+pub(super) fn symbol(value: &Value, venue: Venue) -> Result<&str, ReadError> {
     let valid = value.as_str().filter(|full| {
         let bare = match venue {
             Venue::Default => Some(*full),
@@ -192,7 +192,18 @@ fn position_margin(row: &Fields<'_>, position_value: Dec) -> Result<PositionMarg
     for value in funding.0.values() {
         decimal(value, "cumulative funding", false)?;
     }
-    let leverage = Fields::new(row.get("leverage"), "type value", "rawUsd")?;
+    let max_leverage = positive_integer(row.get("maxLeverage"))
+        .ok_or_else(|| error("Malformed maximum leverage"))?;
+    Ok(PositionMargin {
+        setting: leverage_setting(row.get("leverage"))?,
+        max_leverage,
+        position_value,
+        liquidation_price,
+    })
+}
+
+fn leverage_setting(value: &Value) -> Result<LeverageSetting, ReadError> {
+    let leverage = Fields::new(value, "type value", "rawUsd")?;
     let mode = match leverage.get("type").as_str() {
         Some("cross") => MarginMode::Cross,
         Some("isolated") => MarginMode::Isolated,
@@ -203,17 +214,49 @@ fn position_margin(row: &Fields<'_>, position_value: Dec) -> Result<PositionMarg
     if let Some(raw) = leverage.0.get("rawUsd") {
         decimal(raw, "isolated raw USD", false)?;
     }
-    let max_leverage = positive_integer(row.get("maxLeverage"))
-        .ok_or_else(|| error("Malformed maximum leverage"))?;
-    Ok(PositionMargin {
-        setting: LeverageSetting {
-            mode,
-            leverage: value,
-        },
-        max_leverage,
-        position_value,
-        liquidation_price,
+    Ok(LeverageSetting {
+        mode,
+        leverage: value,
     })
+}
+
+pub(super) fn active_leverage(
+    value: &Value,
+    user: &str,
+    coin: &str,
+) -> Result<LeverageSetting, ReadError> {
+    let row = Fields::new(
+        value,
+        "availableToTrade coin leverage markPx maxTradeSzs user",
+        "",
+    )?;
+    let same_user = row
+        .get("user")
+        .as_str()
+        .is_some_and(|reported| reported.eq_ignore_ascii_case(user));
+    if !same_user || row.get("coin").as_str() != Some(coin) {
+        return Err(error(
+            "User leverage response names another account or coin",
+        ));
+    }
+    decimal(row.get("markPx"), "markPx", true)?;
+    for name in ["availableToTrade", "maxTradeSzs"] {
+        let pair = array(row.get(name))?;
+        if pair.len() != 2 {
+            return Err(ReadError(format!(
+                "{name} must hold a buy and a sell amount"
+            )));
+        }
+        for amount in pair {
+            if decimal(amount, name, false)?
+                .compare(&Dec::parse("0")?)
+                .is_lt()
+            {
+                return Err(ReadError(format!("{name} must be nonnegative")));
+            }
+        }
+    }
+    leverage_setting(row.get("leverage"))
 }
 
 fn positive_integer(value: &Value) -> Option<u32> {
