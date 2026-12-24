@@ -393,6 +393,14 @@ impl Journal {
         tx.execute_batch(include_str!("compound.sql"))?;
         tx.execute_batch(include_str!("fill_watermark.sql"))?;
         tx.execute_batch(include_str!("intent_log.sql"))?;
+        let tracked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'unresolved_orders')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !tracked {
+            tx.execute_batch(include_str!("unresolved.sql"))?;
+        }
         if binding.tracks_cumulative_fills() && version < 2 {
             tx.execute_batch(
                 "ALTER TABLE events ADD COLUMN cumulative_fill TEXT;
@@ -824,18 +832,8 @@ fn current_state(db: &Connection, id: &str) -> Result<Option<State>, Error> {
 }
 
 fn lookup_ids(db: &Connection) -> Result<Vec<String>, Error> {
-    let mut query = db.prepare(
-        "SELECT client_id FROM intents AS intent WHERE (
-            SELECT state FROM events WHERE client_id = intent.client_id ORDER BY seq DESC LIMIT 1
-        ) IN ('pending', 'accepted', 'unknown', 'open')
-        UNION SELECT client FROM position_attempts AS a
-        WHERE coalesce((SELECT state FROM position_events WHERE client=a.client
-                        ORDER BY sequence DESC LIMIT 1),'pending')
-                    IN ('pending','accepted','partial','unknown')
-           OR EXISTS(SELECT 1 FROM position_events WHERE client=a.client
-                     GROUP BY client HAVING count(*)<>max(sequence))
-        ORDER BY client_id",
-    )?;
+    let mut query =
+        db.prepare("SELECT DISTINCT client_id FROM unresolved_orders ORDER BY client_id")?;
     Ok(query
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?)
