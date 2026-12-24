@@ -82,7 +82,7 @@ pub struct Limits {
 #[serde(deny_unknown_fields)]
 pub struct Bounds {
     pub operator: Limits,
-    pub venue_max_leverage: BTreeMap<String, u32>,
+    pub venue_max_leverage: BTreeMap<String, String>,
     pub leverage: Option<LeverageBounds>,
 }
 
@@ -106,8 +106,10 @@ impl Bounds {
     pub fn parse(text: &str) -> Result<Self, Error> {
         let bounds: Self = toml::from_str(text)?;
         positive_limits(&bounds.operator)?;
-        if bounds.venue_max_leverage.values().any(|max| *max == 0) {
-            return Err(Error::Invalid("venue maximum leverage must be positive"));
+        if !bounds.venue_max_leverage.values().all(|max| positive(max)) {
+            return Err(Error::Invalid(
+                "venue maximum leverage must be a positive decimal",
+            ));
         }
         if let Some(leverage) = &bounds.leverage {
             leverage.build()?;
@@ -148,7 +150,7 @@ impl Bounds {
                 "max_leverage",
                 &limits.max_leverage,
                 &format!("{instrument} venue"),
-                &venue_max.to_string(),
+                venue_max,
             )?;
         }
         Ok(())
@@ -507,14 +509,20 @@ fn validate_revocation(revocation: &Revocation) -> Result<(), Error> {
     Ok(())
 }
 
+fn positive(text: &str) -> bool {
+    match (Dec::parse(text), Dec::parse("0")) {
+        (Ok(value), Ok(zero)) => value.compare(&zero).is_gt(),
+        _ => false,
+    }
+}
+
 fn positive_limits(limits: &Limits) -> Result<(), Error> {
-    let zero = Dec::parse("0").map_err(|_| Error::Invalid("decimal zero"))?;
     for limit in [
         &limits.max_leverage,
         &limits.max_position_notional_usd,
         &limits.max_daily_loss_usd,
     ] {
-        if !Dec::parse(limit).is_ok_and(|value| value.compare(&zero).is_gt()) {
+        if !positive(limit) {
             return Err(Error::Invalid("limits must be positive decimals"));
         }
     }
