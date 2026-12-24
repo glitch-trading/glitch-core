@@ -7,6 +7,7 @@ use std::{
 
 use glitch_canon::{Strict, sha256_hex};
 use glitch_num::Dec;
+use glitch_risk::leverage::{LeverageError, LeverageLimits};
 use glitch_store::{ArtifactStore, Registry, Table};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,6 +58,10 @@ pub enum Error {
     AlreadyPromoted(String),
     #[error("invalid promotion: {0}")]
     Invalid(&'static str),
+    #[error("limits file has no [leverage] table")]
+    MissingLeverage,
+    #[error(transparent)]
+    Leverage(#[from] LeverageError),
     #[error(transparent)]
     Store(#[from] glitch_store::Error),
     #[error(transparent)]
@@ -78,6 +83,23 @@ pub struct Limits {
 pub struct Bounds {
     pub operator: Limits,
     pub venue_max_leverage: BTreeMap<String, u32>,
+    pub leverage: Option<LeverageBounds>,
+}
+
+// keep: An absent max_leverage_setting allows each instrument's venue maximum.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LeverageBounds {
+    pub max_leverage_setting: Option<u32>,
+    pub max_margin_usage: String,
+    pub min_liquidation_distance: String,
+    pub liquidation_drift_tolerance: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveLeverage {
+    pub limits: LeverageLimits,
+    pub liquidation_drift_tolerance: Dec,
 }
 
 impl Bounds {
@@ -87,7 +109,17 @@ impl Bounds {
         if bounds.venue_max_leverage.values().any(|max| *max == 0) {
             return Err(Error::Invalid("venue maximum leverage must be positive"));
         }
+        if let Some(leverage) = &bounds.leverage {
+            leverage.build()?;
+        }
         Ok(bounds)
+    }
+
+    pub fn leverage(&self) -> Result<LiveLeverage, Error> {
+        self.leverage
+            .as_ref()
+            .ok_or(Error::MissingLeverage)?
+            .build()
     }
 
     fn check(&self, promotion: &Promotion) -> Result<(), Error> {
@@ -120,6 +152,29 @@ impl Bounds {
             )?;
         }
         Ok(())
+    }
+}
+
+impl LeverageBounds {
+    fn build(&self) -> Result<LiveLeverage, Error> {
+        let parse = |text: &str| {
+            Dec::parse(text).map_err(|_| Error::Invalid("leverage limits must be decimals"))
+        };
+        let limits = LeverageLimits::new(
+            self.max_leverage_setting,
+            parse(&self.max_margin_usage)?,
+            parse(&self.min_liquidation_distance)?,
+        )?;
+        let tolerance = parse(&self.liquidation_drift_tolerance)?;
+        if tolerance.compare(&parse("0")?).is_lt() || tolerance.compare(&parse("1")?).is_ge() {
+            return Err(Error::Invalid(
+                "liquidation drift tolerance must be at least 0 and below 1",
+            ));
+        }
+        Ok(LiveLeverage {
+            limits,
+            liquidation_drift_tolerance: tolerance,
+        })
     }
 }
 

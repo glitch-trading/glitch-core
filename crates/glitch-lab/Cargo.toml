@@ -17,6 +17,7 @@ glitch-canon = { version = "0.1.0", path = "../glitch-canon" }
 glitch-data = { version = "0.1.0", path = "../glitch-data" }
 glitch-engine = { version = "0.1.0", path = "../glitch-engine" }
 glitch-num = { version = "0.1.0", path = "../glitch-num" }
+glitch-risk = { version = "0.1.0", path = "../glitch-risk" }
 glitch-stats = { version = "0.1.0", path = "../glitch-stats" }
 glitch-store = { version = "0.1.0", path = "../glitch-store" }
 toml = { version = "1.1", default-features = false, features = ["parse", "serde"] }
