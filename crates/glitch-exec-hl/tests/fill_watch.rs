@@ -529,6 +529,12 @@ fn corrupt_journal_digest_is_rejected_on_replay() {
 fn exchange_time_is_read_from_the_venue_account_state_only() {
     assert_eq!(at(0).ms(), 0);
     assert_eq!(at(LATER_MS).ms(), LATER_MS);
+    assert_eq!(
+        ExchangeTime::from_clearinghouse_state(b" \n{\"time\":1}")
+            .unwrap()
+            .ms(),
+        1
+    );
     for body in [
         "",
         "[]",
@@ -538,6 +544,8 @@ fn exchange_time_is_read_from_the_venue_account_state_only() {
         r#"{"time":10000.5}"#,
         r#"{"time":-1}"#,
         r#"{"time":10000,"time":20000}"#,
+        "[10000]",
+        r#"[{"time":10000}]"#,
     ] {
         assert!(
             matches!(

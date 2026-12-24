@@ -175,8 +175,10 @@ impl ExchangeTime {
         struct State {
             time: i64,
         }
-        serde_json::from_slice::<State>(body)
-            .ok()
+        // keep: Derived structs also accept a sequence; require an object, and the derive rejects duplicate keys.
+        Some(body)
+            .filter(|body| body.trim_ascii_start().starts_with(b"{"))
+            .and_then(|body| serde_json::from_slice::<State>(body).ok())
             .filter(|state| state.time >= 0)
             .map(|state| Self(state.time))
             .ok_or(FillWatchError::MalformedClock)
