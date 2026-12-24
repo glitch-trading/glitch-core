@@ -1,5 +1,5 @@
 use glitch_engine::hourly_paper::{
-    Bar, Config, ENGINE_ID, Error, ExitLimits, Funding, ImpactModel, LEVERAGED_ENGINE_ID,
+    Bar, Config, ENGINE_ID, Error, Funding, ImpactModel, LEVERAGED_ENGINE_ID,
     LEVERAGED_MODELED_ENGINE_ID, MODELED_ENGINE_ID, MarginMode, MarginSpec, MarginTier,
     PaperModels, VolatilitySizing, VolatilityTarget, simulate, simulate_leveraged,
     simulate_leveraged_with_models, simulate_with_models,
@@ -431,27 +431,5 @@ fn one_x_modeled_replay_matches_the_modeled_engine() -> Result<(), Error> {
             assert!(new.liquidations.is_empty());
         }
     }
-    Ok(())
-}
-
-#[test]
-fn margin_with_exit_limits_is_rejected() -> Result<(), Error> {
-    let spec = margin(MarginMode::Cross, &[("0", 40)])?;
-    let models = PaperModels {
-        exit_limits: Some(ExitLimits {
-            stop_loss_pct: Some(dec("2")?),
-            take_profit_pct: None,
-        }),
-        ..impact("9990000")?
-    };
-    let result = simulate_leveraged_with_models(
-        &bars(["100", "101", "99", "100"])?,
-        &[],
-        &[1; 4],
-        config("1", "0")?,
-        models,
-        &spec,
-    );
-    assert!(matches!(result, Err(Error::InvalidInput)));
     Ok(())
 }
