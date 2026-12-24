@@ -67,8 +67,10 @@ pub struct PendingExposure {
 }
 
 // keep: A venue trigger order attributed to one leg; `quantity` is signed opposite to the row it protects.
+// keep: `venue_order_id` is unique per snapshot, so a duplicated row cannot cover two positions.
 #[derive(Clone, Debug)]
 pub struct RestingStop {
+    pub venue_order_id: String,
     pub instrument: InstrumentId,
     pub strategy: String,
     pub group: String,
@@ -117,7 +119,7 @@ pub struct SpotSellBreach {
 #[derive(Debug, thiserror::Error)]
 pub enum Rejection {
     #[error(
-        "expected a named account, a valid observation window, nonempty asset scopes, positive resting stop triggers, and nonnegative limits including account gross"
+        "expected a named account, a valid observation window, nonempty asset scopes, resting stops with unique venue order ids and positive triggers, and nonnegative limits including account gross"
     )]
     InvalidPolicy,
     #[error("expected attributed exposure with nonnegative margin and committed cash")]
@@ -259,11 +261,12 @@ impl AccountBook {
             return Err(Rejection::StaleAccount);
         }
         let zero = Dec::parse("0")?;
-        if policy
-            .resting_stops
-            .iter()
-            .any(|order| order.trigger_price.compare(&zero).is_le())
-        {
+        let mut order_ids = BTreeSet::new();
+        if policy.resting_stops.iter().any(|order| {
+            order.trigger_price.compare(&zero).is_le()
+                || order.venue_order_id.trim().is_empty()
+                || !order_ids.insert(order.venue_order_id.trim())
+        }) {
             return Err(Rejection::InvalidPolicy);
         }
         let mut pending = self.pending.lock().map_err(|_| Rejection::Unavailable)?;
@@ -509,11 +512,13 @@ struct Reservations {
 static CLAIMED_ACCOUNTS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 // keep: One live book per custody account in this process; the claim ends when its book drops.
+// keep: Venue addresses are case-insensitive hex, so the claim key is trimmed and lowercased; distinct names may only collide, never split.
 struct AccountClaim(String);
 
 impl AccountClaim {
     fn new(account: String) -> Result<Self, Rejection> {
-        if account.trim().is_empty() {
+        let account = account.trim().to_ascii_lowercase();
+        if account.is_empty() {
             return Err(Rejection::InvalidPolicy);
         }
         let mut claimed = CLAIMED_ACCOUNTS
