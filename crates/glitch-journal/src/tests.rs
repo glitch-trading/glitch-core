@@ -212,3 +212,73 @@ fn legacy_synthetic_journal_preserves_unconfirmed_intents() -> Result<(), Error>
     assert!(journal.cumulative_fill("fixture-order")?.is_none());
     Ok(())
 }
+
+fn order(id: &str) -> Result<Intent, Error> {
+    Intent::new(
+        id,
+        "BTC",
+        Side::Buy,
+        Dec::parse("10")?,
+        Dec::parse("0.1")?,
+        false,
+    )
+}
+
+fn journal_with_pending_order(path: &Path, binding: &Binding) -> Result<(), Error> {
+    let mut journal = Journal::open(path, binding)?;
+    for id in ["resolved-1", "resolved-2"] {
+        let intent = order(id)?;
+        let _permit = journal.record_intent(&intent)?;
+        journal.mark(id, Outcome::Rejected)?;
+    }
+    let intent = order("pending-1")?;
+    let _permit = journal.record_intent(&intent)?;
+    Ok(())
+}
+
+#[test]
+fn unresolved_index_is_backfilled_for_a_journal_without_it() -> Result<(), Error> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("orders.db");
+    let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
+    journal_with_pending_order(&path, &binding)?;
+    Connection::open(&path)?.execute_batch(
+        "DROP TRIGGER unresolved_intent_event;
+         DROP TRIGGER unresolved_position_attempt;
+         DROP TRIGGER unresolved_position_event;
+         DROP TABLE unresolved_orders;",
+    )?;
+
+    let mut journal = Journal::open(&path, &binding)?;
+    assert_eq!(journal.unresolved()?, ["pending-1"]);
+    let next = order("next-1")?;
+    assert!(matches!(
+        journal.record_intent(&next).map(|_| ()),
+        Err(Error::Unresolved)
+    ));
+    journal.mark("pending-1", Outcome::Rejected)?;
+    assert!(journal.unresolved()?.is_empty());
+    let _permit = journal.record_intent(&next)?;
+    Ok(())
+}
+
+#[test]
+fn unresolved_index_that_disagrees_with_history_is_refused() -> Result<(), Error> {
+    for edit in [
+        "DELETE FROM unresolved_orders WHERE client_id = 'pending-1'",
+        "INSERT INTO unresolved_orders VALUES ('intent', 'resolved-1')",
+        "INSERT INTO unresolved_orders VALUES ('position', 'pending-1')",
+        "DELETE FROM events WHERE seq = (SELECT max(seq) FROM events WHERE client_id = 'resolved-1')",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("orders.db");
+        let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
+        journal_with_pending_order(&path, &binding)?;
+        Connection::open(&path)?.execute_batch(edit)?;
+        assert!(
+            matches!(Journal::open(&path, &binding), Err(Error::Format)),
+            "{edit} was accepted"
+        );
+    }
+    Ok(())
+}
