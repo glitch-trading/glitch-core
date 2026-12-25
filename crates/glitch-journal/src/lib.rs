@@ -866,14 +866,17 @@ const SCAN_UNRESOLVED: &str = "SELECT 'intent', client_id FROM intents AS intent
        OR EXISTS(SELECT 1 FROM position_events WHERE client=a.client
                  GROUP BY client HAVING count(*)<>max(sequence))";
 
+const UNRESOLVED_SCHEMA: &str = "SELECT group_concat(name || char(0) || sql, char(0)) FROM (
+    SELECT name, sql FROM sqlite_schema WHERE name IN ('unresolved_orders',
+        'unresolved_intent_event', 'unresolved_position_attempt', 'unresolved_position_event')
+    ORDER BY name)";
+
 fn open_unresolved_index(db: &Connection) -> Result<(), Error> {
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'unresolved_orders')",
-        [],
-        |r| r.get(0),
-    )?;
+    let saved: Option<String> = db.query_row(UNRESOLVED_SCHEMA, [], |r| r.get(0))?;
     db.execute_batch(include_str!("unresolved.sql"))?;
-    if !exists {
+    let current: Option<String> = db.query_row(UNRESOLVED_SCHEMA, [], |r| r.get(0))?;
+    if saved != current {
+        db.execute("DELETE FROM unresolved_orders", [])?;
         db.execute(
             &format!("INSERT INTO unresolved_orders {SCAN_UNRESOLVED}"),
             [],
