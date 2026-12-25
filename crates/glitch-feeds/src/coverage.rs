@@ -629,6 +629,22 @@ struct Declaration {
     disk_floor_bytes: u64,
 }
 
+pub(crate) fn merge_spans(spans: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
+    let mut spans: Vec<_> = spans.into_iter().collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (start, end) in spans {
+        if let Some((_, previous_end)) = merged.last_mut()
+            && start <= *previous_end
+        {
+            *previous_end = (*previous_end).max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
 pub(crate) fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 80
