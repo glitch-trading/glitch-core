@@ -576,7 +576,7 @@ fn a_venue_time_past_the_allowed_skew_halts_instead_of_skipping_later_fills() {
     assert_eq!(watch.since_ms(), START_MS);
     let real = fills(&[fill(1, "0.01", 20_000)]);
     assert!(matches!(
-        watch.record(&mut journal, real[0].clone()),
+        watch.record(&mut journal, real.first().unwrap().clone()),
         Err(FillWatchError::Journal(Error::Halted))
     ));
     assert!(matches!(
