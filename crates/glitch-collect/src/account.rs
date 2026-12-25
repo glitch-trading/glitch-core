@@ -5,9 +5,10 @@ pub use glitch_risk::account::AccountError as ReadError;
 use glitch_risk::account::{
     AccountSnapshot, Binding, ClockEvidence, ClockSample, DailyBaseline, Network, Venue,
 };
+use glitch_risk::leverage::LeverageReading;
 use serde_json::{Value, json};
 
-use self::decode::{NativeState, decimal, orders, state};
+use self::decode::{NativeState, active_leverage, decimal, orders, state, symbol};
 
 pub trait PublicInfo {
     fn post(&mut self, network: Network, payload: &Value) -> Result<Value, ReadError>;
@@ -59,6 +60,56 @@ impl<'a, T: PublicInfo, C: FnMut() -> ClockSample> AccountReader<'a, T, C> {
             clock: observed.clock,
             withdrawable: observed.state.withdrawable,
             opening_equity: None,
+        })
+    }
+
+    // keep: Clearinghouse reads bracket the per-coin read; the earlier exchange time bounds its freshness.
+    pub fn user_leverage(
+        &mut self,
+        binding: &Binding,
+        venue: Venue,
+        coin: &str,
+    ) -> Result<LeverageReading, ReadError> {
+        symbol(&Value::from(coin), venue)?;
+        let started = (self.clock)();
+        let user = binding.address();
+        let state_request = json!({"type":"clearinghouseState","user":user,"dex":venue.dex()});
+        let leverage_request = json!({"type":"activeAssetData","user":user,"coin":coin});
+        let mut query = |request: &Value| {
+            self.transport
+                .post(binding.network(), request)
+                .map_err(|_| error("Public leverage request failed; no reading available"))
+        };
+        let first = state(&query(&state_request)?, venue)?;
+        let setting = active_leverage(&query(&leverage_request)?, user, coin)?;
+        let latest = state(&query(&state_request)?, venue)?;
+        let received = (self.clock)();
+        if !started.check_elapsed(received, 5) {
+            return Err(error(
+                "Leverage request exceeded 5 seconds or local clock jumped",
+            ));
+        }
+        if first.at > latest.at || !started.within_exchange_skew(first.at) {
+            return Err(error("Initial exchange timestamp stale or reversed"));
+        }
+        let position_disagrees = [&first, &latest].iter().any(|observed| {
+            observed
+                .margins
+                .get(coin)
+                .is_some_and(|margin| margin.setting != setting)
+        });
+        if position_disagrees {
+            return Err(error("Position leverage disagrees with user leverage"));
+        }
+        let clock = ClockEvidence {
+            exchange_ms: first.at,
+            received,
+        };
+        clock.check(received, 5)?;
+        Ok(LeverageReading {
+            instrument: coin.to_owned(),
+            setting,
+            clock,
         })
     }
 
