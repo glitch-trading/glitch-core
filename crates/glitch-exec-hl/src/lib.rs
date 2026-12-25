@@ -5,7 +5,7 @@ mod order_response;
 mod reduce_ioc;
 
 pub use fill_watch::{
-    CHECKED_FILL_CAPACITY, ExchangeTime, Fill, FillWatch, FillWatchError, parse_fills,
+    CHECKED_FILL_CAPACITY, ExchangeTime, Fill, FillWatch, FillWatchError, Recorded, parse_fills,
 };
 pub use glitch_risk::account::Side;
 pub use order_response::{OrderOutcome, OrderResponseError, TimeInForce, parse_order_response};
