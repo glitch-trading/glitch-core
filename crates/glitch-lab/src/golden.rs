@@ -6,8 +6,9 @@ use glitch_engine::contract::{
     FundingPolicy, Side, TerminalPolicy, check_conformance,
 };
 use glitch_engine::hourly_paper::{
-    self, Bar, CandleEngine, CandleFeed, CandlePipeline, Config, ExitLimits, Funding,
+    self, Bar, CandleEngine, CandleFeed, CandlePipeline, Config, ExitLimits, Funding, ImpactModel,
     LeveragedCandleEngine, LimitExit, MarginMode, MarginSpec, MarginTier, PaperModels, Replay,
+    VolatilitySizing, VolatilityTarget,
 };
 use glitch_num::{Dec, RoundingMode};
 use serde::Deserialize;
@@ -40,6 +41,8 @@ struct Fixture {
     cost_model: CostModel,
     margin: Option<Margin>,
     exit_limits: Option<Limits>,
+    impact: Option<Impact>,
+    volatility_target: Option<Volatility>,
     expected_input_sha256: String,
     expected_result_sha256: String,
     expected_summary: Summary,
@@ -124,14 +127,74 @@ struct Limits {
 }
 
 impl Limits {
-    fn models(&self) -> Result<PaperModels> {
+    fn spec(&self) -> Result<ExitLimits> {
         let parse = |pct: &Option<String>| pct.as_deref().map(Dec::parse).transpose();
+        Ok(ExitLimits {
+            stop_loss_pct: parse(&self.stop_loss_pct)?,
+            take_profit_pct: parse(&self.take_profit_pct)?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Impact {
+    coefficient: String,
+    daily_volatility: String,
+    daily_volume: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Volatility {
+    target: String,
+    seed_variance: String,
+    annual_excess_return: String,
+    lambda: Option<String>,
+}
+
+impl Fixture {
+    fn models(&self) -> Result<PaperModels> {
+        let impact = self
+            .impact
+            .as_ref()
+            .map(|model| {
+                ImpactModel::new(
+                    Dec::parse(&model.coefficient)?,
+                    Dec::parse(&model.daily_volatility)?,
+                    Dec::parse(&model.daily_volume)?,
+                )
+            })
+            .transpose()?;
+        let volatility_target = self
+            .volatility_target
+            .as_ref()
+            .map(|model| {
+                let max_leverage = self.margin.as_ref().map_or(1, |margin| margin.max_leverage);
+                let max_leverage = Dec::parse(&max_leverage.to_string())?;
+                let exposure = Dec::parse(&self.cost_model.exposure)?;
+                let cap = if exposure.compare(&max_leverage).is_gt() {
+                    max_leverage
+                } else {
+                    exposure
+                };
+                let lambda = model.lambda.as_deref().map(Dec::parse).transpose()?;
+                Ok::<_, Box<dyn std::error::Error>>(VolatilitySizing {
+                    target: VolatilityTarget::leveraged(
+                        Dec::parse(&model.target)?,
+                        cap,
+                        max_leverage,
+                        lambda,
+                    )?,
+                    seed_variance: Dec::parse(&model.seed_variance)?,
+                    annual_excess_return: Dec::parse(&model.annual_excess_return)?,
+                })
+            })
+            .transpose()?;
         Ok(PaperModels {
-            exit_limits: Some(ExitLimits {
-                stop_loss_pct: parse(&self.stop_loss_pct)?,
-                take_profit_pct: parse(&self.take_profit_pct)?,
-            }),
-            ..PaperModels::default()
+            volatility_target,
+            impact,
+            exit_limits: self.exit_limits.as_ref().map(Limits::spec).transpose()?,
         })
     }
 }
@@ -171,6 +234,7 @@ struct Summary {
     liquidations: Option<usize>,
     limit_exits: Option<usize>,
     stop_and_target_bars: Option<usize>,
+    impact_cost: Option<String>,
 }
 
 struct Inputs {
@@ -261,7 +325,7 @@ impl Inputs {
     }
 }
 
-fn result_digest(replay: &Replay, extended: bool) -> Result<String> {
+fn result_digest(replay: &Replay, extended: bool, impact: bool) -> Result<String> {
     let equity: Vec<_> = replay.equity.iter().map(Dec::to_canonical_string).collect();
     let closed_pnl: Vec<_> = replay
         .closed_pnl
@@ -290,6 +354,12 @@ fn result_digest(replay: &Replay, extended: bool) -> Result<String> {
                 });
                 value.insert("exit".into(), json!(exit));
                 value.insert("liquidation".into(), json!(fill.liquidation));
+            }
+            if impact {
+                value.insert(
+                    "impact_cost".into(),
+                    json!(fill.impact_cost.to_canonical_string()),
+                );
             }
             Value::Object(value)
         })
@@ -329,7 +399,7 @@ fn result_digest(replay: &Replay, extended: bool) -> Result<String> {
     canonical_digest(&Value::Object(value))
 }
 
-fn summary(replay: &Replay, margin: bool, limits: bool) -> Result<Summary> {
+fn summary(replay: &Replay, margin: bool, limits: bool, impact: bool) -> Result<Summary> {
     let (Some(first), Some(last)) = (replay.equity.first(), replay.equity.last()) else {
         return Err(invalid("empty replay equity").into());
     };
@@ -345,6 +415,10 @@ fn summary(replay: &Replay, margin: bool, limits: bool) -> Result<Summary> {
         if decline.compare(&drawdown).is_gt() {
             drawdown = decline;
         }
+    }
+    let mut impact_cost = Dec::parse("0")?;
+    for fill in &replay.fills {
+        impact_cost = impact_cost.checked_add(&fill.impact_cost)?;
     }
     Ok(Summary {
         net_return: last
@@ -362,6 +436,7 @@ fn summary(replay: &Replay, margin: bool, limits: bool) -> Result<Summary> {
                 .count()
         }),
         stop_and_target_bars: limits.then_some(replay.stop_and_target_bars),
+        impact_cost: impact.then(|| impact_cost.to_canonical_string()),
     })
 }
 
@@ -452,21 +527,24 @@ where
 fn replay_fixture(fixture: &Fixture, inputs: &Inputs) -> Result<Replay> {
     let config = fixture.cost_model.config()?;
     let (bars, funding, signals) = (&inputs.bars, &inputs.funding, &inputs.signals);
-    let replay = match (&fixture.margin, &fixture.exit_limits) {
-        (None, None) => hourly_paper::simulate(bars, funding, signals, config)?,
-        (Some(margin), None) => {
-            hourly_paper::simulate_leveraged(bars, funding, signals, config, &margin.spec()?)?
-        }
-        (None, Some(limits)) => {
-            hourly_paper::simulate_with_models(bars, funding, signals, config, limits.models()?)?
-        }
-        (Some(_), Some(_)) => {
+    let models = fixture.models()?;
+    let replay = match &fixture.margin {
+        Some(_) if fixture.exit_limits.is_some() => {
             return Err(invalid(format!(
                 "{} combines a margin declaration with exit limits",
                 fixture.fixture_id
             ))
             .into());
         }
+        Some(margin) => hourly_paper::simulate_leveraged_with_models(
+            bars,
+            funding,
+            signals,
+            config,
+            models,
+            &margin.spec()?,
+        )?,
+        None => hourly_paper::simulate_with_models(bars, funding, signals, config, models)?,
     };
     if replay.engine_id != fixture.engine_id {
         return Err(invalid(format!(
@@ -483,11 +561,16 @@ fn check_fixture(fixture: &Fixture) -> Result<String> {
     let input_digest = inputs.digest()?;
     let config = fixture.cost_model.config()?;
     let replay = replay_fixture(fixture, &inputs)?;
-    let result_digest = result_digest(&replay, replay.engine_id != hourly_paper::ENGINE_ID)?;
+    let result_digest = result_digest(
+        &replay,
+        replay.engine_id != hourly_paper::ENGINE_ID,
+        fixture.impact.is_some(),
+    )?;
     let summary = summary(
         &replay,
         fixture.margin.is_some(),
         fixture.exit_limits.is_some(),
+        fixture.impact.is_some(),
     )?;
     if input_digest != fixture.expected_input_sha256
         || result_digest != fixture.expected_result_sha256
@@ -500,21 +583,24 @@ fn check_fixture(fixture: &Fixture) -> Result<String> {
         .into());
     }
     let seed = fixture.pipeline.seed;
-    let adapter = match (&fixture.margin, &fixture.exit_limits) {
-        (None, None) => {
-            check_candle_adapter(&CandleEngine, &inputs, config, seed, &replay)?;
-            CANDLE_PERP_V1
-        }
-        (Some(margin), _) => {
-            let engine = LeveragedCandleEngine(margin.spec()?);
-            check_candle_adapter(&engine, &inputs, config, seed, &replay)?;
-            engine.engine_id()
-        }
-        (None, Some(_)) => {
+    let adapter = match &fixture.margin {
+        _ if fixture.exit_limits.is_some()
+            || fixture.impact.is_some()
+            || fixture.volatility_target.is_some() =>
+        {
             return Ok(format!(
                 "{} {} input={input_digest} result={result_digest} no candle adapter",
                 fixture.fixture_id, fixture.engine_id
             ));
+        }
+        None => {
+            check_candle_adapter(&CandleEngine, &inputs, config, seed, &replay)?;
+            CANDLE_PERP_V1
+        }
+        Some(margin) => {
+            let engine = LeveragedCandleEngine(margin.spec()?);
+            check_candle_adapter(&engine, &inputs, config, seed, &replay)?;
+            engine.engine_id()
         }
     };
     Ok(format!(
@@ -640,10 +726,13 @@ mod tests {
                 assert_eq!(replay.engine_id, LEVERAGED_ENGINE_ID);
                 assert!(replay.liquidations.is_empty());
                 assert_eq!(
-                    result_digest(&replay, false)?,
+                    result_digest(&replay, false, false)?,
                     fixture.expected_result_sha256
                 );
-                assert_eq!(summary(&replay, false, false)?, fixture.expected_summary);
+                assert_eq!(
+                    summary(&replay, false, false, false)?,
+                    fixture.expected_summary
+                );
             }
             checked += 1;
         }
@@ -663,20 +752,54 @@ mod tests {
         let fixture = fixture("btc-hourly-limits-v1")?;
         let inputs = build(fixture.pipeline)?;
         let replay = replay_fixture(&fixture, &inputs)?;
+        let hundred = Dec::parse("100")?;
+        let (stop_pct, target_pct) = (Dec::parse("2")?, Dec::parse("3")?);
+        let mut reference = None;
         let mut exits = Vec::new();
         for fill in &replay.fills {
-            let (Some(exit), Some(bar)) = (
-                fill.exit,
-                inputs.bars.iter().find(|bar| bar.start_ms == fill.time_ms),
-            ) else {
+            let bar = inputs
+                .bars
+                .iter()
+                .find(|bar| bar.start_ms == fill.time_ms)
+                .ok_or_else(|| invalid("fill outside the bars"))?;
+            if !fill.reduce_only {
+                reference = Some(bar.open);
+            }
+            let Some(exit) = fill.exit else {
                 continue;
             };
+            let reference = reference.ok_or_else(|| invalid("exit before an entry"))?;
             let slipped = Dec::parse(if fill.direction > 0 {
                 "1.0005"
             } else {
                 "0.9995"
             })?;
             let at_open = fill.price.compare(&bar.open.checked_mul(&slipped)?).is_eq();
+            if !at_open {
+                let below = (exit == LimitExit::StopLoss) == (fill.direction < 0);
+                let pct = match exit {
+                    LimitExit::StopLoss => stop_pct,
+                    LimitExit::TakeProfit => target_pct,
+                };
+                let factor = if below {
+                    hundred.checked_sub(&pct)?
+                } else {
+                    hundred.checked_add(&pct)?
+                };
+                let level = reference.checked_mul(&factor)?.div_round(
+                    &hundred,
+                    -24,
+                    RoundingMode::HalfEven,
+                )?;
+                let expected = level.checked_mul(&slipped)?;
+                assert!(
+                    fill.price.compare(&expected).is_eq(),
+                    "{exit:?} at {} filled at {} instead of its level {}",
+                    fill.time_ms,
+                    fill.price.to_canonical_string(),
+                    expected.to_canonical_string()
+                );
+            }
             exits.push((exit, at_open));
         }
         for case in [
@@ -688,6 +811,35 @@ mod tests {
             assert!(exits.contains(&case), "missing {case:?} in {exits:?}");
         }
         assert_eq!(replay.stop_and_target_bars, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn modeled_leveraged_fixture_liquidates_and_charges_impact() -> Result<()> {
+        let fixture = fixture("btc-hourly-leveraged-modeled-v1")?;
+        let inputs = build(fixture.pipeline)?;
+        let replay = replay_fixture(&fixture, &inputs)?;
+        assert_eq!(replay.engine_id, hourly_paper::LEVERAGED_MODELED_ENGINE_ID);
+        assert!(!replay.liquidations.is_empty());
+        assert!(replay.fills.iter().any(|fill| fill.liquidation));
+        let zero = Dec::parse("0")?;
+        assert!(
+            replay
+                .fills
+                .iter()
+                .all(|fill| fill.impact_cost.compare(&zero).is_gt())
+        );
+        let mut impact_only = fixture;
+        impact_only.volatility_target = None;
+        let unscaled = replay_fixture(&impact_only, &inputs)?;
+        assert_eq!(
+            unscaled.engine_id,
+            hourly_paper::LEVERAGED_MODELED_ENGINE_ID
+        );
+        assert_ne!(
+            result_digest(&unscaled, true, true)?,
+            result_digest(&replay, true, true)?
+        );
         Ok(())
     }
 
@@ -712,7 +864,7 @@ mod tests {
                     .iter()
                     .all(|liquidation| liquidation.shortfall.compare(&zero).is_eq())
             );
-            digests.insert(result_digest(&replay, true)?);
+            digests.insert(result_digest(&replay, true, false)?);
         }
         assert_eq!(digests.len(), 2);
         Ok(())
