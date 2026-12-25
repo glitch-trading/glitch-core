@@ -765,3 +765,21 @@ fn reconciliation_rejects_invalid_inputs() {
         LiquidationCheck::Failed(LeverageError::InvalidProjection)
     );
 }
+
+#[test]
+fn reconciliation_rejects_a_zero_size_or_non_positive_position_value() {
+    for (size, value) in [("0", "50000"), ("1", "0"), ("-1", "0"), ("1", "-50000")] {
+        let mut account = cross_account("1000", "50");
+        position(
+            &mut account,
+            "BTC",
+            size,
+            (MarginMode::Cross, 40, value, Some("49038")),
+        );
+        assert_eq!(
+            reconcile_liquidation(&account, &d("0.0001")).unwrap()["BTC"],
+            LiquidationCheck::Failed(LeverageError::InvalidProjection),
+            "size {size}, value {value}"
+        );
+    }
+}
