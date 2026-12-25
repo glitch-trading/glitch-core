@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, reason = "synthetic fixtures")]
 
-use glitch_exec_hl::{CHECKED_FILL_CAPACITY, Fill, FillWatch, FillWatchError, parse_fills};
+use glitch_exec_hl::{
+    CHECKED_FILL_CAPACITY, ExchangeTime, Fill, FillWatch, FillWatchError, parse_fills,
+};
 use glitch_journal::{Binding, Error, Intent, Journal, Market, Side};
 use glitch_num::Dec;
 use tempfile::{TempDir, tempdir};
@@ -23,6 +25,13 @@ fn fill_with_fee(tid: u64, size: &str, time: i64, fee: &str) -> String {
     format!(
         r#"{{"coin":"BTC","px":"40000.0","sz":"{size}","side":"B","time":{time},"startPosition":"0","dir":"Open Long","closedPnl":"0","hash":"0x00","oid":7,"crossed":true,"fee":"{fee}","tid":{tid},"feeToken":"USDC"}}"#
     )
+}
+
+fn at(ms: i64) -> ExchangeTime {
+    ExchangeTime::from_clearinghouse_state(
+        format!(r#"{{"assetPositions":[],"time":{ms}}}"#).as_bytes(),
+    )
+    .unwrap()
 }
 
 fn watch(journal: &Journal) -> FillWatch {
@@ -62,7 +71,7 @@ fn snapshot_fill_missing_from_stream_halts_the_account() {
 
     let snapshot = fills(&[fill(1, "0.01", 1_500), fill(2, "0.02", 1_600)]);
     assert!(matches!(
-        watch.check_snapshot(&mut journal, &snapshot, LATER_MS),
+        watch.check_snapshot(&mut journal, &snapshot, at(LATER_MS)),
         Err(FillWatchError::Mismatch)
     ));
     assert_eq!(
@@ -74,7 +83,7 @@ fn snapshot_fill_missing_from_stream_halts_the_account() {
         Err(Error::Halted)
     ));
     assert!(matches!(
-        watch.check_snapshot(&mut journal, &snapshot, LATER_MS),
+        watch.check_snapshot(&mut journal, &snapshot, at(LATER_MS)),
         Err(FillWatchError::Journal(Error::Halted))
     ));
 }
@@ -92,7 +101,7 @@ fn matching_snapshot_and_lagging_snapshot_keep_running() {
     }
     let snapshot = fills(&[fill(0, "0.05", 900), fill(1, "0.01", 1_500)]);
     watch
-        .check_snapshot(&mut journal, &snapshot, 7_000)
+        .check_snapshot(&mut journal, &snapshot, at(7_000))
         .unwrap();
     assert_eq!(journal.halt_reason().unwrap(), None);
     drop(journal.record_intent(&intent()).unwrap());
@@ -107,7 +116,11 @@ fn differing_fill_details_halt_the_account() {
         watch.record(&mut journal, streamed).unwrap();
     }
     assert!(matches!(
-        watch.check_snapshot(&mut journal, &fills(&[fill(1, "0.02", 1_500)]), LATER_MS),
+        watch.check_snapshot(
+            &mut journal,
+            &fills(&[fill(1, "0.02", 1_500)]),
+            at(LATER_MS)
+        ),
         Err(FillWatchError::Mismatch)
     ));
     assert_eq!(
@@ -136,7 +149,11 @@ fn halt_survives_restart() {
     let mut watch = self::watch(&journal);
     assert!(
         watch
-            .check_snapshot(&mut journal, &fills(&[fill(3, "0.01", 2_000)]), LATER_MS)
+            .check_snapshot(
+                &mut journal,
+                &fills(&[fill(3, "0.01", 2_000)]),
+                at(LATER_MS)
+            )
             .is_err()
     );
     drop(journal);
@@ -193,13 +210,13 @@ fn snapshot_fill_halts_only_once_older_than_the_grace_cutoff() {
     let mut watch = self::watch(&journal);
     let snapshot = fills(&[fill(1, "0.01", 3_000)]);
     watch
-        .check_snapshot(&mut journal, &snapshot, 7_999)
+        .check_snapshot(&mut journal, &snapshot, at(7_999))
         .unwrap();
     assert_eq!(journal.halt_reason().unwrap(), None);
     assert_eq!(watch.since_ms(), 2_999);
 
     assert_halted(
-        watch.check_snapshot(&mut journal, &snapshot, 8_001),
+        watch.check_snapshot(&mut journal, &snapshot, at(8_001)),
         &journal,
         "venue fill is missing from the account stream",
     );
@@ -213,11 +230,11 @@ fn stream_fill_unconfirmed_past_the_grace_window_halts() {
     for streamed in fills(&[fill(1, "0.01", 3_000)]) {
         watch.record(&mut journal, streamed).unwrap();
     }
-    watch.check_snapshot(&mut journal, &[], 7_999).unwrap();
+    watch.check_snapshot(&mut journal, &[], at(7_999)).unwrap();
     assert_eq!(journal.halt_reason().unwrap(), None);
 
     assert_halted(
-        watch.check_snapshot(&mut journal, &[], 8_001),
+        watch.check_snapshot(&mut journal, &[], at(8_001)),
         &journal,
         "account stream fill is missing from venue fills",
     );
@@ -232,7 +249,11 @@ fn restart_covers_fills_made_while_the_process_was_down() {
         watch.record(&mut journal, streamed).unwrap();
     }
     watch
-        .check_snapshot(&mut journal, &fills(&[fill(1, "0.01", 1_500)]), LATER_MS)
+        .check_snapshot(
+            &mut journal,
+            &fills(&[fill(1, "0.01", 1_500)]),
+            at(LATER_MS),
+        )
         .unwrap();
     assert_eq!(journal.fill_watermark().unwrap(), Some(LATER_MS - GRACE_MS));
     drop(watch);
@@ -242,7 +263,7 @@ fn restart_covers_fills_made_while_the_process_was_down() {
     let mut watch = FillWatch::open(&journal, 60_000, GRACE_MS).unwrap();
     assert_eq!(watch.since_ms(), LATER_MS - GRACE_MS);
     assert_halted(
-        watch.check_snapshot(&mut journal, &downtime, 60_000),
+        watch.check_snapshot(&mut journal, &downtime, at(60_000)),
         &journal,
         "venue fill is missing from the account stream",
     );
@@ -254,7 +275,7 @@ fn restart_covers_fills_made_while_the_process_was_down() {
         watch.record(&mut journal, replayed).unwrap();
     }
     watch
-        .check_snapshot(&mut journal, &downtime, 60_000)
+        .check_snapshot(&mut journal, &downtime, at(60_000))
         .unwrap();
     assert_eq!(journal.fill_watermark().unwrap(), Some(55_000));
 }
@@ -271,14 +292,14 @@ fn fee_mismatch_on_an_otherwise_matching_fill_halts() {
         .check_snapshot(
             &mut journal,
             &fills(&[fill_with_fee(1, "0.01", 1_500, "0.1")]),
-            2_000,
+            at(2_000),
         )
         .unwrap();
     assert_halted(
         watch.check_snapshot(
             &mut journal,
             &fills(&[fill_with_fee(1, "0.01", 1_500, "-0.1")]),
-            2_000,
+            at(2_000),
         ),
         &journal,
         "venue fill differs from the account stream",
@@ -293,7 +314,7 @@ fn fee_mismatch_on_an_otherwise_matching_fill_halts() {
         .record(&mut journal, usdc.into_iter().next().unwrap())
         .unwrap();
     assert_halted(
-        watch.check_snapshot(&mut journal, &hype, 2_000),
+        watch.check_snapshot(&mut journal, &hype, at(2_000)),
         &journal,
         "venue fill differs from the account stream",
     );
@@ -308,13 +329,15 @@ fn checked_fills_are_pruned_and_the_watermark_only_advances() {
         watch.record(&mut journal, streamed).unwrap();
     }
     let both = fills(&[fill(1, "0.01", 1_500), fill(2, "0.01", 9_000)]);
-    watch.check_snapshot(&mut journal, &both, LATER_MS).unwrap();
+    watch
+        .check_snapshot(&mut journal, &both, at(LATER_MS))
+        .unwrap();
     assert_eq!(watch.since_ms(), 5_000);
     watch
-        .check_snapshot(&mut journal, &fills(&[fill(2, "0.01", 9_000)]), 20_000)
+        .check_snapshot(&mut journal, &fills(&[fill(2, "0.01", 9_000)]), at(20_000))
         .unwrap();
     assert_eq!(watch.since_ms(), 15_000);
-    watch.check_snapshot(&mut journal, &[], 3_000).unwrap();
+    watch.check_snapshot(&mut journal, &[], at(3_000)).unwrap();
     assert_eq!(journal.fill_watermark().unwrap(), Some(15_000));
     assert!(matches!(
         journal.advance_fill_watermark(14_999),
@@ -333,7 +356,7 @@ fn venue_duplicate_with_different_details_halts() {
     let mut watch = self::watch(&journal);
     let snapshot = fills(&[fill(1, "0.01", 9_000), fill(1, "0.02", 9_000)]);
     assert_halted(
-        watch.check_snapshot(&mut journal, &snapshot, LATER_MS),
+        watch.check_snapshot(&mut journal, &snapshot, at(LATER_MS)),
         &journal,
         "venue repeated a fill with different details",
     );
@@ -357,7 +380,11 @@ fn replayed_checked_fill_with_different_details_halts() {
             .record(&mut journal, one(fill(1, "0.01", 1_500)))
             .unwrap();
         watch
-            .check_snapshot(&mut journal, &fills(&[fill(1, "0.01", 1_500)]), LATER_MS)
+            .check_snapshot(
+                &mut journal,
+                &fills(&[fill(1, "0.01", 1_500)]),
+                at(LATER_MS),
+            )
             .unwrap();
         watch
             .record(&mut journal, one(fill(1, "0.010", 1_500)))
@@ -394,7 +421,7 @@ fn replay_older_than_the_retained_digest_is_counted() {
         watch.record(&mut journal, fill).unwrap();
     }
     watch
-        .check_snapshot(&mut journal, &snapshot, 100_000)
+        .check_snapshot(&mut journal, &snapshot, at(100_000))
         .unwrap();
     watch
         .record(&mut journal, one(fill(0, "0.02", 2_000)))
@@ -452,7 +479,7 @@ fn replay_after_restart_is_compared_with_the_journal_digest() {
             watch.record(&mut journal, fill).unwrap();
         }
         watch
-            .check_snapshot(&mut journal, &snapshot, 100_000)
+            .check_snapshot(&mut journal, &snapshot, at(100_000))
             .unwrap();
     }
 
@@ -495,5 +522,37 @@ fn corrupt_journal_digest_is_rejected_on_replay() {
             Err(FillWatchError::Journal(Error::Format))
         ));
         assert_eq!(watch.unverified_replays(), 0);
+    }
+}
+
+#[test]
+fn exchange_time_is_read_from_the_venue_account_state_only() {
+    assert_eq!(at(0).ms(), 0);
+    assert_eq!(at(LATER_MS).ms(), LATER_MS);
+    assert_eq!(
+        ExchangeTime::from_clearinghouse_state(b" \n{\"time\":1}")
+            .unwrap()
+            .ms(),
+        1
+    );
+    for body in [
+        "",
+        "[]",
+        "{}",
+        r#"{"time":null}"#,
+        r#"{"time":"10000"}"#,
+        r#"{"time":10000.5}"#,
+        r#"{"time":-1}"#,
+        r#"{"time":10000,"time":20000}"#,
+        "[10000]",
+        r#"[{"time":10000}]"#,
+    ] {
+        assert!(
+            matches!(
+                ExchangeTime::from_clearinghouse_state(body.as_bytes()),
+                Err(FillWatchError::MalformedClock)
+            ),
+            "{body}"
+        );
     }
 }
