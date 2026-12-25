@@ -6,11 +6,12 @@ use glitch_engine::contract::{
     FundingPolicy, Side, TerminalPolicy, check_conformance,
 };
 use glitch_engine::hourly_paper::{
-    self, Bar, CandleEngine, CandleFeed, CandlePipeline, Config, Funding, Replay,
+    self, Bar, CandleEngine, CandleFeed, CandlePipeline, Config, ExitLimits, Funding,
+    LeveragedCandleEngine, LimitExit, MarginMode, MarginSpec, MarginTier, PaperModels, Replay,
 };
 use glitch_num::{Dec, RoundingMode};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const HOUR: u64 = 3_600_000;
 const WEEK: usize = 168;
@@ -37,6 +38,8 @@ struct Fixture {
     engine_id: String,
     pipeline: Pipeline,
     cost_model: CostModel,
+    margin: Option<Margin>,
+    exit_limits: Option<Limits>,
     expected_input_sha256: String,
     expected_result_sha256: String,
     expected_summary: Summary,
@@ -53,6 +56,84 @@ struct Pipeline {
 #[serde(rename_all = "snake_case")]
 enum PipelineKind {
     WeeklyLongShortV1,
+    WeeklyLongShortShocksV1,
+}
+
+struct Shock {
+    bar: usize,
+    gap_pct: i64,
+    wick_below_pct: i64,
+    wick_above_pct: i64,
+}
+
+const fn shock(bar: usize, gap_pct: i64, wick_below_pct: i64, wick_above_pct: i64) -> Shock {
+    Shock {
+        bar,
+        gap_pct,
+        wick_below_pct,
+        wick_above_pct,
+    }
+}
+
+const SHOCKS: [Shock; 5] = [
+    shock(24, 0, 8, 0),
+    shock(WEEK + 24, 7, 0, 0),
+    shock(2 * WEEK + 24, 0, 8, 10),
+    shock(3 * WEEK + 24, 0, 10, 0),
+    shock(4 * WEEK + 24, 10, 0, 0),
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Margin {
+    mode: Mode,
+    max_leverage: u32,
+    liquidation_fee_bps: String,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Cross,
+    Isolated,
+}
+
+impl Margin {
+    fn spec(&self) -> Result<MarginSpec> {
+        let tiers = [MarginTier {
+            lower_bound: Dec::parse("0")?,
+            max_leverage: self.max_leverage,
+        }];
+        let mode = match self.mode {
+            Mode::Cross => MarginMode::Cross,
+            Mode::Isolated => MarginMode::Isolated,
+        };
+        Ok(MarginSpec::hyperliquid(
+            mode,
+            &tiers,
+            Dec::parse(&self.liquidation_fee_bps)?,
+        )?)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+    stop_loss_pct: Option<String>,
+    take_profit_pct: Option<String>,
+}
+
+impl Limits {
+    fn models(&self) -> Result<PaperModels> {
+        let parse = |pct: &Option<String>| pct.as_deref().map(Dec::parse).transpose();
+        Ok(PaperModels {
+            exit_limits: Some(ExitLimits {
+                stop_loss_pct: parse(&self.stop_loss_pct)?,
+                take_profit_pct: parse(&self.take_profit_pct)?,
+            }),
+            ..PaperModels::default()
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -87,6 +168,9 @@ struct Summary {
     net_return: String,
     max_drawdown: String,
     fills: usize,
+    liquidations: Option<usize>,
+    limit_exits: Option<usize>,
+    stop_and_target_bars: Option<usize>,
 }
 
 struct Inputs {
@@ -116,21 +200,32 @@ fn build(pipeline: Pipeline) -> Result<Inputs> {
     for index in 0..6 * WEEK {
         let start_ms = START + index as u64 * HOUR;
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let (gap, below, above) = match pipeline.kind {
+            PipelineKind::WeeklyLongShortV1 => (0, 0, 0),
+            PipelineKind::WeeklyLongShortShocksV1 => SHOCKS
+                .iter()
+                .find(|shock| shock.bar == index)
+                .map_or((0, 0, 0), |shock| {
+                    (shock.gap_pct, shock.wick_below_pct, shock.wick_above_pct)
+                }),
+        };
+        open += open * gap / 100;
         let close = open + i64::from((state >> 16) % 161) - 80;
         inputs.bars.push(Bar {
             start_ms,
             open: Dec::parse(&open.to_string())?,
-            high: Dec::parse(&(open.max(close) + 10).to_string())?,
-            low: Dec::parse(&(open.min(close) - 10).to_string())?,
+            high: Dec::parse(&(open.max(close) + 10 + open * above / 100).to_string())?,
+            low: Dec::parse(&(open.min(close) - 10 - open * below / 100).to_string())?,
             close: Dec::parse(&close.to_string())?,
         });
         inputs.funding.push(Funding {
             time_ms: start_ms,
             rate: Dec::parse(if index % 8 < 4 { "0.00001" } else { "-0.00001" })?,
         });
-        inputs.signals.push(match pipeline.kind {
-            PipelineKind::WeeklyLongShortV1 if (index / WEEK).is_multiple_of(2) => 1,
-            PipelineKind::WeeklyLongShortV1 => -1,
+        inputs.signals.push(if (index / WEEK).is_multiple_of(2) {
+            1
+        } else {
+            -1
         });
         open = close;
     }
@@ -166,7 +261,7 @@ impl Inputs {
     }
 }
 
-fn result_digest(replay: &Replay) -> Result<String> {
+fn result_digest(replay: &Replay, extended: bool) -> Result<String> {
     let equity: Vec<_> = replay.equity.iter().map(Dec::to_canonical_string).collect();
     let closed_pnl: Vec<_> = replay
         .closed_pnl
@@ -177,26 +272,64 @@ fn result_digest(replay: &Replay) -> Result<String> {
         .fills
         .iter()
         .map(|fill| {
-            json!({
-                "time_ms": fill.time_ms,
-                "direction": fill.direction,
-                "quantity": fill.quantity.to_canonical_string(),
-                "price": fill.price.to_canonical_string(),
-                "fee": fill.fee.to_canonical_string(),
-                "reduce_only": fill.reduce_only,
-            })
+            let mut value = Map::from_iter([
+                ("time_ms".into(), json!(fill.time_ms)),
+                ("direction".into(), json!(fill.direction)),
+                (
+                    "quantity".into(),
+                    json!(fill.quantity.to_canonical_string()),
+                ),
+                ("price".into(), json!(fill.price.to_canonical_string())),
+                ("fee".into(), json!(fill.fee.to_canonical_string())),
+                ("reduce_only".into(), json!(fill.reduce_only)),
+            ]);
+            if extended {
+                let exit = fill.exit.map(|exit| match exit {
+                    LimitExit::StopLoss => "stop_loss",
+                    LimitExit::TakeProfit => "take_profit",
+                });
+                value.insert("exit".into(), json!(exit));
+                value.insert("liquidation".into(), json!(fill.liquidation));
+            }
+            Value::Object(value)
         })
         .collect();
-    canonical_digest(&json!({
-        "equity": equity,
-        "fills": fills,
-        "funding_paid": replay.funding_paid.to_canonical_string(),
-        "skipped_entries": replay.skipped_entries,
-        "closed_pnl": closed_pnl,
-    }))
+    let mut value = Map::from_iter([
+        ("equity".into(), json!(equity)),
+        ("fills".into(), json!(fills)),
+        (
+            "funding_paid".into(),
+            json!(replay.funding_paid.to_canonical_string()),
+        ),
+        ("skipped_entries".into(), json!(replay.skipped_entries)),
+        ("closed_pnl".into(), json!(closed_pnl)),
+    ]);
+    if extended {
+        let liquidations: Vec<_> = replay
+            .liquidations
+            .iter()
+            .map(|liquidation| {
+                json!({
+                    "time_ms": liquidation.time_ms,
+                    "trigger": liquidation.trigger.to_canonical_string(),
+                    "price": liquidation.price.to_canonical_string(),
+                    "at_open": liquidation.at_open,
+                    "gap_loss": liquidation.gap_loss.to_canonical_string(),
+                    "shortfall": liquidation.shortfall.to_canonical_string(),
+                })
+            })
+            .collect();
+        value.insert("liquidations".into(), json!(liquidations));
+        value.insert("margin_rejections".into(), json!(replay.margin_rejections));
+        value.insert(
+            "stop_and_target_bars".into(),
+            json!(replay.stop_and_target_bars),
+        );
+    }
+    canonical_digest(&Value::Object(value))
 }
 
-fn summary(replay: &Replay) -> Result<Summary> {
+fn summary(replay: &Replay, margin: bool, limits: bool) -> Result<Summary> {
     let (Some(first), Some(last)) = (replay.equity.first(), replay.equity.last()) else {
         return Err(invalid("empty replay equity").into());
     };
@@ -220,6 +353,15 @@ fn summary(replay: &Replay) -> Result<Summary> {
             .to_canonical_string(),
         max_drawdown: drawdown.to_canonical_string(),
         fills: replay.fills.len(),
+        liquidations: margin.then_some(replay.liquidations.len()),
+        limit_exits: limits.then(|| {
+            replay
+                .fills
+                .iter()
+                .filter(|fill| fill.exit.is_some())
+                .count()
+        }),
+        stop_and_target_bars: limits.then_some(replay.stop_and_target_bars),
     })
 }
 
@@ -258,9 +400,18 @@ where
     })?)
 }
 
-fn check_candle_adapter(inputs: &Inputs, config: Config, seed: u32, replay: &Replay) -> Result<()> {
+fn check_candle_adapter<E>(
+    engine: &E,
+    inputs: &Inputs,
+    config: Config,
+    seed: u32,
+    replay: &Replay,
+) -> Result<()>
+where
+    E: Engine<Feed = CandleFeed, Pipeline = CandlePipeline>,
+{
     let zero = Dec::parse("0")?;
-    let report = candle_report(&CandleEngine, inputs, config, seed)?;
+    let report = candle_report(engine, inputs, config, seed)?;
     let ledger = report.ledger();
     let mut fills = Vec::new();
     let mut funding_paid = zero;
@@ -298,16 +449,46 @@ fn check_candle_adapter(inputs: &Inputs, config: Config, seed: u32, replay: &Rep
     Ok(())
 }
 
-fn check_fixture(fixture: &Fixture) -> Result<String> {
-    if fixture.engine_id != hourly_paper::ENGINE_ID {
-        return Err(invalid(format!("unsupported engine {}", fixture.engine_id)).into());
+fn replay_fixture(fixture: &Fixture, inputs: &Inputs) -> Result<Replay> {
+    let config = fixture.cost_model.config()?;
+    let (bars, funding, signals) = (&inputs.bars, &inputs.funding, &inputs.signals);
+    let replay = match (&fixture.margin, &fixture.exit_limits) {
+        (None, None) => hourly_paper::simulate(bars, funding, signals, config)?,
+        (Some(margin), None) => {
+            hourly_paper::simulate_leveraged(bars, funding, signals, config, &margin.spec()?)?
+        }
+        (None, Some(limits)) => {
+            hourly_paper::simulate_with_models(bars, funding, signals, config, limits.models()?)?
+        }
+        (Some(_), Some(_)) => {
+            return Err(invalid(format!(
+                "{} combines a margin declaration with exit limits",
+                fixture.fixture_id
+            ))
+            .into());
+        }
+    };
+    if replay.engine_id != fixture.engine_id {
+        return Err(invalid(format!(
+            "{} declares engine {} but its inputs select {}",
+            fixture.fixture_id, fixture.engine_id, replay.engine_id
+        ))
+        .into());
     }
+    Ok(replay)
+}
+
+fn check_fixture(fixture: &Fixture) -> Result<String> {
     let inputs = build(fixture.pipeline)?;
     let input_digest = inputs.digest()?;
     let config = fixture.cost_model.config()?;
-    let replay = hourly_paper::simulate(&inputs.bars, &inputs.funding, &inputs.signals, config)?;
-    let result_digest = result_digest(&replay)?;
-    let summary = summary(&replay)?;
+    let replay = replay_fixture(fixture, &inputs)?;
+    let result_digest = result_digest(&replay, replay.engine_id != hourly_paper::ENGINE_ID)?;
+    let summary = summary(
+        &replay,
+        fixture.margin.is_some(),
+        fixture.exit_limits.is_some(),
+    )?;
     if input_digest != fixture.expected_input_sha256
         || result_digest != fixture.expected_result_sha256
         || summary != fixture.expected_summary
@@ -318,9 +499,26 @@ fn check_fixture(fixture: &Fixture) -> Result<String> {
         ))
         .into());
     }
-    check_candle_adapter(&inputs, config, fixture.pipeline.seed, &replay)?;
+    let seed = fixture.pipeline.seed;
+    let adapter = match (&fixture.margin, &fixture.exit_limits) {
+        (None, None) => {
+            check_candle_adapter(&CandleEngine, &inputs, config, seed, &replay)?;
+            CANDLE_PERP_V1
+        }
+        (Some(margin), _) => {
+            let engine = LeveragedCandleEngine(margin.spec()?);
+            check_candle_adapter(&engine, &inputs, config, seed, &replay)?;
+            engine.engine_id()
+        }
+        (None, Some(_)) => {
+            return Ok(format!(
+                "{} {} input={input_digest} result={result_digest} no candle adapter",
+                fixture.fixture_id, fixture.engine_id
+            ));
+        }
+    };
     Ok(format!(
-        "{} {} input={input_digest} result={result_digest} {CANDLE_PERP_V1} conformant",
+        "{} {} input={input_digest} result={result_digest} {adapter} conformant",
         fixture.fixture_id, fixture.engine_id
     ))
 }
@@ -375,17 +573,28 @@ pub fn check(root: &Path) -> Result<Vec<String>> {
 mod tests {
     use super::*;
     use glitch_engine::contract::CANDLE_PERP_LEVERAGED_V1;
-    use glitch_engine::hourly_paper::{
-        LEVERAGED_ENGINE_ID, LeveragedCandleEngine, MarginMode, MarginSpec, MarginTier,
-        simulate_leveraged,
-    };
+    use glitch_engine::hourly_paper::{LEVERAGED_ENGINE_ID, simulate_leveraged};
+
+    fn fixtures() -> Result<Vec<Fixture>> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/hourly-replay");
+        let mut fixtures = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            fixtures.push(Strict::decode(&std::fs::read(entry?.path())?)?);
+        }
+        Ok(fixtures)
+    }
+
+    fn one_x_fixtures() -> Result<Vec<Fixture>> {
+        Ok(fixtures()?
+            .into_iter()
+            .filter(|fixture| fixture.engine_id == hourly_paper::ENGINE_ID)
+            .collect())
+    }
 
     #[test]
     fn leveraged_candle_adapter_reproduces_the_one_x_contract_ledger() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/hourly-replay");
         let mut checked = 0;
-        for entry in std::fs::read_dir(root)? {
-            let fixture: Fixture = Strict::decode(&std::fs::read(entry?.path())?)?;
+        for fixture in one_x_fixtures()? {
             let inputs = build(fixture.pipeline)?;
             let config = fixture.cost_model.config()?;
             let seed = fixture.pipeline.seed;
@@ -412,10 +621,8 @@ mod tests {
 
     #[test]
     fn leveraged_engine_reproduces_the_committed_one_x_ledger() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/hourly-replay");
         let mut checked = 0;
-        for entry in std::fs::read_dir(root)? {
-            let fixture: Fixture = Strict::decode(&std::fs::read(entry?.path())?)?;
+        for fixture in one_x_fixtures()? {
             let inputs = build(fixture.pipeline)?;
             let tiers = [MarginTier {
                 lower_bound: Dec::parse("0")?,
@@ -432,12 +639,108 @@ mod tests {
                 )?;
                 assert_eq!(replay.engine_id, LEVERAGED_ENGINE_ID);
                 assert!(replay.liquidations.is_empty());
-                assert_eq!(result_digest(&replay)?, fixture.expected_result_sha256);
-                assert_eq!(summary(&replay)?, fixture.expected_summary);
+                assert_eq!(
+                    result_digest(&replay, false)?,
+                    fixture.expected_result_sha256
+                );
+                assert_eq!(summary(&replay, false, false)?, fixture.expected_summary);
             }
             checked += 1;
         }
         assert!(checked > 0);
+        Ok(())
+    }
+
+    fn fixture(id: &str) -> Result<Fixture> {
+        fixtures()?
+            .into_iter()
+            .find(|fixture| fixture.fixture_id == id)
+            .ok_or_else(|| invalid(format!("missing fixture {id}")).into())
+    }
+
+    #[test]
+    fn limits_fixture_pins_wick_gap_and_both_touched_fills() -> Result<()> {
+        let fixture = fixture("btc-hourly-limits-v1")?;
+        let inputs = build(fixture.pipeline)?;
+        let replay = replay_fixture(&fixture, &inputs)?;
+        let mut exits = Vec::new();
+        for fill in &replay.fills {
+            let (Some(exit), Some(bar)) = (
+                fill.exit,
+                inputs.bars.iter().find(|bar| bar.start_ms == fill.time_ms),
+            ) else {
+                continue;
+            };
+            let slipped = Dec::parse(if fill.direction > 0 {
+                "1.0005"
+            } else {
+                "0.9995"
+            })?;
+            let at_open = fill.price.compare(&bar.open.checked_mul(&slipped)?).is_eq();
+            exits.push((exit, at_open));
+        }
+        for case in [
+            (LimitExit::StopLoss, false),
+            (LimitExit::StopLoss, true),
+            (LimitExit::TakeProfit, false),
+            (LimitExit::TakeProfit, true),
+        ] {
+            assert!(exits.contains(&case), "missing {case:?} in {exits:?}");
+        }
+        assert_eq!(replay.stop_and_target_bars, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn leveraged_fixtures_liquidate_on_a_wick_and_a_gap_in_both_modes() -> Result<()> {
+        let mut digests = std::collections::BTreeSet::new();
+        for id in [
+            "btc-hourly-leveraged-cross-v1",
+            "btc-hourly-leveraged-isolated-v1",
+        ] {
+            let fixture = fixture(id)?;
+            let replay = replay_fixture(&fixture, &build(fixture.pipeline)?)?;
+            let at_open: Vec<_> = replay.liquidations.iter().map(|l| l.at_open).collect();
+            assert!(
+                at_open.contains(&true) && at_open.contains(&false),
+                "{at_open:?}"
+            );
+            let zero = Dec::parse("0")?;
+            assert!(
+                replay
+                    .liquidations
+                    .iter()
+                    .all(|liquidation| liquidation.shortfall.compare(&zero).is_eq())
+            );
+            digests.insert(result_digest(&replay, true)?);
+        }
+        assert_eq!(digests.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_declarations_must_match_the_engine() -> Result<()> {
+        let mut combined = fixture("btc-hourly-leveraged-cross-v1")?;
+        combined.exit_limits = fixture("btc-hourly-limits-v1")?.exit_limits;
+        let inputs = build(combined.pipeline)?;
+        let error = replay_fixture(&combined, &inputs)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some("btc-hourly-leveraged-cross-v1 combines a margin declaration with exit limits")
+        );
+        let mut relabelled = fixture("btc-hourly-limits-v1")?;
+        relabelled.engine_id = hourly_paper::ENGINE_ID.into();
+        let error = replay_fixture(&relabelled, &inputs)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some(
+                "btc-hourly-limits-v1 declares engine hourly-paper-v1 but its inputs select hourly-paper-v4"
+            )
+        );
         Ok(())
     }
 
