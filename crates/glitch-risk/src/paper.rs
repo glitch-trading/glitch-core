@@ -17,10 +17,19 @@ pub struct VolatilityTarget {
 
 impl VolatilityTarget {
     pub fn new(target: Dec, cap: Dec, lambda: Option<Dec>) -> Result<Self, NumError> {
+        Self::leveraged(target, cap, Dec::parse("1")?, lambda)
+    }
+
+    pub fn leveraged(
+        target: Dec,
+        cap: Dec,
+        max_leverage: Dec,
+        lambda: Option<Dec>,
+    ) -> Result<Self, NumError> {
         let lambda = lambda.unwrap_or(Dec::parse(DEFAULT_EWMA_LAMBDA)?);
         positive(target)?;
         positive(cap)?;
-        if cap.compare(&Dec::parse("1")?).is_gt()
+        if cap.compare(&max_leverage).is_gt()
             || lambda.compare(&Dec::parse("0")?).is_lt()
             || lambda.compare(&Dec::parse("1")?).is_ge()
         {

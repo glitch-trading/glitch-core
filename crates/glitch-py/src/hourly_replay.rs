@@ -1,7 +1,8 @@
 use glitch_engine::hourly_paper::{
-    Bar, Config, ExitLimits, Funding, ImpactModel, LEVERAGED_ENGINE_ID, LIMITS_ENGINE_ID,
-    LimitExit, MODELED_ENGINE_ID, MarginMode, MarginSpec, MarginTier, PaperModels, Replay,
-    VolatilitySizing, VolatilityTarget, simulate_leveraged, simulate_with_models,
+    Bar, Config, ExitLimits, Funding, ImpactModel, LEVERAGED_ENGINE_ID,
+    LEVERAGED_MODELED_ENGINE_ID, LIMITS_ENGINE_ID, LimitExit, MODELED_ENGINE_ID, MarginMode,
+    MarginSpec, MarginTier, PaperModels, Replay, VolatilitySizing, VolatilityTarget,
+    simulate_leveraged_with_models, simulate_with_models,
 };
 use glitch_num::{Dec, NumError, RoundingMode};
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -32,11 +33,6 @@ pub(crate) fn replay_hourly(
     paper_models_json: Option<&str>,
     margin_json: Option<&str>,
 ) -> PyResult<String> {
-    if paper_models_json.is_some() && margin_json.is_some() {
-        return Err(PyValueError::new_err(
-            "paper models cannot be combined with a margin declaration",
-        ));
-    }
     let bars = bars
         .into_iter()
         .map(|(start_ms, open, high, low, close)| {
@@ -67,18 +63,37 @@ pub(crate) fn replay_hourly(
         slippage_bps: decimal(slippage_bps)?,
         credit_funding,
     };
+    let margin = margin_json.map(parse_margin).transpose()?;
+    let max_leverage = decimal(
+        &margin
+            .as_ref()
+            .map_or(1, MarginSpec::max_leverage)
+            .to_string(),
+    )?;
     let models = paper_models_json.map_or_else(
         || Ok(PaperModels::default()),
-        |text| parse_models(text, config.exposure),
+        |text| parse_models(text, config.exposure, max_leverage),
     )?;
-    let margin = margin_json.map(parse_margin).transpose()?;
+    if margin.is_some() && models.exit_limits.is_some() {
+        return Err(PyValueError::new_err(
+            "exit limits cannot be combined with a margin declaration",
+        ));
+    }
     let replay = py
         .detach(move || match &margin {
-            Some(margin) => simulate_leveraged(&bars, &funding, &signals, config, margin),
+            Some(margin) => {
+                simulate_leveraged_with_models(&bars, &funding, &signals, config, models, margin)
+            }
             None => simulate_with_models(&bars, &funding, &signals, config, models),
         })
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let leveraged = replay.engine_id == LEVERAGED_ENGINE_ID;
+    let leveraged = [LEVERAGED_ENGINE_ID, LEVERAGED_MODELED_ENGINE_ID].contains(&replay.engine_id);
+    let modeled = [
+        MODELED_ENGINE_ID,
+        LIMITS_ENGINE_ID,
+        LEVERAGED_MODELED_ENGINE_ID,
+    ]
+    .contains(&replay.engine_id);
     let fills: Vec<_> = replay
         .fills
         .iter()
@@ -91,7 +106,7 @@ pub(crate) fn replay_hourly(
                 "fee": fill.fee.to_canonical_string(),
                 "reduce_only": fill.reduce_only,
             });
-            if [MODELED_ENGINE_ID, LIMITS_ENGINE_ID].contains(&replay.engine_id) {
+            if modeled {
                 row["impact_cost"] = json!(fill.impact_cost.to_canonical_string());
             }
             if replay.engine_id == LIMITS_ENGINE_ID {
@@ -173,7 +188,7 @@ struct ImpactDeclaration {
     daily_volume: String,
 }
 
-fn parse_models(text: &str, exposure: Dec) -> PyResult<PaperModels> {
+fn parse_models(text: &str, exposure: Dec, max_leverage: Dec) -> PyResult<PaperModels> {
     let declaration: ModelDeclaration = serde_json::from_str(text)
         .map_err(|error| PyValueError::new_err(format!("invalid paper models: {error}")))?;
     if declaration.volatility_target.is_none()
@@ -190,8 +205,17 @@ fn parse_models(text: &str, exposure: Dec) -> PyResult<PaperModels> {
         .map(|model| {
             let lambda = model.lambda.as_deref().map(decimal).transpose()?;
             Ok::<_, PyErr>(VolatilitySizing {
-                target: VolatilityTarget::new(decimal(&model.target)?, exposure, lambda)
-                    .map_err(invalid)?,
+                target: VolatilityTarget::leveraged(
+                    decimal(&model.target)?,
+                    if exposure.compare(&max_leverage).is_gt() {
+                        max_leverage
+                    } else {
+                        exposure
+                    },
+                    max_leverage,
+                    lambda,
+                )
+                .map_err(invalid)?,
                 seed_variance: decimal(&model.seed_variance)?,
                 annual_excess_return: decimal(&model.annual_excess_return)?,
             })

@@ -1,6 +1,6 @@
 import json
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from functools import partial
 from typing import Any
 
@@ -313,20 +313,90 @@ def test_bad_margin_decimals_name_the_field(declaration: dict[str, object], fiel
         leveraged_replay("1", ("100", "101", "99", "100"), json.dumps(declaration))
 
 
-@pytest.mark.parametrize("models", [paper_models(), {"exit_limits": {"stop_loss_pct": "2", "take_profit_pct": "3"}}])
-def test_margin_cannot_be_combined_with_paper_models_or_exit_limits(models: dict[str, object]) -> None:
-    with pytest.raises(ValueError, match="cannot be combined"):
+def combined_replay(exposure: str, models: dict[str, Any], margin_json: str | None) -> dict[str, Any]:
+    bars = [(i * HOUR, *(("100", "101", "90", "95") if i == 2 else ("100", "101", "99", "100"))) for i in range(4)]
+    result: dict[str, Any] = json.loads(
         replay_hourly(
-            [(0, "100", "101", "99", "100"), (HOUR, "100", "101", "99", "100")],
+            bars,
             [],
-            [0, 0],
+            [1, 1, 1, 1],
             initial_cash="100",
-            exposure="1",
+            exposure=exposure,
             min_notional="10",
+            size_decimals=2,
+            fee_bps="10",
+            slippage_bps="0",
+            credit_funding=True,
+            paper_models_json=json.dumps(models),
+            margin_json=margin_json,
+        )
+    )
+    return result
+
+
+def test_ten_x_long_with_impact_is_liquidated_from_the_reduced_collateral() -> None:
+    impact = {"impact": {"coefficient": "1", "daily_volatility": "0.1", "daily_volume": "9990000"}}
+    result = combined_replay("10", impact, json.dumps(margin()))
+    assert result["engine_id"] == "hourly-paper-v5"
+    entry, exit = result["fills"]
+    assert (entry["liquidation"], exit["liquidation"]) == (False, True)
+    assert Decimal(entry["impact_cost"]) == Decimal("0.999")
+    collateral = Decimal(100) - Decimal("0.999") - Decimal("0.999")
+    raw = (Decimal("999") - collateral) / (Decimal("9.99") * (1 - Decimal(1) / 80))
+    trigger = raw.quantize(Decimal("1e-24"), rounding="ROUND_CEILING")
+    assert Decimal(exit["price"]) == trigger == Decimal(result["liquidations"][0]["trigger"])
+    with localcontext(prec=60):
+        pnl = (Decimal("9.99") * (trigger - 100)).quantize(Decimal("1e-24"))
+        ending = collateral + pnl - Decimal(exit["fee"]) - Decimal(exit["impact_cost"])
+    assert Decimal(result["equity"][-1]) == ending
+
+
+def test_volatility_cap_follows_the_venue_maximum() -> None:
+    sizing = {"volatility_target": {"target": "10", "seed_variance": "0.0001", "annual_excess_return": "14.016"}}
+    leveraged = combined_replay("10", sizing, json.dumps(margin()))
+    assert leveraged["engine_id"] == "hourly-paper-v5"
+    assert Decimal(leveraged["fills"][0]["quantity"]) == Decimal("3.99")
+    with pytest.raises(ValueError, match="exposure 40.01 exceeds the venue maximum leverage 40"):
+        combined_replay("40.01", sizing, json.dumps(margin()))
+    with pytest.raises(ValueError):
+        combined_replay("1.5", sizing, None)
+
+
+def test_one_x_margined_models_match_the_modeled_ledger() -> None:
+    baseline = json.loads(modeled_replay(paper_models()))
+    bars = [(i * HOUR, "100", "110", "99", "100") for i in range(5)]
+    leveraged = json.loads(
+        replay_hourly(
+            bars,
+            [],
+            [1, -1, -1, -1, 0],
+            initial_cash="100",
+            exposure="0.25",
+            min_notional="1",
             size_decimals=2,
             fee_bps="0",
             slippage_bps="0",
             credit_funding=True,
-            paper_models_json=json.dumps(models),
+            statistics=True,
+            paper_models_json=json.dumps(paper_models()),
             margin_json=json.dumps(margin()),
         )
+    )
+    assert (baseline.pop("engine_id"), leveraged.pop("engine_id")) == ("hourly-paper-v2", "hourly-paper-v5")
+    assert leveraged.pop("liquidations") == []
+    assert leveraged.pop("margin_rejections") == 0
+    for fill in leveraged["fills"]:
+        assert fill.pop("liquidation") is False
+    assert leveraged == baseline
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        {"exit_limits": {"stop_loss_pct": "2", "take_profit_pct": "3"}},
+        {**paper_models(), "exit_limits": {"stop_loss_pct": "2"}},
+    ],
+)
+def test_margin_cannot_be_combined_with_exit_limits(models: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="exit limits cannot be combined with a margin declaration"):
+        combined_replay("1", models, json.dumps(margin()))

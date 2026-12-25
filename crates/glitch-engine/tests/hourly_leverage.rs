@@ -1,6 +1,8 @@
 use glitch_engine::hourly_paper::{
-    Bar, Config, ENGINE_ID, Error, Funding, LEVERAGED_ENGINE_ID, MarginMode, MarginSpec,
-    MarginTier, simulate, simulate_leveraged,
+    Bar, Config, ENGINE_ID, Error, Funding, ImpactModel, LEVERAGED_ENGINE_ID,
+    LEVERAGED_MODELED_ENGINE_ID, MODELED_ENGINE_ID, MarginMode, MarginSpec, MarginTier,
+    PaperModels, VolatilitySizing, VolatilityTarget, simulate, simulate_leveraged,
+    simulate_leveraged_with_models, simulate_with_models,
 };
 use glitch_num::{Dec, NumError};
 
@@ -276,6 +278,158 @@ fn one_x_replay_matches_the_previous_engine() -> Result<(), Error> {
         );
         assert!(old.funding_paid.compare(&new.funding_paid).is_eq());
         assert!(new.liquidations.is_empty());
+    }
+    Ok(())
+}
+
+fn impact(daily_volume: &str) -> Result<PaperModels, NumError> {
+    Ok(PaperModels {
+        volatility_target: None,
+        impact: Some(ImpactModel::new(
+            dec("1")?,
+            dec("0.1")?,
+            dec(daily_volume)?,
+        )?),
+        exit_limits: None,
+    })
+}
+
+#[test]
+fn ten_x_long_with_impact_liquidates_at_the_trigger_from_the_reduced_collateral()
+-> Result<(), Error> {
+    let spec = margin(MarginMode::Cross, &[("0", 40)])?;
+    let replay = simulate_leveraged_with_models(
+        &bars(["100", "101", "90", "95"])?,
+        &[],
+        &[1; 4],
+        config("10", "10")?,
+        impact("9990000")?,
+        &spec,
+    )?;
+    assert_eq!(replay.engine_id, LEVERAGED_MODELED_ENGINE_ID);
+    let [entry, exit] = replay.fills.as_slice() else {
+        return Err(Error::InvalidInput);
+    };
+    assert!(exit.liquidation && exit.reduce_only);
+    assert_eq_dec(&entry.quantity, "9.99")?;
+    assert_eq_dec(&entry.impact_cost, "0.999")?;
+    let trigger = "91.331635432901255686065813";
+    assert_eq_dec(&exit.price, trigger)?;
+    assert_eq_dec(&exit.fee, "4.562015189873417721518987")?;
+    assert_eq_dec(&exit.impact_cost, "0.871961560342312237732556")?;
+    let [liquidation] = replay.liquidations.as_slice() else {
+        return Err(Error::InvalidInput);
+    };
+    assert_eq_dec(&liquidation.trigger, trigger)?;
+    assert_eq_dec(&liquidation.shortfall, "0")?;
+    let [closed] = replay.closed_pnl.as_slice() else {
+        return Err(Error::InvalidInput);
+    };
+    assert_eq_dec(closed, "-94.028938775532185655454071")?;
+    assert_eq_dec(
+        replay.equity.last().ok_or(Error::InvalidInput)?,
+        "5.971061224467814344545929",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn volatility_target_sizes_above_one_x_up_to_the_declared_exposure() -> Result<(), Error> {
+    let spec = margin(MarginMode::Cross, &[("0", 40)])?;
+    let models = PaperModels {
+        volatility_target: Some(VolatilitySizing {
+            target: VolatilityTarget::leveraged(dec("10")?, dec("20")?, dec("40")?, None)?,
+            seed_variance: dec("0.0001")?,
+            annual_excess_return: dec("14.016")?,
+        }),
+        impact: None,
+        exit_limits: None,
+    };
+    let calm = bars(["100", "101", "99", "100"])?;
+    let replay =
+        simulate_leveraged_with_models(&calm, &[], &[1; 4], config("10", "10")?, models, &spec)?;
+    assert_eq!(replay.engine_id, LEVERAGED_MODELED_ENGINE_ID);
+    let entry = replay.fills.first().ok_or(Error::InvalidInput)?;
+    assert_eq_dec(&entry.quantity, "3.99")?;
+    assert!(replay.liquidations.is_empty());
+    Ok(())
+}
+
+#[test]
+fn modeled_leverage_above_the_venue_maximum_is_rejected() -> Result<(), Error> {
+    let spec = margin(MarginMode::Cross, &[("0", 40)])?;
+    let calm = bars(["100", "101", "99", "100"])?;
+    let error = simulate_leveraged_with_models(
+        &calm,
+        &[],
+        &[1; 4],
+        config("40.01", "0")?,
+        impact("9990000")?,
+        &spec,
+    )
+    .err()
+    .ok_or(Error::InvalidInput)?;
+    assert_eq!(
+        error.to_string(),
+        "exposure 40.01 exceeds the venue maximum leverage 40"
+    );
+    let replay = simulate_leveraged_with_models(
+        &calm,
+        &[],
+        &[1; 4],
+        config("40", "0")?,
+        impact("9990000000")?,
+        &spec,
+    )?;
+    assert_eq!(replay.engine_id, LEVERAGED_MODELED_ENGINE_ID);
+    Ok(())
+}
+
+#[test]
+fn one_x_modeled_replay_matches_the_modeled_engine() -> Result<(), Error> {
+    let bars = bars(["100", "103", "97", "101"])?;
+    let funding = [Funding {
+        time_ms: 2 * HOUR,
+        rate: dec("0.0001")?,
+    }];
+    let models = || -> Result<PaperModels, NumError> {
+        Ok(PaperModels {
+            volatility_target: Some(VolatilitySizing {
+                target: VolatilityTarget::new(dec("0.5")?, dec("1")?, None)?,
+                seed_variance: dec("0.00001")?,
+                annual_excess_return: dec("0.5")?,
+            }),
+            impact: impact("100000")?.impact,
+            exit_limits: None,
+        })
+    };
+    for mode in [MarginMode::Cross, MarginMode::Isolated] {
+        let spec = margin(mode, &[("0", 40)])?;
+        for signals in [[1; 4], [-1; 4]] {
+            let old =
+                simulate_with_models(&bars, &funding, &signals, config("1", "4.5")?, models()?)?;
+            let new = simulate_leveraged_with_models(
+                &bars,
+                &funding,
+                &signals,
+                config("1", "4.5")?,
+                models()?,
+                &spec,
+            )?;
+            assert_eq!(
+                (old.engine_id, new.engine_id),
+                (MODELED_ENGINE_ID, LEVERAGED_MODELED_ENGINE_ID)
+            );
+            assert!(!old.fills.is_empty());
+            assert_eq!(format!("{:?}", old.fills), format!("{:?}", new.fills));
+            assert_eq!(format!("{:?}", old.equity), format!("{:?}", new.equity));
+            assert_eq!(
+                format!("{:?}", old.closed_pnl),
+                format!("{:?}", new.closed_pnl)
+            );
+            assert!(old.funding_paid.compare(&new.funding_paid).is_eq());
+            assert!(new.liquidations.is_empty());
+        }
     }
     Ok(())
 }

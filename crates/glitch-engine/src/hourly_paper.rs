@@ -13,6 +13,7 @@ pub const ENGINE_ID: &str = "hourly-paper-v1";
 pub const MODELED_ENGINE_ID: &str = "hourly-paper-v2";
 pub const LEVERAGED_ENGINE_ID: &str = "hourly-paper-v3";
 pub const LIMITS_ENGINE_ID: &str = "hourly-paper-v4";
+pub const LEVERAGED_MODELED_ENGINE_ID: &str = "hourly-paper-v5";
 const HOURS_PER_YEAR: u32 = 365 * 24;
 
 #[derive(Debug)]
@@ -612,15 +613,25 @@ pub fn simulate_leveraged(
     config: Config,
     margin: &MarginSpec,
 ) -> Result<Replay, Error> {
-    simulate_recorded(
+    simulate_leveraged_with_models(
         bars,
         funding,
         signals,
         config,
         PaperModels::default(),
-        Some(margin),
-        |_| {},
+        margin,
     )
+}
+
+pub fn simulate_leveraged_with_models(
+    bars: &[Bar],
+    funding: &[Funding],
+    signals: &[i8],
+    config: Config,
+    models: PaperModels,
+    margin: &MarginSpec,
+) -> Result<Replay, Error> {
+    simulate_recorded(bars, funding, signals, config, models, Some(margin), |_| {})
 }
 
 fn simulate_recorded(
@@ -678,14 +689,13 @@ fn replay(
     let bps = Dec::parse("10000")?;
     let limits = models.exit_limits;
     limits.as_ref().map(validate_limits).transpose()?;
-    let engine_id = if margin.is_some() {
-        LEVERAGED_ENGINE_ID
-    } else if limits.is_some() {
-        LIMITS_ENGINE_ID
-    } else if models.volatility_target.is_some() || models.impact.is_some() {
-        MODELED_ENGINE_ID
-    } else {
-        ENGINE_ID
+    let modeled = models.volatility_target.is_some() || models.impact.is_some();
+    let engine_id = match (margin.is_some(), limits.is_some(), modeled) {
+        (true, _, true) => LEVERAGED_MODELED_ENGINE_ID,
+        (true, _, false) => LEVERAGED_ENGINE_ID,
+        (false, true, _) => LIMITS_ENGINE_ID,
+        (false, false, true) => MODELED_ENGINE_ID,
+        (false, false, false) => ENGINE_ID,
     };
     let mut account = Account {
         cash: config.initial_cash,
@@ -798,8 +808,9 @@ fn replay(
 #[cfg(test)]
 mod tests {
     use super::{
-        Bar, Config, Error, ExitLimits, HOUR, LimitExit, MarginMode, MarginSpec, MarginTier,
-        PaperModels, Replay, replay, simulate_recorded,
+        Bar, Config, Error, ExitLimits, HOUR, ImpactModel, LEVERAGED_ENGINE_ID,
+        LEVERAGED_MODELED_ENGINE_ID, LimitExit, MarginMode, MarginSpec, MarginTier, PaperModels,
+        Replay, replay, simulate_recorded,
     };
     use glitch_num::Dec;
 
@@ -884,6 +895,51 @@ mod tests {
             |_| {},
         );
         assert!(matches!(result, Err(Error::InvalidInput)));
+        Ok(())
+    }
+
+    #[test]
+    fn leverage_with_limits_and_paper_models_keeps_the_stop_and_records_impact() -> Result<(), Error>
+    {
+        let spec = margin(MarginMode::Cross)?;
+        let run = |models: PaperModels| {
+            replay(
+                &bars(["100", "101", "90", "95"])?,
+                &[],
+                &[1; 4],
+                config()?,
+                models,
+                Some(&spec),
+                |_| {},
+            )
+        };
+        assert_eq!(run(limits("5", None)?)?.engine_id, LEVERAGED_ENGINE_ID);
+        let modeled = || {
+            Ok::<_, Error>(PaperModels {
+                impact: Some(ImpactModel::new(dec("1")?, dec("0.1")?, dec("9990000")?)?),
+                ..limits("5", None)?
+            })
+        };
+        let replay = run(modeled()?)?;
+        assert_eq!(replay.engine_id, LEVERAGED_MODELED_ENGINE_ID);
+        let [entry, exit] = replay.fills.as_slice() else {
+            return Err(Error::InvalidInput);
+        };
+        assert_eq!(exit.exit, Some(LimitExit::StopLoss));
+        assert!(!exit.liquidation);
+        assert!(entry.impact_cost.compare(&dec("0")?).is_gt());
+        assert!(exit.impact_cost.compare(&dec("0")?).is_gt());
+        assert!(replay.liquidations.is_empty());
+        let refused = simulate_recorded(
+            &bars(["100", "101", "90", "95"])?,
+            &[],
+            &[1; 4],
+            config()?,
+            modeled()?,
+            Some(&spec),
+            |_| {},
+        );
+        assert!(matches!(refused, Err(Error::InvalidInput)));
         Ok(())
     }
 
