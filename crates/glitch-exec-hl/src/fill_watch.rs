@@ -116,7 +116,7 @@ impl fmt::Display for FillWatchError {
             Self::MalformedClock => "venue account state has no valid time",
             Self::Journal(_) => "journal refused the fill check; inspect journal state",
             Self::Mismatch => "account stream and venue fills disagree; account halted",
-            Self::InvalidWindow => "fill watch start and grace must be non-negative",
+            Self::InvalidWindow => "fill watch start, grace and jump bound must be non-negative",
         })
     }
 }
@@ -194,18 +194,25 @@ type FillKey = (u64, u64);
 pub struct FillWatch {
     since_ms: i64,
     grace_ms: i64,
+    max_jump_ms: i64,
     seen: BTreeMap<FillKey, Fill>,
     unverified_replays: u64,
 }
 
 impl FillWatch {
-    pub fn open(journal: &Journal, start_ms: i64, grace_ms: i64) -> Result<Self, FillWatchError> {
-        if start_ms < 0 || grace_ms < 0 {
+    pub fn open(
+        journal: &Journal,
+        start_ms: i64,
+        grace_ms: i64,
+        max_jump_ms: i64,
+    ) -> Result<Self, FillWatchError> {
+        if start_ms < 0 || grace_ms < 0 || max_jump_ms < 0 {
             return Err(FillWatchError::InvalidWindow);
         }
         Ok(Self {
             since_ms: journal.fill_watermark()?.unwrap_or(start_ms),
             grace_ms,
+            max_jump_ms,
             seen: BTreeMap::new(),
             unverified_replays: 0,
         })
@@ -249,6 +256,10 @@ impl FillWatch {
         require_running(journal)?;
         // keep: Callers page `snapshot` to cover since_ms..now.
         let cutoff = now.0.saturating_sub(self.grace_ms).max(self.since_ms);
+        // keep: A mis-scaled venue time would persist a far-future watermark and skip every later fill.
+        if cutoff.saturating_sub(self.since_ms) > self.max_jump_ms {
+            return halt(journal, "venue time jumped past the allowed skew");
+        }
         let mut venue = BTreeMap::new();
         for fill in snapshot.iter().filter(|fill| fill.time_ms >= self.since_ms) {
             let key = (fill.trade_id, fill.order_id);
