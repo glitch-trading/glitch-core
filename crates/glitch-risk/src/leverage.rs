@@ -91,6 +91,14 @@ impl InstrumentMargin {
             maintenance_rate,
         })
     }
+
+    pub fn instrument(&self) -> &str {
+        &self.instrument
+    }
+
+    pub fn max_leverage(&self) -> u32 {
+        self.max_leverage
+    }
 }
 
 #[derive(Clone, Debug)]
