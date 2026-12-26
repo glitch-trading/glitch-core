@@ -2,12 +2,14 @@
 
 use std::{fs, process::Command};
 
+use glitch_canon::sha256_hex;
 use glitch_lab::{
     compare::leaderboard::{Leaderboard, LeaderboardError},
     evidence::{TrialLedger, TrialOutcome},
+    promotion::{self, Bounds, Limits, Request},
     study::StudyDeclaration,
 };
-use glitch_store::ArtifactStore;
+use glitch_store::{ArtifactStore, Registry, Table};
 use serde_json::{Value, json};
 
 const STUDY: &str = r#"
@@ -179,4 +181,124 @@ fn complete_grid_only_pairs_cells_that_differ_on_the_requested_axis() {
         assert_eq!(delta.to["sizing"], "two");
         assert_eq!(delta.difference, "1");
     }
+}
+
+const SOURCE: &[u8] = b"def decide(bar):\n    return 1\n";
+
+fn gated(path: &std::path::Path, study: &StudyDeclaration, status: &str) {
+    let inputs = json!({
+        "declaration_sha256": study.sha256(),
+        "strategy_sha256": promotion::strategy_sha256(SOURCE),
+    });
+    let verdict = json!({
+        "status": status,
+        "inputs_sha256": sha256_hex(inputs.to_string().as_bytes()),
+        "inputs": inputs,
+        "gates": {"holdout_sharpe": {"status": status}},
+    });
+    Registry::open_rw(path)
+        .unwrap()
+        .append(
+            Table::LedgerEntries,
+            1,
+            &json!({"declaration_sha256": study.sha256(), "event": {"event": "gated", "verdict": verdict}}),
+        )
+        .unwrap();
+}
+
+fn request(study: &StudyDeclaration, approved_by: &str) -> Request {
+    Request {
+        strategy_sha256: promotion::strategy_sha256(SOURCE),
+        declaration_sha256: study.sha256().into(),
+        instruments: vec!["BTC".into()],
+        limits: Limits {
+            max_leverage: "2".into(),
+            max_position_notional_usd: "500".into(),
+            max_daily_loss_usd: "50".into(),
+        },
+        approved_by: approved_by.into(),
+    }
+}
+
+fn bounds() -> Bounds {
+    Bounds::parse(
+        "[operator]\nmax_leverage = \"10\"\nmax_position_notional_usd = \"1000\"\nmax_daily_loss_usd = \"100\"\n\n[venue_max_leverage]\nBTC = 40\n",
+    )
+    .unwrap()
+}
+
+#[test]
+fn leaderboard_derives_live_eligibility_from_the_promotion_record() {
+    let study = StudyDeclaration::from_toml(STUDY).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.sqlite3");
+    TrialLedger::open(&path, &ArtifactStore::new(dir.path()), &study).unwrap();
+    let input = json!({"declaration_sha256": study.sha256(), "metric": "score", "scores": []});
+    let read = || Leaderboard::read(&study, &path, input.to_string().as_bytes());
+
+    gated(&path, &study, "PASS");
+    let board = read().unwrap();
+    let unpromoted = serde_json::to_value(&board).unwrap();
+    assert_eq!(unpromoted["live_eligible"], false);
+    assert_eq!(unpromoted["promotion"], Value::Null);
+    assert!(board.markdown().contains(" · Live eligible: false\n"));
+    assert!(board.html().contains(" · Live eligible: false</p>"));
+
+    let mut registry = Registry::open_rw(&path).unwrap();
+    let record =
+        promotion::promote(&mut registry, 10, request(&study, "<owner>"), &bounds()).unwrap();
+    drop(registry);
+    let board = read().unwrap();
+    let promoted = serde_json::to_value(&board).unwrap();
+    assert_eq!(promoted["live_eligible"], true);
+    assert_eq!(
+        promoted["promotion"],
+        serde_json::to_value(&record).unwrap()
+    );
+    let digest = promotion::strategy_sha256(SOURCE);
+    let line = format!(
+        "Live eligible: true · strategy SHA-256 {digest} · instruments BTC · max leverage 2 · \
+         max position notional 500 USD · max daily loss 50 USD · approved by &lt;owner&gt; at 10 (UTC Unix ms)"
+    );
+    assert!(board.html().contains(&format!("{line}</p>")));
+    assert!(board.markdown().contains(&format!(
+        "{}\n",
+        line.replace("&lt;", "&#60;").replace("&gt;", "&#62;")
+    )));
+    assert!(!board.html().contains("Live eligible: false"));
+
+    let mut registry = Registry::open_rw(&path).unwrap();
+    promotion::revoke(&mut registry, 11, &digest, "owner".into(), "limits".into()).unwrap();
+    drop(registry);
+    let revoked = serde_json::to_value(read().unwrap()).unwrap();
+    assert_eq!(revoked["live_eligible"], false);
+    assert_eq!(revoked["promotion"], Value::Null);
+}
+
+#[test]
+fn leaderboard_fails_closed_on_a_record_without_a_passing_verdict() {
+    let study = StudyDeclaration::from_toml(STUDY).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.sqlite3");
+    TrialLedger::open(&path, &ArtifactStore::new(dir.path()), &study).unwrap();
+    gated(&path, &study, "FAIL");
+    let digest = promotion::strategy_sha256(SOURCE);
+    let forged = json!({
+        "identity": format!("live_promotion:{digest}"), "kind": "live_promotion",
+        "strategy_sha256": digest, "declaration_sha256": study.sha256(),
+        "gate_inputs_sha256": "0".repeat(64), "gates_passed": ["holdout_sharpe"],
+        "instruments": ["BTC"],
+        "limits": {"max_leverage": "2", "max_position_notional_usd": "500", "max_daily_loss_usd": "50"},
+        "approved_by": "owner", "approved_at_ms": 10,
+    });
+    Registry::open_rw(&path)
+        .unwrap()
+        .append(Table::Artifacts, 10, &forged)
+        .unwrap();
+    let input = json!({"declaration_sha256": study.sha256(), "metric": "score", "scores": []});
+    let error = Leaderboard::read(&study, &path, input.to_string().as_bytes())
+        .err()
+        .unwrap();
+    assert!(matches!(error, LeaderboardError::Promotion(_)));
+    assert!(error.to_string().contains("no stored PASS gate verdict"));
 }
