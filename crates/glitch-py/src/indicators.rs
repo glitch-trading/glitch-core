@@ -8,6 +8,10 @@ fn rejected(error: impl std::fmt::Display) -> PyErr {
     IndicatorError::new_err(error.to_string())
 }
 
+fn int64(value: &Bound<'_, PyAny>, message: &str) -> PyResult<i64> {
+    value.extract().map_err(|_| rejected(message))
+}
+
 enum Inner {
     Ema(Ema),
     Vwap(SessionVwap),
@@ -22,7 +26,8 @@ pub(crate) struct Indicator(Inner);
 #[pymethods]
 impl Indicator {
     #[new]
-    fn new(kind: &str, parameter: i64) -> PyResult<Self> {
+    fn new(kind: &str, parameter: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let parameter = int64(parameter, "invalid indicator parameter")?;
         let period =
             || usize::try_from(parameter).map_err(|_| rejected("invalid indicator parameter"));
         let inner = match kind {
@@ -37,7 +42,8 @@ impl Indicator {
         Ok(Self(inner))
     }
 
-    fn update(&mut self, ts_ms: i64, inputs: Vec<String>) -> PyResult<()> {
+    fn update(&mut self, ts_ms: &Bound<'_, PyAny>, inputs: Vec<String>) -> PyResult<()> {
+        let ts_ms = int64(ts_ms, "indicator timestamp must be integer milliseconds")?;
         let inputs = inputs
             .iter()
             .map(|text| Dec::parse(text).map_err(|_| rejected("invalid indicator input")))
