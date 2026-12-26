@@ -11,6 +11,7 @@ const ACCOUNT: &str = "0x0000000000000000000000000000000000000001";
 const START_MS: i64 = 1_000;
 const GRACE_MS: i64 = 5_000;
 const LATER_MS: i64 = 10_000;
+const MAX_JUMP_MS: i64 = 100_000;
 
 fn journal(dir: &TempDir) -> Journal {
     let binding = Binding::new(Market::Hyperliquid, "testnet", ACCOUNT).unwrap();
@@ -35,7 +36,7 @@ fn at(ms: i64) -> ExchangeTime {
 }
 
 fn watch(journal: &Journal) -> FillWatch {
-    FillWatch::open(journal, START_MS, GRACE_MS).unwrap()
+    FillWatch::open(journal, START_MS, GRACE_MS, MAX_JUMP_MS).unwrap()
 }
 
 fn assert_halted(result: Result<(), FillWatchError>, journal: &Journal, reason: &str) {
@@ -260,7 +261,7 @@ fn restart_covers_fills_made_while_the_process_was_down() {
     drop(journal);
     let downtime = fills(&[fill(1, "0.01", 1_500), fill(2, "0.02", 30_000)]);
     let mut journal = self::journal(&dir);
-    let mut watch = FillWatch::open(&journal, 60_000, GRACE_MS).unwrap();
+    let mut watch = FillWatch::open(&journal, 60_000, GRACE_MS, MAX_JUMP_MS).unwrap();
     assert_eq!(watch.since_ms(), LATER_MS - GRACE_MS);
     assert_halted(
         watch.check_snapshot(&mut journal, &downtime, at(60_000)),
@@ -270,7 +271,7 @@ fn restart_covers_fills_made_while_the_process_was_down() {
     let dir = tempdir().unwrap();
     let mut journal = self::journal(&dir);
     journal.advance_fill_watermark(LATER_MS - GRACE_MS).unwrap();
-    let mut watch = FillWatch::open(&journal, 60_000, GRACE_MS).unwrap();
+    let mut watch = FillWatch::open(&journal, 60_000, GRACE_MS, MAX_JUMP_MS).unwrap();
     for replayed in downtime.clone() {
         watch.record(&mut journal, replayed).unwrap();
     }
@@ -344,7 +345,7 @@ fn checked_fills_are_pruned_and_the_watermark_only_advances() {
         Err(Error::InvalidInput)
     ));
     assert!(matches!(
-        FillWatch::open(&journal, START_MS, -1),
+        FillWatch::open(&journal, START_MS, -1, MAX_JUMP_MS),
         Err(FillWatchError::InvalidWindow)
     ));
 }
@@ -440,10 +441,14 @@ fn negative_start_is_rejected() {
     let dir = tempdir().unwrap();
     let journal = journal(&dir);
     assert!(matches!(
-        FillWatch::open(&journal, -1, GRACE_MS),
+        FillWatch::open(&journal, -1, GRACE_MS, MAX_JUMP_MS),
         Err(FillWatchError::InvalidWindow)
     ));
-    assert!(FillWatch::open(&journal, 0, 0).is_ok());
+    assert!(matches!(
+        FillWatch::open(&journal, START_MS, GRACE_MS, -1),
+        Err(FillWatchError::InvalidWindow)
+    ));
+    assert!(FillWatch::open(&journal, 0, 0, 0).is_ok());
 }
 
 #[test]
@@ -555,4 +560,56 @@ fn exchange_time_is_read_from_the_venue_account_state_only() {
             "{body}"
         );
     }
+}
+
+#[test]
+fn a_venue_time_past_the_allowed_skew_halts_instead_of_skipping_later_fills() {
+    let dir = tempdir().unwrap();
+    let mut journal = journal(&dir);
+    let mut watch = self::watch(&journal);
+    assert_halted(
+        watch.check_snapshot(&mut journal, &[], at(LATER_MS * 1_000)),
+        &journal,
+        "venue time jumped past the allowed skew",
+    );
+    assert_eq!(journal.fill_watermark().unwrap(), None);
+    assert_eq!(watch.since_ms(), START_MS);
+    let real = fills(&[fill(1, "0.01", 20_000)]);
+    assert!(matches!(
+        watch.record(&mut journal, real.first().unwrap().clone()),
+        Err(FillWatchError::Journal(Error::Halted))
+    ));
+    assert!(matches!(
+        watch.check_snapshot(&mut journal, &real, at(25_000)),
+        Err(FillWatchError::Journal(Error::Halted))
+    ));
+    assert_eq!(watch.unverified_replays(), 0);
+    drop(watch);
+    drop(journal);
+    let journal = self::journal(&dir);
+    assert!(journal.halt_reason().unwrap().is_some());
+    assert_eq!(journal.fill_watermark().unwrap(), None);
+}
+
+#[test]
+fn the_jump_bound_is_measured_from_the_persisted_watermark() {
+    let dir = tempdir().unwrap();
+    let mut journal = journal(&dir);
+    journal.advance_fill_watermark(LATER_MS).unwrap();
+    let mut watch = FillWatch::open(&journal, START_MS, GRACE_MS, MAX_JUMP_MS).unwrap();
+    let limit = LATER_MS + MAX_JUMP_MS + GRACE_MS;
+    watch.check_snapshot(&mut journal, &[], at(limit)).unwrap();
+    assert_eq!(
+        journal.fill_watermark().unwrap(),
+        Some(LATER_MS + MAX_JUMP_MS)
+    );
+    assert_halted(
+        watch.check_snapshot(&mut journal, &[], at(limit + MAX_JUMP_MS + 1)),
+        &journal,
+        "venue time jumped past the allowed skew",
+    );
+    assert_eq!(
+        journal.fill_watermark().unwrap(),
+        Some(LATER_MS + MAX_JUMP_MS)
+    );
 }
