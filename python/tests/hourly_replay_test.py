@@ -97,28 +97,19 @@ def test_native_replay_rejects_bad_inputs() -> None:
 
 
 @pytest.mark.parametrize(
-    ("section", "field", "value"),
+    ("section", "field", "value", "message"),
     [
-        ("volatility_target", "seed_variance", "0"),
-        ("volatility_target", "lambda", "1"),
-        ("impact", "daily_volume", "0"),
-        ("impact", "extra", "1"),
+        ("volatility_target", "seed_variance", "0", r"^invalid hourly replay inputs$"),
+        ("volatility_target", "lambda", "1", r"^InvalidFinancialValue$"),
+        ("impact", "daily_volume", "0", r"^InvalidFinancialValue$"),
+        ("impact", "extra", "1", r"^invalid paper models: unknown field `extra`"),
     ],
 )
-def test_hourly_models_reject_invalid_declarations(section: str, field: str, value: str) -> None:
+def test_hourly_models_reject_invalid_declarations(section: str, field: str, value: str, message: str) -> None:
     models = paper_models()
     models[section][field] = value
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=message):
         modeled_replay(models)
-
-
-@pytest.mark.parametrize(
-    "limits",
-    [{}, {"stop_loss_pct": "0"}, {"take_profit_pct": "100.01"}, {"stop_loss_pct": "x"}, {"trailing_pct": "1"}],
-)
-def test_hourly_exit_limits_reject_invalid_declarations(limits: dict[str, str]) -> None:
-    with pytest.raises(ValueError):
-        modeled_replay({"exit_limits": limits})
 
 
 @pytest.mark.parametrize(
@@ -127,9 +118,11 @@ def test_hourly_exit_limits_reject_invalid_declarations(limits: dict[str, str]) 
         ({}, r"^exit limits declare neither stop_loss_pct nor take_profit_pct$"),
         ({"stop_loss_pct": "0"}, r"^exit limit stop_loss_pct must be in \(0, 100\]$"),
         ({"take_profit_pct": "100.01"}, r"^exit limit take_profit_pct must be in \(0, 100\]$"),
+        ({"stop_loss_pct": "x"}, r"^invalid decimal: InvalidSyntax$"),
+        ({"trailing_pct": "1"}, r"^invalid paper models: unknown field `trailing_pct`"),
     ],
 )
-def test_hourly_exit_limit_ranges_name_the_field(limits: dict[str, str], message: str) -> None:
+def test_hourly_exit_limits_reject_invalid_declarations(limits: dict[str, str], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         modeled_replay({"exit_limits": limits})
 
@@ -358,7 +351,8 @@ def test_volatility_cap_follows_the_venue_maximum() -> None:
     assert Decimal(leveraged["fills"][0]["quantity"]) == Decimal("3.99")
     with pytest.raises(ValueError, match="exposure 40.01 exceeds the venue maximum leverage 40"):
         combined_replay("40.01", sizing, json.dumps(margin()))
-    with pytest.raises(ValueError):
+    assert combined_replay("1", sizing, None)["engine_id"] == "hourly-paper-v2"
+    with pytest.raises(ValueError, match="^invalid hourly replay inputs$"):
         combined_replay("1.5", sizing, None)
 
 
