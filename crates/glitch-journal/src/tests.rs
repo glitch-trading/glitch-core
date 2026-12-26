@@ -263,6 +263,31 @@ fn unresolved_index_is_backfilled_for_a_journal_without_it() -> Result<(), Error
 }
 
 #[test]
+fn changed_unresolved_trigger_is_replaced_and_index_rebuilt_on_open() -> Result<(), Error> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("orders.db");
+    let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
+    journal_with_pending_order(&path, &binding)?;
+    Connection::open(&path)?.execute_batch(
+        "DROP TRIGGER unresolved_intent_event;
+         CREATE TRIGGER unresolved_intent_event AFTER INSERT ON events BEGIN SELECT 1; END;
+         DELETE FROM unresolved_orders WHERE kind = 'intent';",
+    )?;
+
+    let mut journal = Journal::open(&path, &binding)?;
+    assert_eq!(journal.unresolved()?, ["pending-1"]);
+    journal.mark("pending-1", Outcome::Rejected)?;
+    assert!(journal.unresolved()?.is_empty());
+    let next = order("next-1")?;
+    let _permit = journal.record_intent(&next)?;
+    assert_eq!(journal.unresolved()?, ["next-1"]);
+    drop(journal);
+    let reopened = Journal::open(&path, &binding)?;
+    assert_eq!(reopened.unresolved()?, ["next-1"]);
+    Ok(())
+}
+
+#[test]
 fn unresolved_index_that_disagrees_with_history_is_refused() -> Result<(), Error> {
     for edit in [
         "DELETE FROM unresolved_orders WHERE client_id = 'pending-1'",

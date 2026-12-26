@@ -4,7 +4,11 @@ CREATE TABLE IF NOT EXISTS unresolved_orders (
     PRIMARY KEY (kind, client_id)
 ) STRICT;
 
-CREATE TRIGGER IF NOT EXISTS unresolved_intent_event AFTER INSERT ON events BEGIN
+DROP TRIGGER IF EXISTS unresolved_intent_event;
+DROP TRIGGER IF EXISTS unresolved_position_attempt;
+DROP TRIGGER IF EXISTS unresolved_position_event;
+
+CREATE TRIGGER unresolved_intent_event AFTER INSERT ON events BEGIN
     DELETE FROM unresolved_orders WHERE kind = 'intent' AND client_id = NEW.client_id;
     INSERT INTO unresolved_orders
     SELECT 'intent', NEW.client_id
@@ -12,11 +16,11 @@ CREATE TRIGGER IF NOT EXISTS unresolved_intent_event AFTER INSERT ON events BEGI
            ORDER BY seq DESC LIMIT 1) IN ('pending', 'accepted', 'unknown', 'open');
 END;
 
-CREATE TRIGGER IF NOT EXISTS unresolved_position_attempt AFTER INSERT ON position_attempts BEGIN
+CREATE TRIGGER unresolved_position_attempt AFTER INSERT ON position_attempts BEGIN
     INSERT INTO unresolved_orders VALUES ('position', NEW.client);
 END;
 
-CREATE TRIGGER IF NOT EXISTS unresolved_position_event AFTER INSERT ON position_events BEGIN
+CREATE TRIGGER unresolved_position_event AFTER INSERT ON position_events BEGIN
     DELETE FROM unresolved_orders WHERE kind = 'position' AND client_id = NEW.client;
     INSERT INTO unresolved_orders
     SELECT 'position', NEW.client
