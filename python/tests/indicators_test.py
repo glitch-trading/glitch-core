@@ -89,6 +89,8 @@ def test_invalid_parameters_inputs_and_flat_windows_are_rejected() -> None:
         lambda: Ema(0, seed="mean"),
         lambda: Rsi(-1),
         lambda: RollingZScore(1),
+        lambda: RollingZScore(1_000_001),
+        lambda: RollingZScore(10**18),
         lambda: SessionVwap(0),
         lambda: Atr(True),
     ):

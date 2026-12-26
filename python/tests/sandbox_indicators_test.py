@@ -94,6 +94,8 @@ def test_sandbox_rejections_match_the_rust_binding() -> None:
         lambda m: m.Rsi(-1),
         lambda m: m.Atr(True),
         lambda m: m.RollingZScore(1),
+        lambda m: m.RollingZScore(1_000_001),
+        lambda m: m.RollingZScore(10**18),
         lambda m: m.SessionVwap(0),
         lambda m: m.Ema(1, seed="first").update(1, 1.5),
         lambda m: m.Ema(1, seed="first").update(1, Decimal("NaN")),
@@ -103,6 +105,15 @@ def test_sandbox_rejections_match_the_rust_binding() -> None:
         lambda m: m.SessionVwap(DAY_MS).update(1, Decimal(10), Decimal(9), Decimal(9), Decimal(-1)),
         lambda m: m.Atr(2).update(1, Decimal(10), Decimal(9.5), Decimal(9)),
         lambda m: m.Rsi(2).update(1, Decimal("1" * 97)),
+        lambda m: (lambda ema: (ema.update(10, Decimal(1)), ema.update(10, Decimal("NaN"))))(m.Ema(1, seed="first")),
+        lambda m: (lambda rsi: (rsi.update(10, Decimal(1)), rsi.update(5, Decimal("1" * 97))))(m.Rsi(1)),
+        lambda m: (lambda atr: (atr.update(10, *[Decimal(1)] * 3), atr.update(10, Decimal(1), Decimal(2), Decimal(1))))(
+            m.Atr(1)
+        ),
+        lambda m: (lambda z: (z.update(10, Decimal(1)), z.update(10, 1)))(m.RollingZScore(2)),
+        lambda m: (lambda v: (v.update(10, *[Decimal(1)] * 4), v.update(9, *[Decimal("Infinity")] * 4)))(
+            m.SessionVwap(DAY_MS)
+        ),
     ]
     for index, case in enumerate(cases):
         with pytest.raises(ValueError) as native:
@@ -264,8 +275,8 @@ def test_overflow_leaves_sandbox_state_unchanged() -> None:
     assert ema.value() == 0
 
 
-def test_huge_window_does_not_preallocate() -> None:
-    zscore = sandbox.RollingZScore(10**18)
+def test_largest_window_does_not_preallocate() -> None:
+    zscore = sandbox.RollingZScore(1_000_000)
     zscore.update(1, Decimal(1))
     assert not zscore.ready
     with pytest.raises(sandbox.IndicatorError, match="invalid indicator parameter"):

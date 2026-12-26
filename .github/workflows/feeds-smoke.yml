@@ -9,11 +9,14 @@ name: Feeds integration
       - "compose.yaml"
       - "config/**"
       - "crates/**"
+      - "deploy/check-feeds-container.sh"
+      - "deploy/check-runner-*"
       - "deploy/feeds*"
       - "deploy/lab-entrypoint.sh"
       - "deploy/proxy.compose.yaml"
       - "deploy/smoke-proxy.*"
       - "deploy/smoke-feeds.*"
+      - "deploy/strategy-runner*"
       - "python/**"
   push:
     branches: [main]
@@ -24,11 +27,14 @@ name: Feeds integration
       - "compose.yaml"
       - "config/**"
       - "crates/**"
+      - "deploy/check-feeds-container.sh"
+      - "deploy/check-runner-*"
       - "deploy/feeds*"
       - "deploy/lab-entrypoint.sh"
       - "deploy/proxy.compose.yaml"
       - "deploy/smoke-proxy.*"
       - "deploy/smoke-feeds.*"
+      - "deploy/strategy-runner*"
       - "python/**"
   schedule:
     - cron: "23 5 * * 1"
@@ -61,3 +67,25 @@ jobs:
           echo "GLITCH_WEB_DIR=$RUNNER_TEMP/glitch-web" >> "$GITHUB_ENV"
       - name: Run the offline browser smoke
         run: bash deploy/smoke-feeds.sh
+
+  runner-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: glitch-trading/glitch-web
+          ref: ${{ github.event_name == 'schedule' && 'refs/heads/main' || '8d21fd687a65cf43d983ed11a2aff29977800a8e' }}
+          path: .smoke-web
+          persist-credentials: false
+      - name: Export the Web build context
+        run: |
+          mkdir "$RUNNER_TEMP/glitch-web"
+          git -C .smoke-web archive HEAD | tar -x -C "$RUNNER_TEMP/glitch-web"
+          echo "GLITCH_WEB_DIR=$RUNNER_TEMP/glitch-web" >> "$GITHUB_ENV"
+      - name: Check the feeds, lab and runner containers offline
+        run: bash deploy/check-feeds-container.sh

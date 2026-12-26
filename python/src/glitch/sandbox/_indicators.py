@@ -9,6 +9,7 @@ from typing import Literal
 _ZERO = Decimal(0)
 _MAX_DIGITS = 96
 _I64 = 1 << 63
+_MAX_WINDOW = 1_000_000
 
 
 class IndicatorError(ValueError):
@@ -58,17 +59,9 @@ class _Arithmetic:
 _CTX = _Arithmetic()
 
 
-def _parameter(value: int, minimum: int) -> int:
-    if type(value) is not int or not minimum <= value < _I64:
+def _parameter(value: int, minimum: int, maximum: int = _I64 - 1) -> int:
+    if type(value) is not int or not minimum <= value <= maximum:
         raise IndicatorError("invalid indicator parameter")
-    return value
-
-
-def _input(value: Decimal) -> Decimal:
-    if type(value) is not Decimal or not value.is_finite():
-        raise IndicatorError("indicator inputs must be finite Decimal values")
-    if len(value.as_tuple().digits) > _MAX_DIGITS:
-        raise IndicatorError("invalid indicator input")
     return value
 
 
@@ -78,9 +71,15 @@ class _Clock:
     def __init__(self) -> None:
         self._last: int | None = None
 
-    def check(self, ts_ms: int) -> None:
-        if type(ts_ms) is not int or not -_I64 <= ts_ms < _I64:
+    def check(self, ts_ms: int, *values: Decimal) -> None:
+        if type(ts_ms) is not int:
             raise IndicatorError("indicator timestamp must be integer milliseconds")
+        if any(type(value) is not Decimal or not value.is_finite() for value in values):
+            raise IndicatorError("indicator inputs must be finite Decimal values")
+        if not -_I64 <= ts_ms < _I64:
+            raise IndicatorError("indicator timestamp must be integer milliseconds")
+        if any(len(value.as_tuple().digits) > _MAX_DIGITS for value in values):
+            raise IndicatorError("invalid indicator input")
         if self._last is not None and ts_ms <= self._last:
             raise IndicatorError(f"indicator update at {ts_ms} is not after {self._last}")
 
@@ -113,8 +112,7 @@ class Ema:
         self.reset()
 
     def update(self, ts_ms: int, close: Decimal) -> None:
-        self._clock.check(ts_ms)
-        close = _input(close)
+        self._clock.check(ts_ms, close)
         count = self._count + 1
         total = self._sum
         if self._seed == "mean" and count <= self._period:
@@ -156,8 +154,7 @@ class Rsi:
         self.reset()
 
     def update(self, ts_ms: int, close: Decimal) -> None:
-        self._clock.check(ts_ms)
-        close = _input(close)
+        self._clock.check(ts_ms, close)
         changes, gain, loss = self._changes, self._gain, self._loss
         if self._previous is not None:
             change = _CTX.subtract(close, self._previous)
@@ -206,8 +203,7 @@ class Atr:
         self.reset()
 
     def update(self, ts_ms: int, high: Decimal, low: Decimal, close: Decimal) -> None:
-        self._clock.check(ts_ms)
-        high, low, close = _input(high), _input(low), _input(close)
+        self._clock.check(ts_ms, high, low, close)
         if low > close or close > high:
             raise IndicatorError("invalid indicator input")
         span = _CTX.subtract(high, low)
@@ -255,8 +251,7 @@ class SessionVwap:
         self.reset()
 
     def update(self, ts_ms: int, high: Decimal, low: Decimal, close: Decimal, volume: Decimal) -> None:
-        self._clock.check(ts_ms)
-        high, low, close, volume = _input(high), _input(low), _input(close), _input(volume)
+        self._clock.check(ts_ms, high, low, close, volume)
         if low > close or close > high or volume < _ZERO:
             raise IndicatorError("invalid indicator input")
         session = ts_ms // self._session_ms
@@ -290,12 +285,12 @@ class RollingZScore:
     _clock: _Clock
 
     def __init__(self, window: int) -> None:
-        self._window = _parameter(window, 2)
+        self._window = _parameter(window, 2, _MAX_WINDOW)
         self.reset()
 
     def update(self, ts_ms: int, close: Decimal) -> None:
-        self._clock.check(ts_ms)
-        self._values.append(_input(close))
+        self._clock.check(ts_ms, close)
+        self._values.append(close)
         self._clock._last = ts_ms
 
     @property

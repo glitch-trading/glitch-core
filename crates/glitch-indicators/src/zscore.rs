@@ -4,6 +4,8 @@ use glitch_num::Dec;
 
 use crate::{CTX, Clock, IndicatorError, Result, integer, zero};
 
+const MAX_WINDOW: usize = 1_000_000;
+
 #[derive(Debug, Clone)]
 pub struct RollingZScore {
     window: usize,
@@ -13,12 +15,12 @@ pub struct RollingZScore {
 
 impl RollingZScore {
     pub fn new(window: usize) -> Result<Self> {
-        if window < 2 {
+        if !(2..=MAX_WINDOW).contains(&window) {
             return Err(IndicatorError::InvalidParameter);
         }
         Ok(Self {
             window,
-            values: VecDeque::with_capacity(window),
+            values: VecDeque::new(),
             clock: Clock::default(),
         })
     }
