@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, reason = "synthetic fixtures")]
 
 use glitch_exec_hl::{
-    CHECKED_FILL_CAPACITY, ExchangeTime, Fill, FillWatch, FillWatchError, parse_fills,
+    CHECKED_FILL_CAPACITY, ExchangeTime, Fill, FillWatch, FillWatchError, Recorded, parse_fills,
 };
 use glitch_journal::{Binding, Error, Intent, Journal, Market, Side};
 use glitch_num::Dec;
@@ -38,7 +38,7 @@ fn watch(journal: &Journal) -> FillWatch {
     FillWatch::open(journal, START_MS, GRACE_MS).unwrap()
 }
 
-fn assert_halted(result: Result<(), FillWatchError>, journal: &Journal, reason: &str) {
+fn assert_halted<T>(result: Result<T, FillWatchError>, journal: &Journal, reason: &str) {
     assert!(matches!(result, Err(FillWatchError::Mismatch)));
     assert_eq!(journal.halt_reason().unwrap().as_deref(), Some(reason));
 }
@@ -66,7 +66,10 @@ fn snapshot_fill_missing_from_stream_halts_the_account() {
     let mut journal = journal(&dir);
     let mut watch = self::watch(&journal);
     for streamed in fills(&[fill(1, "0.01", 1_500)]) {
-        watch.record(&mut journal, streamed).unwrap();
+        assert_eq!(
+            watch.record(&mut journal, streamed).unwrap(),
+            Recorded::Pending
+        );
     }
 
     let snapshot = fills(&[fill(1, "0.01", 1_500), fill(2, "0.02", 1_600)]);
@@ -94,10 +97,16 @@ fn matching_snapshot_and_lagging_snapshot_keep_running() {
     let mut journal = journal(&dir);
     let mut watch = self::watch(&journal);
     for streamed in fills(&[fill(1, "0.01", 1_500), fill(2, "0.02", 4_000)]) {
-        watch.record(&mut journal, streamed).unwrap();
+        assert_eq!(
+            watch.record(&mut journal, streamed).unwrap(),
+            Recorded::Pending
+        );
     }
     for streamed in fills(&[fill(1, "0.010", 1_500)]) {
-        watch.record(&mut journal, streamed).unwrap();
+        assert_eq!(
+            watch.record(&mut journal, streamed).unwrap(),
+            Recorded::Repeated
+        );
     }
     let snapshot = fills(&[fill(0, "0.05", 900), fill(1, "0.01", 1_500)]);
     watch
@@ -113,7 +122,10 @@ fn differing_fill_details_halt_the_account() {
     let mut journal = journal(&dir);
     let mut watch = self::watch(&journal);
     for streamed in fills(&[fill(1, "0.01", 1_500)]) {
-        watch.record(&mut journal, streamed).unwrap();
+        assert_eq!(
+            watch.record(&mut journal, streamed).unwrap(),
+            Recorded::Pending
+        );
     }
     assert!(matches!(
         watch.check_snapshot(
@@ -132,9 +144,12 @@ fn differing_fill_details_halt_the_account() {
     let mut journal = self::journal(&dir);
     let mut watch = self::watch(&journal);
     let mut repeated = fills(&[fill(1, "0.01", 1_500), fill(1, "0.01", 1_501)]).into_iter();
-    watch
-        .record(&mut journal, repeated.next().unwrap())
-        .unwrap();
+    assert_eq!(
+        watch
+            .record(&mut journal, repeated.next().unwrap())
+            .unwrap(),
+        Recorded::Pending
+    );
     assert!(matches!(
         watch.record(&mut journal, repeated.next().unwrap()),
         Err(FillWatchError::Mismatch)
@@ -228,7 +243,10 @@ fn stream_fill_unconfirmed_past_the_grace_window_halts() {
     let mut journal = journal(&dir);
     let mut watch = self::watch(&journal);
     for streamed in fills(&[fill(1, "0.01", 3_000)]) {
-        watch.record(&mut journal, streamed).unwrap();
+        assert_eq!(
+            watch.record(&mut journal, streamed).unwrap(),
+            Recorded::Pending
+        );
     }
     watch.check_snapshot(&mut journal, &[], at(7_999)).unwrap();
     assert_eq!(journal.halt_reason().unwrap(), None);
@@ -246,7 +264,10 @@ fn restart_covers_fills_made_while_the_process_was_down() {
     let mut journal = journal(&dir);
     let mut watch = self::watch(&journal);
     for streamed in fills(&[fill(1, "0.01", 1_500)]) {
-        watch.record(&mut journal, streamed).unwrap();
+        assert_eq!(
+            watch.record(&mut journal, streamed).unwrap(),
+            Recorded::Pending
+        );
     }
     watch
         .check_snapshot(
@@ -271,9 +292,12 @@ fn restart_covers_fills_made_while_the_process_was_down() {
     let mut journal = self::journal(&dir);
     journal.advance_fill_watermark(LATER_MS - GRACE_MS).unwrap();
     let mut watch = FillWatch::open(&journal, 60_000, GRACE_MS).unwrap();
-    for replayed in downtime.clone() {
-        watch.record(&mut journal, replayed).unwrap();
-    }
+    let outcomes: Vec<_> = downtime
+        .clone()
+        .into_iter()
+        .map(|replayed| watch.record(&mut journal, replayed).unwrap())
+        .collect();
+    assert_eq!(outcomes, [Recorded::Unverified, Recorded::Pending]);
     watch
         .check_snapshot(&mut journal, &downtime, at(60_000))
         .unwrap();
@@ -286,7 +310,10 @@ fn fee_mismatch_on_an_otherwise_matching_fill_halts() {
     let mut journal = journal(&dir);
     let mut watch = self::watch(&journal);
     for streamed in fills(&[fill_with_fee(1, "0.01", 1_500, "0.10")]) {
-        watch.record(&mut journal, streamed).unwrap();
+        assert_eq!(
+            watch.record(&mut journal, streamed).unwrap(),
+            Recorded::Pending
+        );
     }
     watch
         .check_snapshot(
@@ -310,9 +337,12 @@ fn fee_mismatch_on_an_otherwise_matching_fill_halts() {
     let mut watch = self::watch(&journal);
     let usdc = fills(&[fill(1, "0.01", 1_500)]);
     let hype = fills(&[fill(1, "0.01", 1_500).replace("USDC", "HYPE")]);
-    watch
-        .record(&mut journal, usdc.into_iter().next().unwrap())
-        .unwrap();
+    assert_eq!(
+        watch
+            .record(&mut journal, usdc.into_iter().next().unwrap())
+            .unwrap(),
+        Recorded::Pending
+    );
     assert_halted(
         watch.check_snapshot(&mut journal, &hype, at(2_000)),
         &journal,
@@ -326,7 +356,10 @@ fn checked_fills_are_pruned_and_the_watermark_only_advances() {
     let mut journal = journal(&dir);
     let mut watch = self::watch(&journal);
     for streamed in fills(&[fill(1, "0.01", 1_500), fill(2, "0.01", 9_000)]) {
-        watch.record(&mut journal, streamed).unwrap();
+        assert_eq!(
+            watch.record(&mut journal, streamed).unwrap(),
+            Recorded::Pending
+        );
     }
     let both = fills(&[fill(1, "0.01", 1_500), fill(2, "0.01", 9_000)]);
     watch
@@ -376,9 +409,12 @@ fn replayed_checked_fill_with_different_details_halts() {
         let dir = tempdir().unwrap();
         let mut journal = journal(&dir);
         let mut watch = self::watch(&journal);
-        watch
-            .record(&mut journal, one(fill(1, "0.01", 1_500)))
-            .unwrap();
+        assert_eq!(
+            watch
+                .record(&mut journal, one(fill(1, "0.01", 1_500)))
+                .unwrap(),
+            Recorded::Pending
+        );
         watch
             .check_snapshot(
                 &mut journal,
@@ -386,9 +422,12 @@ fn replayed_checked_fill_with_different_details_halts() {
                 at(LATER_MS),
             )
             .unwrap();
-        watch
-            .record(&mut journal, one(fill(1, "0.010", 1_500)))
-            .unwrap();
+        assert_eq!(
+            watch
+                .record(&mut journal, one(fill(1, "0.010", 1_500)))
+                .unwrap(),
+            Recorded::Repeated
+        );
         assert_eq!(watch.unverified_replays(), 0);
         assert_halted(
             watch.record(&mut journal, one(changed)),
@@ -404,9 +443,12 @@ fn replay_older_than_the_retained_digest_is_counted() {
     let mut journal = journal(&dir);
     journal.advance_fill_watermark(LATER_MS).unwrap();
     let mut watch = self::watch(&journal);
-    watch
-        .record(&mut journal, one(fill(1, "0.01", 1_500)))
-        .unwrap();
+    assert_eq!(
+        watch
+            .record(&mut journal, one(fill(1, "0.01", 1_500)))
+            .unwrap(),
+        Recorded::Unverified
+    );
     assert_eq!(watch.unverified_replays(), 1);
     assert_eq!(journal.halt_reason().unwrap(), None);
 
@@ -418,14 +460,17 @@ fn replay_older_than_the_retained_digest_is_counted() {
         .collect();
     let snapshot = fills(&streamed);
     for fill in snapshot.clone() {
-        watch.record(&mut journal, fill).unwrap();
+        assert_eq!(watch.record(&mut journal, fill).unwrap(), Recorded::Pending);
     }
     watch
         .check_snapshot(&mut journal, &snapshot, at(100_000))
         .unwrap();
-    watch
-        .record(&mut journal, one(fill(0, "0.02", 2_000)))
-        .unwrap();
+    assert_eq!(
+        watch
+            .record(&mut journal, one(fill(0, "0.02", 2_000)))
+            .unwrap(),
+        Recorded::Unverified
+    );
     assert_eq!(watch.unverified_replays(), 1);
     assert_eq!(journal.halt_reason().unwrap(), None);
     assert_halted(
@@ -476,7 +521,7 @@ fn replay_after_restart_is_compared_with_the_journal_digest() {
             .collect();
         let snapshot = fills(&streamed);
         for fill in snapshot.clone() {
-            watch.record(&mut journal, fill).unwrap();
+            assert_eq!(watch.record(&mut journal, fill).unwrap(), Recorded::Pending);
         }
         watch
             .check_snapshot(&mut journal, &snapshot, at(100_000))
@@ -485,12 +530,18 @@ fn replay_after_restart_is_compared_with_the_journal_digest() {
 
     let mut journal = journal(&dir);
     let mut watch = self::watch(&journal);
-    watch
-        .record(&mut journal, one(fill(1, "0.010", 2_001)))
-        .unwrap();
-    watch
-        .record(&mut journal, one(fill(0, "0.02", 2_000)))
-        .unwrap();
+    assert_eq!(
+        watch
+            .record(&mut journal, one(fill(1, "0.010", 2_001)))
+            .unwrap(),
+        Recorded::Repeated
+    );
+    assert_eq!(
+        watch
+            .record(&mut journal, one(fill(0, "0.02", 2_000)))
+            .unwrap(),
+        Recorded::Unverified
+    );
     assert_eq!(watch.unverified_replays(), 1);
     assert_eq!(journal.halt_reason().unwrap(), None);
     assert_halted(

@@ -187,6 +187,15 @@ impl ExchangeTime {
         self.0
     }
 }
+// keep: The crate has no logger; the caller logs `Unverified` because that replay was accepted unchecked.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    Pending,
+    Repeated,
+    Unverified,
+}
+
 pub const CHECKED_FILL_CAPACITY: usize = 4_096;
 
 type FillKey = (u64, u64);
@@ -216,7 +225,11 @@ impl FillWatch {
     pub fn unverified_replays(&self) -> u64 {
         self.unverified_replays
     }
-    pub fn record(&mut self, journal: &mut Journal, fill: Fill) -> Result<(), FillWatchError> {
+    pub fn record(
+        &mut self,
+        journal: &mut Journal,
+        fill: Fill,
+    ) -> Result<Recorded, FillWatchError> {
         require_running(journal)?;
         let key = (fill.trade_id, fill.order_id);
         let known = match self.seen.get(&key) {
@@ -228,15 +241,15 @@ impl FillWatch {
                 journal,
                 "account stream repeated a fill with different details",
             ),
-            Some(_) => Ok(()),
+            Some(_) => Ok(Recorded::Repeated),
             // keep: Callers record the subscription replay to cover downtime; fills before the watermark were checked.
             None if fill.time_ms < self.since_ms => {
                 self.unverified_replays = self.unverified_replays.saturating_add(1);
-                Ok(())
+                Ok(Recorded::Unverified)
             }
             None => {
                 self.seen.insert(key, fill);
-                Ok(())
+                Ok(Recorded::Pending)
             }
         }
     }
@@ -299,7 +312,7 @@ fn require_running(journal: &Journal) -> Result<(), FillWatchError> {
     Ok(())
 }
 
-fn halt(journal: &mut Journal, reason: &str) -> Result<(), FillWatchError> {
+fn halt<T>(journal: &mut Journal, reason: &str) -> Result<T, FillWatchError> {
     journal.halt(reason)?;
     Err(FillWatchError::Mismatch)
 }
