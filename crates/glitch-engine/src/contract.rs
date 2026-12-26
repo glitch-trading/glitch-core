@@ -321,6 +321,10 @@ pub trait Engine {
 
     fn engine_id(&self) -> &'static str;
 
+    fn min_fill_delay_ms(&self, _pipeline: &Self::Pipeline) -> Option<u64> {
+        None
+    }
+
     fn evaluate(
         &self,
         spec: &EngineSpec,
@@ -356,6 +360,9 @@ pub fn run<E: Engine>(
     let ledger = engine.evaluate(spec, feed, pipeline)?;
     let reconciliation = validate(spec, &ledger)?;
     validate_depth(spec, &ledger, feed)?;
+    if let Some(min_delay) = engine.min_fill_delay_ms(pipeline) {
+        validate_min_delay(&ledger, min_delay)?;
+    }
     Ok(EngineResult {
         spec: spec.clone(),
         ledger,
@@ -592,6 +599,21 @@ fn is_candle(spec: &EngineSpec) -> bool {
         spec.engine.as_str(),
         CANDLE_PERP_V1 | CANDLE_PERP_LEVERAGED_V1
     )
+}
+
+fn validate_min_delay(ledger: &RunLedger, min_delay: u64) -> Result<(), EngineError> {
+    for event in &ledger.events {
+        if let Event::Fill(fill) = event
+            && fill
+                .time
+                .decision_ms
+                .checked_add(min_delay)
+                .is_none_or(|earliest| fill.time.effective_ms < earliest)
+        {
+            return Err(EngineError::Invalid("fill precedes the minimum latency"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_depth(

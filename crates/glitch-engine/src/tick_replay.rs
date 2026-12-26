@@ -176,6 +176,10 @@ impl Engine for TickReplay {
         TICK_REPLAY_V1
     }
 
+    fn min_fill_delay_ms(&self, pipeline: &Pipeline) -> Option<u64> {
+        Some(pipeline.latency.submit.min_ms)
+    }
+
     fn evaluate(
         &self,
         spec: &EngineSpec,
@@ -189,7 +193,24 @@ impl Engine for TickReplay {
             feed,
             pipeline,
             zero,
-            instruments: BTreeMap::new(),
+            instruments: feed
+                .events
+                .iter()
+                .map(MarketEvent::instrument)
+                .chain(
+                    pipeline
+                        .orders
+                        .iter()
+                        .map(|order| order.instrument.as_str()),
+                )
+                .map(|instrument| {
+                    let state = Instrument {
+                        book: None,
+                        invalid: Some((pipeline.start_ms, NO_SNAPSHOT.into())),
+                    };
+                    (instrument, state)
+                })
+                .collect(),
             arrivals: Vec::with_capacity(pipeline.orders.len()),
             resting: Vec::new(),
             lots: BTreeMap::new(),
@@ -203,7 +224,7 @@ impl Engine for TickReplay {
                 draw(seed, &order.id, b"submit", pipeline.latency.submit)?,
             )?;
             replay.arrivals.push(arrival);
-            actions.push((arrival, 0, index));
+            actions.push((arrival, Action::Submit, index));
             if let OrderKind::Maker {
                 cancel_ms: Some(cancel_ms),
             } = order.kind
@@ -212,12 +233,12 @@ impl Engine for TickReplay {
                     cancel_ms,
                     draw(seed, &order.id, b"cancel", pipeline.latency.cancel)?,
                 )?;
-                actions.push((cancel.max(arrival), 1, index));
+                actions.push((cancel.max(arrival), Action::Cancel, index));
             }
         }
         actions.sort_unstable();
         let mut next = 0;
-        for &(time, kind, order) in actions
+        for &(time, action, order) in actions
             .iter()
             .take_while(|(time, ..)| *time <= pipeline.end_ms)
         {
@@ -229,10 +250,9 @@ impl Engine for TickReplay {
                 replay.observe(next, event)?;
                 next += 1;
             }
-            if kind == 0 {
-                replay.submit(order, time)?;
-            } else {
-                replay.cancel(order, time)?;
+            match action {
+                Action::Submit => replay.submit(order, time)?,
+                Action::Cancel => replay.cancel(order, time)?,
             }
         }
         for (index, event) in feed.events.iter().enumerate().skip(next) {
@@ -328,25 +348,32 @@ fn check(spec: &EngineSpec, feed: &ReplayFeed, pipeline: &Pipeline) -> Result<u6
     Ok(seed)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Action {
+    Submit,
+    Cancel,
+}
+
 struct Instrument {
     book: Option<(usize, Snapshot)>,
     invalid: Option<(u64, String)>,
 }
 
 impl Instrument {
-    fn unavailable_since(&self, interval: u64, now: u64) -> Option<(u64, String)> {
+    fn unavailable_until(&self, interval: u64, now: u64) -> Vec<(u64, u64, String)> {
         let stale = self
             .book
             .as_ref()
             .map(|(_, snapshot)| snapshot.received_ms.saturating_add(interval))
-            .filter(|stale| *stale < now)
-            .map(|stale| (stale, STALE.into()));
-        self.invalid
-            .clone()
-            .into_iter()
-            .chain(stale)
-            .min_by_key(|(start, _)| *start)
+            .filter(|stale| *stale < now);
+        match (stale, &self.invalid) {
+            (Some(stale), Some((start, reason))) if stale < *start => {
+                vec![(stale, *start, STALE.into()), (*start, now, reason.clone())]
+            }
+            (_, Some((start, reason))) => vec![(*start, now, reason.clone())],
+            (Some(stale), None) => vec![(stale, now, STALE.into())],
+            (None, None) => Vec::new(),
+        }
     }
 }
 
@@ -378,6 +405,7 @@ struct Replay<'a> {
 
 const HIDDEN: &str = "depth cap hides resting price";
 const STALE: &str = "snapshot interval exceeded";
+const NO_SNAPSHOT: &str = "no snapshot received";
 
 impl<'a> Replay<'a> {
     fn order(&self, index: usize) -> Result<&'a OrderRequest, EngineError> {
@@ -404,10 +432,27 @@ impl<'a> Replay<'a> {
             })
     }
 
-    fn gap(&mut self, instrument: &str, start_ms: u64, end_ms: u64, reason: &str) {
+    fn instrument(&mut self, instrument: &str) -> Result<&mut Instrument, EngineError> {
+        self.instruments
+            .get_mut(instrument)
+            .ok_or(EngineError::Invalid("unknown instrument"))
+    }
+
+    fn close_unavailable(&mut self, instrument: &str, now: u64) -> Result<bool, EngineError> {
+        let interval = self.feed.max_snapshot_interval_ms;
+        let gaps = self
+            .instrument(instrument)?
+            .unavailable_until(interval, now);
+        for (start, end, reason) in &gaps {
+            self.gap(instrument, *start, *end, reason, now);
+        }
+        Ok(!gaps.is_empty())
+    }
+
+    fn gap(&mut self, instrument: &str, start_ms: u64, end_ms: u64, reason: &str, now: u64) {
         if start_ms < end_ms {
             self.events.push(Event::Gap(Gap {
-                time: at(end_ms),
+                time: timed(end_ms, now),
                 instrument: instrument.into(),
                 start_ms,
                 end_ms,
@@ -424,7 +469,7 @@ impl<'a> Replay<'a> {
                 reason,
                 ..
             } => {
-                let state = self.instruments.entry(instrument).or_default();
+                let state = self.instrument(instrument)?;
                 if state.invalid.is_none() {
                     state.invalid = Some((*received_ms, reason.clone()));
                 }
@@ -432,15 +477,12 @@ impl<'a> Replay<'a> {
             }
             MarketEvent::Snapshot(snapshot) => {
                 let now = snapshot.received_ms;
-                let interval = self.feed.max_snapshot_interval_ms;
-                let state = self.instruments.entry(instrument).or_default();
-                let gap = state.unavailable_since(interval, now);
-                state.invalid = None;
-                state.book = Some((index, snapshot.clone()));
-                if let Some((start, reason)) = gap {
-                    self.gap(instrument, start, now, &reason);
+                if self.close_unavailable(instrument, now)? {
                     self.requeue(instrument)?;
                 }
+                let state = self.instrument(instrument)?;
+                state.invalid = None;
+                state.book = Some((index, snapshot.clone()));
                 for slot in 0..self.resting.len() {
                     let Some(resting) = self.resting.get(slot) else {
                         continue;
@@ -470,7 +512,7 @@ impl<'a> Replay<'a> {
                         min(resting.queue_ahead, visible)
                     };
                     if let Some(since) = since {
-                        self.gap(instrument, since, now, HIDDEN);
+                        self.gap(instrument, since, now, HIDDEN, now);
                     }
                 }
             }
@@ -489,6 +531,7 @@ impl<'a> Replay<'a> {
                     let arrival = self.arrivals.get(resting.order).copied();
                     if order.instrument != instrument
                         || order.side != side
+                        // keep: trades through the limit neither fill nor advance the queue (pessimistic).
                         || order.limit.compare(&trade.price).is_ne()
                         || resting.requeue
                         || resting.hidden_since.is_some()
@@ -678,7 +721,7 @@ impl<'a> Replay<'a> {
         let resting = self.resting.remove(slot);
         let order = self.order(index)?;
         if let Some(since) = resting.hidden_since {
-            self.gap(&order.instrument, since, effective_ms, HIDDEN);
+            self.gap(&order.instrument, since, effective_ms, HIDDEN, effective_ms);
         }
         let OrderKind::Maker {
             cancel_ms: Some(cancel_ms),
@@ -803,20 +846,14 @@ impl<'a> Replay<'a> {
 
     fn finish(mut self) -> Result<RunLedger, EngineError> {
         let end = self.pipeline.end_ms;
-        let interval = self.feed.max_snapshot_interval_ms;
-        let mut gaps = Vec::new();
-        for (instrument, state) in &self.instruments {
-            if let Some((start, reason)) = state.unavailable_since(interval, end) {
-                gaps.push((*instrument, start, reason));
-            }
-        }
-        for (instrument, start, reason) in gaps {
-            self.gap(instrument, start, end, &reason);
+        let instruments: Vec<&str> = self.instruments.keys().copied().collect();
+        for instrument in instruments {
+            self.close_unavailable(instrument, end)?;
         }
         for resting in std::mem::take(&mut self.resting) {
             let order = self.order(resting.order)?;
             if let Some(since) = resting.hidden_since {
-                self.gap(&order.instrument, since, end, HIDDEN);
+                self.gap(&order.instrument, since, end, HIDDEN, end);
             }
             self.remainder(
                 order,
@@ -849,15 +886,17 @@ impl<'a> Replay<'a> {
             }
             let long = quantity.compare(&self.zero).is_gt();
             let mark = self
-                .instruments
-                .get(instrument)
-                .and_then(|state| state.book.as_ref())
+                .book_at(instrument, end)
                 .and_then(|(_, snapshot)| {
                     if long { &snapshot.bids } else { &snapshot.asks }
                         .first()
                         .map(|level| level.price)
                 })
-                .ok_or_else(|| EngineError::Rejected("censored position has no mark".into()))?;
+                .ok_or_else(|| {
+                    EngineError::Rejected(
+                        "censored position has no valid mark at replay end".into(),
+                    )
+                })?;
             for lot in lots {
                 unrealized = unrealized
                     .checked_add(&mark.checked_sub(&lot.price)?.checked_mul(&lot.quantity)?)?;
@@ -905,10 +944,6 @@ fn draw(seed: u64, order: &str, action: &[u8], bounds: Latency) -> Result<u64, E
 fn add(left: u64, right: u64) -> Result<u64, EngineError> {
     left.checked_add(right)
         .ok_or(EngineError::Invalid("timestamp overflow"))
-}
-
-fn at(ms: u64) -> EventTime {
-    timed(ms, ms)
 }
 
 fn timed(decision_ms: u64, effective_ms: u64) -> EventTime {

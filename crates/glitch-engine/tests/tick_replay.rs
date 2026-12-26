@@ -135,6 +135,7 @@ fn maker_at_touch_fills_only_after_the_queue_ahead_trades() {
             sell(400, "99", "50"),
             sell(500, "100", "5"),
             sell(600, "100", "3"),
+            book(9_900),
         ],
         vec![order("m1", 150, Side::Buy, "100", "2", RESTING)],
     );
@@ -161,6 +162,7 @@ fn snapshot_removals_are_assumed_behind_the_order() {
             snapshot(400, &[("100", "6")], &[("101", "3")]),
             sell(500, "100", "6"),
             sell(600, "100", "1"),
+            snapshot(9_900, &[("100", "6")], &[("101", "3")]),
         ],
         vec![order("m1", 150, Side::Buy, "100", "2", RESTING)],
     );
@@ -179,11 +181,14 @@ fn snapshot_removals_are_assumed_behind_the_order() {
 fn taker_beyond_visible_depth_fills_partially_and_records_the_remainder() {
     let result = replay(
         7,
-        vec![snapshot(
-            100,
-            &[("99", "1")],
-            &[("101", "1"), ("102", "2"), ("110", "9")],
-        )],
+        vec![
+            snapshot(
+                100,
+                &[("99", "1")],
+                &[("101", "1"), ("102", "2"), ("110", "9")],
+            ),
+            snapshot(9_900, &[("99", "1")], &[("110", "9")]),
+        ],
         vec![order("t1", 200, Side::Buy, "105", "5", OrderKind::Taker)],
     );
     let fills = fills(&result);
@@ -225,7 +230,10 @@ fn taker_beyond_visible_depth_fills_partially_and_records_the_remainder() {
 fn a_second_taker_cannot_reuse_depth_already_taken() {
     let result = replay(
         7,
-        vec![snapshot(100, &[("99", "1")], &[("101", "1")])],
+        vec![
+            snapshot(100, &[("99", "1")], &[("101", "1")]),
+            snapshot(9_900, &[("99", "1")], &[("102", "1")]),
+        ],
         vec![
             order("t1", 200, Side::Buy, "101", "1", OrderKind::Taker),
             order("t2", 300, Side::Buy, "101", "1", OrderKind::Taker),
@@ -239,6 +247,7 @@ fn same_seed_is_byte_identical_and_seeds_move_fills_only_within_latency_bounds()
     let events = vec![
         snapshot(100, &[("99", "1")], &[("101", "50")]),
         snapshot(1_000, &[("99", "1")], &[("101", "50")]),
+        snapshot(9_900, &[("99", "1")], &[("101", "50")]),
     ];
     let orders: Vec<_> = (0..5)
         .map(|n| {
@@ -284,28 +293,18 @@ fn snapshot_gap_during_a_resting_order_is_reported_without_fills_inside_it() {
             snapshot(2_000, &[("100", "4")], &[("101", "3")]),
             sell(2_100, "100", "4"),
             sell(2_200, "100", "1"),
+            snapshot(9_900, &[("100", "4")], &[("101", "3")]),
         ],
         vec![order("m1", 150, Side::Buy, "100", "1", RESTING)],
     );
-    let gap = result
-        .ledger()
-        .events
-        .iter()
-        .find_map(|event| match event {
-            Event::Gap(gap) => Some(gap),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!((gap.start_ms, gap.end_ms), (1_100, 2_000));
-    assert_eq!(gap.reason, "snapshot interval exceeded");
+    assert_eq!(
+        gaps(&result)[1],
+        (1_100, 2_000, "snapshot interval exceeded")
+    );
     let fills = fills(&result);
     assert_eq!(fills.len(), 1);
     assert_eq!(fills[0].time.effective_ms, 2_200);
-    assert!(
-        fills
-            .iter()
-            .all(|fill| !(gap.start_ms..gap.end_ms).contains(&fill.time.effective_ms))
-    );
+    assert_no_fill_inside_gaps(&result);
 }
 
 #[test]
@@ -322,6 +321,7 @@ fn archived_gap_blocks_fills_until_the_next_snapshot() {
             sell(400, "100", "9"),
             snapshot(500, &[("100", "0.5")], &[("101", "3")]),
             sell(600, "100", "2"),
+            snapshot(9_900, &[("100", "0.5")], &[("101", "3")]),
         ],
         vec![order("m1", 150, Side::Buy, "100", "1", RESTING)],
     );
@@ -467,7 +467,7 @@ fn maker_trade_at_the_stale_boundary_is_inside_the_gap_and_does_not_fill() {
     );
     assert!(fills(&result).is_empty());
     assert_eq!(
-        gaps(&result)[0],
+        gaps(&result)[1],
         (1_100, 3_000, "snapshot interval exceeded")
     );
     assert_no_fill_inside_gaps(&result);
@@ -490,6 +490,7 @@ fn taker_arriving_at_the_stale_boundary_is_rejected() {
     let events = vec![
         snapshot(100, &[("100", "1")], &[("101", "3")]),
         snapshot(3_000, &[("100", "1")], &[("101", "3")]),
+        snapshot(9_900, &[("100", "1")], &[("101", "3")]),
     ];
     let run = |decision_ms| {
         check_conformance(&TickReplay, &spec(7), || {
@@ -538,7 +539,9 @@ fn stale_interval_before_an_archived_gap_is_reported() {
     assert_eq!(
         gaps(&resumed),
         vec![
-            (1_100, 4_000, "snapshot interval exceeded"),
+            (0, 100, "no snapshot received"),
+            (1_100, 3_000, "snapshot interval exceeded"),
+            (3_000, 4_000, "websocket reconnect"),
             (5_000, 10_000, "snapshot interval exceeded")
         ]
     );
@@ -549,6 +552,137 @@ fn stale_interval_before_an_archived_gap_is_reported() {
     );
     assert_eq!(
         gaps(&unresumed),
-        vec![(1_100, 10_000, "snapshot interval exceeded")]
+        vec![
+            (0, 100, "no snapshot received"),
+            (1_100, 3_000, "snapshot interval exceeded"),
+            (3_000, 10_000, "websocket reconnect")
+        ]
     );
+}
+
+#[test]
+fn leading_and_never_snapshotted_instruments_are_reported_as_gaps() {
+    let mut eth = order("t2", 300, Side::Buy, "101", "1", OrderKind::Taker);
+    eth.instrument = "ETH".into();
+    let result = replay(
+        7,
+        vec![
+            snapshot(100, &[("99", "1")], &[("101", "1")]),
+            snapshot(9_900, &[("99", "1")], &[("101", "1")]),
+        ],
+        vec![
+            order("t1", 50, Side::Buy, "101", "1", OrderKind::Taker),
+            eth,
+        ],
+    );
+    let ledger_gaps: Vec<_> = result
+        .ledger()
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Gap(gap) => Some((gap.instrument.as_str(), gap.start_ms, gap.end_ms)),
+            _ => None,
+        })
+        .collect();
+    assert!(ledger_gaps.contains(&("BTC", 0, 100)));
+    assert!(ledger_gaps.contains(&("ETH", 0, 10_000)));
+    assert!(fills(&result).is_empty());
+    let rejected = result
+        .ledger()
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(event, Event::Rejection(rejection) if rejection.reason == "book unavailable at arrival")
+        })
+        .count();
+    assert_eq!(rejected, 2);
+    assert_no_fill_inside_gaps(&result);
+}
+
+#[test]
+fn trade_through_the_limit_neither_fills_nor_advances_the_queue() {
+    let result = replay(
+        7,
+        vec![
+            snapshot(100, &[("100", "3")], &[("101", "3")]),
+            sell(300, "99", "50"),
+            sell(400, "100", "3"),
+            sell(500, "100", "1"),
+            snapshot(9_900, &[("100", "3")], &[("101", "3")]),
+        ],
+        vec![order("m1", 150, Side::Buy, "100", "1", RESTING)],
+    );
+    let fills = fills(&result);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].depth_id.as_deref(), Some("3:trade"));
+}
+
+#[test]
+fn censored_position_without_a_valid_book_at_the_end_is_rejected() {
+    let taker = || vec![order("t1", 200, Side::Buy, "101", "1", OrderKind::Taker)];
+    let book = snapshot(100, &[("99", "1")], &[("101", "1")]);
+    let archived = MarketEvent::Gap {
+        instrument: "BTC".into(),
+        received_ms: 9_950,
+        reason: "websocket reconnect".into(),
+    };
+    for events in [
+        vec![book.clone()],
+        vec![
+            book.clone(),
+            snapshot(9_900, &[("99", "1")], &[("101", "1")]),
+            archived,
+        ],
+    ] {
+        let result = run(&TickReplay, &spec(7), &feed(events), &pipeline(taker()));
+        assert!(matches!(
+            result,
+            Err(EngineError::Rejected(reason)) if reason == "censored position has no valid mark at replay end"
+        ));
+    }
+}
+
+struct EarlyFills;
+
+impl Engine for EarlyFills {
+    type Feed = ReplayFeed;
+    type Pipeline = Pipeline;
+
+    fn engine_id(&self) -> &'static str {
+        TICK_REPLAY_V1
+    }
+
+    fn min_fill_delay_ms(&self, pipeline: &Pipeline) -> Option<u64> {
+        Some(pipeline.latency.submit.max_ms + 1)
+    }
+
+    fn evaluate(
+        &self,
+        spec: &EngineSpec,
+        feed: &ReplayFeed,
+        pipeline: &Pipeline,
+    ) -> Result<RunLedger, EngineError> {
+        TickReplay.evaluate(spec, feed, pipeline)
+    }
+}
+
+#[test]
+fn fills_before_the_minimum_submit_latency_are_rejected() {
+    let events = vec![
+        snapshot(100, &[("99", "1")], &[("101", "1")]),
+        snapshot(9_900, &[("99", "1")], &[("101", "1")]),
+    ];
+    let orders = pipeline(vec![order(
+        "t1",
+        200,
+        Side::Buy,
+        "101",
+        "1",
+        OrderKind::Taker,
+    )]);
+    assert!(run(&TickReplay, &spec(7), &feed(events.clone()), &orders).is_ok());
+    assert!(matches!(
+        run(&EarlyFills, &spec(7), &feed(events), &orders),
+        Err(EngineError::Invalid("fill precedes the minimum latency"))
+    ));
 }
