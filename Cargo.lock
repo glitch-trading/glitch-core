@@ -676,6 +676,7 @@ dependencies = [
  "glitch-engine",
  "glitch-num",
  "glitch-polymarket",
+ "glitch-risk",
  "glitch-stats",
  "glitch-store",
  "glitch-web",
