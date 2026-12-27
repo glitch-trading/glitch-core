@@ -44,6 +44,13 @@ fn assert_halted<T>(result: Result<T, FillWatchError>, journal: &Journal, reason
     assert_eq!(journal.halt_reason().unwrap().as_deref(), Some(reason));
 }
 
+fn assert_jump_halted(result: Result<(), FillWatchError>, journal: &Journal, reason: &str) {
+    let error = result.unwrap_err();
+    assert!(matches!(error, FillWatchError::ClockJump));
+    assert!(!error.to_string().contains("disagree"));
+    assert_eq!(journal.halt_reason().unwrap().as_deref(), Some(reason));
+}
+
 fn fills(items: &[String]) -> Vec<Fill> {
     parse_fills(format!("[{}]", items.join(",")).as_bytes()).unwrap()
 }
@@ -493,7 +500,17 @@ fn negative_start_is_rejected() {
         FillWatch::open(&journal, START_MS, GRACE_MS, -1),
         Err(FillWatchError::InvalidWindow)
     ));
-    assert!(FillWatch::open(&journal, 0, 0, 0).is_ok());
+    assert!(FillWatch::open(&journal, 0, 0, 1).is_ok());
+}
+
+#[test]
+fn a_zero_jump_bound_is_rejected() {
+    let dir = tempdir().unwrap();
+    let journal = journal(&dir);
+    assert!(matches!(
+        FillWatch::open(&journal, START_MS, GRACE_MS, 0),
+        Err(FillWatchError::InvalidWindow)
+    ));
 }
 
 #[test]
@@ -618,7 +635,7 @@ fn a_venue_time_past_the_allowed_skew_halts_instead_of_skipping_later_fills() {
     let dir = tempdir().unwrap();
     let mut journal = journal(&dir);
     let mut watch = self::watch(&journal);
-    assert_halted(
+    assert_jump_halted(
         watch.check_snapshot(&mut journal, &[], at(LATER_MS * 1_000)),
         &journal,
         "venue time jumped past the allowed skew",
@@ -654,7 +671,7 @@ fn the_jump_bound_is_measured_from_the_persisted_watermark() {
         journal.fill_watermark().unwrap(),
         Some(LATER_MS + MAX_JUMP_MS)
     );
-    assert_halted(
+    assert_jump_halted(
         watch.check_snapshot(&mut journal, &[], at(limit + MAX_JUMP_MS + 1)),
         &journal,
         "venue time jumped past the allowed skew",
@@ -662,5 +679,126 @@ fn the_jump_bound_is_measured_from_the_persisted_watermark() {
     assert_eq!(
         journal.fill_watermark().unwrap(),
         Some(LATER_MS + MAX_JUMP_MS)
+    );
+}
+
+#[test]
+fn a_microsecond_start_halts_at_the_first_check() {
+    let dir = tempdir().unwrap();
+    let mut journal = journal(&dir);
+    let start_us = LATER_MS * 1_000;
+    let mut watch = FillWatch::open(&journal, start_us, GRACE_MS, MAX_JUMP_MS).unwrap();
+    assert_jump_halted(
+        watch.check_snapshot(&mut journal, &[], at(LATER_MS)),
+        &journal,
+        "fill watermark is ahead of venue time past the allowed skew",
+    );
+    assert_eq!(journal.fill_watermark().unwrap(), None);
+    assert!(matches!(
+        watch.record(&mut journal, one(fill(1, "0.01", 20_000))),
+        Err(FillWatchError::Journal(Error::Halted))
+    ));
+    assert_eq!(watch.unverified_replays(), 0);
+}
+
+#[test]
+fn a_venue_ms_start_within_the_bound_of_venue_time_keeps_running() {
+    let start = LATER_MS + MAX_JUMP_MS;
+    let (dir, past_dir) = (tempdir().unwrap(), tempdir().unwrap());
+    let mut past = journal(&past_dir);
+    let mut journal = journal(&dir);
+    let mut watch = FillWatch::open(&journal, start, GRACE_MS, MAX_JUMP_MS).unwrap();
+    watch
+        .check_snapshot(&mut journal, &[], at(LATER_MS))
+        .unwrap();
+    assert_eq!(journal.halt_reason().unwrap(), None);
+    assert_eq!(watch.since_ms(), start);
+    let mut watch = FillWatch::open(&past, start + 1, GRACE_MS, MAX_JUMP_MS).unwrap();
+    assert_jump_halted(
+        watch.check_snapshot(&mut past, &[], at(LATER_MS)),
+        &past,
+        "fill watermark is ahead of venue time past the allowed skew",
+    );
+}
+
+#[test]
+fn a_start_at_venue_time_runs_when_the_grace_exceeds_the_jump_bound() {
+    let dir = tempdir().unwrap();
+    let mut journal = journal(&dir);
+    let start = 1_766_000_000_000;
+    let mut watch = FillWatch::open(&journal, start, 5_000, 1_000).unwrap();
+    watch.check_snapshot(&mut journal, &[], at(start)).unwrap();
+    assert_eq!(journal.halt_reason().unwrap(), None);
+    assert_eq!(watch.since_ms(), start);
+}
+
+#[test]
+fn a_zero_start_halts_at_the_first_real_venue_time() {
+    let dir = tempdir().unwrap();
+    let mut journal = journal(&dir);
+    let mut watch = FillWatch::open(&journal, 0, GRACE_MS, MAX_JUMP_MS).unwrap();
+    assert_jump_halted(
+        watch.check_snapshot(&mut journal, &[], at(1_766_000_000_000)),
+        &journal,
+        "venue time jumped past the allowed skew",
+    );
+}
+
+#[test]
+fn an_outage_past_the_bound_recovers_only_by_reopening_with_a_larger_bound() {
+    let dir = tempdir().unwrap();
+    let mut journal = journal(&dir);
+    journal.advance_fill_watermark(LATER_MS).unwrap();
+    let outage_end = LATER_MS + 2 * MAX_JUMP_MS;
+    let downtime = fills(&[fill(1, "0.01", LATER_MS + MAX_JUMP_MS)]);
+    let mut watch = FillWatch::open(&journal, START_MS, GRACE_MS, MAX_JUMP_MS).unwrap();
+    assert_jump_halted(
+        watch.check_snapshot(&mut journal, &downtime, at(outage_end)),
+        &journal,
+        "venue time jumped past the allowed skew",
+    );
+    let reason = journal.halt_reason().unwrap().unwrap();
+    journal
+        .confirm_halt_release(&reason, "operator reviewed the outage")
+        .unwrap()
+        .release_halt()
+        .unwrap();
+    assert_jump_halted(
+        watch.check_snapshot(&mut journal, &downtime, at(outage_end)),
+        &journal,
+        "venue time jumped past the allowed skew",
+    );
+    let reason = journal.halt_reason().unwrap().unwrap();
+    journal
+        .confirm_halt_release(&reason, "operator reviewed the outage")
+        .unwrap()
+        .release_halt()
+        .unwrap();
+    let wider = 3 * MAX_JUMP_MS;
+    let mut watch = FillWatch::open(&journal, START_MS, GRACE_MS, wider).unwrap();
+    assert_halted(
+        watch.check_snapshot(&mut journal, &downtime, at(outage_end)),
+        &journal,
+        "venue fill is missing from the account stream",
+    );
+    let reason = journal.halt_reason().unwrap().unwrap();
+    journal
+        .confirm_halt_release(&reason, "operator reviewed the outage")
+        .unwrap()
+        .release_halt()
+        .unwrap();
+    let mut watch = FillWatch::open(&journal, START_MS, GRACE_MS, wider).unwrap();
+    for replayed in downtime.clone() {
+        assert_eq!(
+            watch.record(&mut journal, replayed).unwrap(),
+            Recorded::Pending
+        );
+    }
+    watch
+        .check_snapshot(&mut journal, &downtime, at(outage_end))
+        .unwrap();
+    assert_eq!(
+        journal.fill_watermark().unwrap(),
+        Some(outage_end - GRACE_MS)
     );
 }
