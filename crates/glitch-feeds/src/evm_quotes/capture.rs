@@ -1,6 +1,11 @@
 use std::{collections::HashSet, path::Path};
 
-use super::{Failure, Read, RpcResult, Value, json, quantity, read, read_config, rpc::Transport};
+use super::{
+    Failure, Read, RpcResult, Value, json,
+    pools::{Head, chain_id, header},
+    quantity, read, read_config,
+    rpc::Transport,
+};
 use crate::markets::replay::{CONTRACT, Replay, SECOND_CONTRACT};
 
 const MAX_BLOCKS: u64 = 16;
@@ -32,38 +37,7 @@ pub(crate) fn capture_amm(
     Ok(value)
 }
 
-#[derive(PartialEq, Eq)]
-struct Block {
-    number: u64,
-    hash: String,
-    parent: String,
-    time: u64,
-}
-
-impl Block {
-    fn read(number: u64, rpc: &mut impl FnMut(Value) -> RpcResult<Value>) -> RpcResult<Self> {
-        let header = read(rpc, Read::Block, json!([format!("0x{number:x}"), false]))?;
-        if quantity(header.get("number"))? != number {
-            return Err(Failure::InvalidResponse);
-        }
-        let hash = |field: &str| {
-            header
-                .get(field)
-                .and_then(Value::as_str)
-                .filter(|value| super::swaps::valid_hash(value))
-                .map(str::to_ascii_lowercase)
-                .ok_or(Failure::InvalidResponse)
-        };
-        Ok(Self {
-            number,
-            hash: hash("hash")?,
-            parent: hash("parentHash")?,
-            time: quantity(header.get("timestamp"))?
-                .checked_mul(1000)
-                .ok_or(Failure::InvalidResponse)?,
-        })
-    }
-
+impl Head {
     fn pool(
         &self,
         contract: &str,
@@ -126,7 +100,7 @@ impl Block {
             .collect::<RpcResult<Vec<_>>>()?;
         Ok(json!({
             "block_number": self.number, "block_hash": self.hash, "parent_hash": self.parent,
-            "block_timestamp_ms": self.time, "get_reserves_result": reserves, "swap_logs": swaps
+            "block_timestamp_ms": self.time_ms, "get_reserves_result": reserves, "swap_logs": swaps
         }))
     }
 }
@@ -143,17 +117,17 @@ fn observe(
     let last = first
         .checked_add(count - 1)
         .ok_or(Failure::InvalidConfiguration)?;
-    if quantity(Some(&read(rpc, Read::ChainId, json!([]))?))? != 1 {
+    if chain_id(rpc)? != 1 {
         return Err(Failure::InvalidResponse);
     }
-    let mut previous: Option<Block> = None;
+    let mut previous: Option<Head> = None;
     let mut primary = Vec::new();
     let mut other = Vec::new();
     for height in first..=last {
-        let block = Block::read(height, rpc)?;
+        let block = header(rpc, height)?;
         if previous
             .as_ref()
-            .is_some_and(|parent| block.parent != parent.hash || block.time <= parent.time)
+            .is_some_and(|parent| block.parent != parent.hash || block.time_ms <= parent.time_ms)
         {
             return Err(Failure::InvalidResponse);
         }
@@ -163,7 +137,7 @@ fn observe(
         }
         previous = Some(block);
     }
-    if previous.as_ref() != Some(&Block::read(last, rpc)?) {
+    if previous.as_ref() != Some(&header(rpc, last)?) {
         return Err(Failure::InvalidResponse);
     }
     Ok(if secondary {
@@ -291,5 +265,38 @@ mod tests {
             Err(Failure::RateLimited)
         );
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn snapshots_bind_lowercase_hashes_and_millisecond_timestamps() -> crate::Result<()> {
+        let value = observe(21, 1, false, &mut |request| {
+            let mut reply = fixture(&request)?;
+            if request["method"] == "eth_getBlockByNumber" {
+                reply["result"]["hash"] = json!(format!("0x{:064X}", 0xab));
+            }
+            Ok(reply)
+        })
+        .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            value["snapshots"][0]["block_hash"],
+            format!("0x{:064x}", 0xab)
+        );
+        assert_eq!(value["snapshots"][0]["block_timestamp_ms"], START + 12_000);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_advancing_and_overflowing_timestamps() {
+        for timestamp in [START / 1000, u64::MAX.cast_signed()] {
+            let result = observe(20, 2, false, &mut |request| {
+                let mut reply = fixture(&request)?;
+                if request["method"] == "eth_getBlockByNumber" && request["params"][0] == "0x15" {
+                    reply["result"]["timestamp"] =
+                        json!(format!("0x{:x}", timestamp.cast_unsigned()));
+                }
+                Ok(reply)
+            });
+            assert_eq!(result, Err(Failure::InvalidResponse), "{timestamp}");
+        }
     }
 }
