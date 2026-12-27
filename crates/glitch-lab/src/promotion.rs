@@ -7,7 +7,9 @@ use std::{
 
 use glitch_canon::{Strict, sha256_hex};
 use glitch_num::Dec;
-use glitch_risk::leverage::{LeverageError, LeverageLimits};
+use glitch_risk::leverage::{
+    AcceptedLeverage, InstrumentMargin, LeverageError, LeverageLimits, LeverageSetting,
+};
 use glitch_store::{ArtifactStore, Registry, Table};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,6 +49,14 @@ pub enum Error {
     },
     #[error("instrument {0} has no venue maximum leverage in the limits file")]
     UnknownInstrument(String),
+    #[error(
+        "instrument {instrument} venue maximum leverage is {venue} but the limits file says {limits}"
+    )]
+    VenueMaxMismatch {
+        instrument: String,
+        limits: u32,
+        venue: u32,
+    },
     #[error("study {0} has no stored PASS gate verdict")]
     NotPassed(String),
     #[error("study {declaration} passed the gate for a different strategy than sha256 {strategy}")]
@@ -98,8 +108,32 @@ pub struct LeverageBounds {
 
 #[derive(Clone, Debug)]
 pub struct LiveLeverage {
-    pub limits: LeverageLimits,
+    limits: LeverageLimits,
+    venue_max_leverage: BTreeMap<String, u32>,
     pub liquidation_drift_tolerance: Dec,
+}
+
+impl LiveLeverage {
+    // keep: The limits file and venue metadata must agree on the venue maximum.
+    pub fn accept_target(
+        &self,
+        target: LeverageSetting,
+        instrument: &InstrumentMargin,
+    ) -> Result<AcceptedLeverage, Error> {
+        let name = instrument.instrument();
+        let limits = *self
+            .venue_max_leverage
+            .get(name)
+            .ok_or_else(|| Error::UnknownInstrument(name.to_owned()))?;
+        if limits != instrument.max_leverage() {
+            return Err(Error::VenueMaxMismatch {
+                instrument: name.to_owned(),
+                limits,
+                venue: instrument.max_leverage(),
+            });
+        }
+        Ok(self.limits.accept_target(target, instrument)?)
+    }
 }
 
 impl Bounds {
@@ -110,7 +144,7 @@ impl Bounds {
             return Err(Error::Invalid("venue maximum leverage must be positive"));
         }
         if let Some(leverage) = &bounds.leverage {
-            leverage.build()?;
+            leverage.build(&bounds.venue_max_leverage)?;
         }
         Ok(bounds)
     }
@@ -119,7 +153,7 @@ impl Bounds {
         self.leverage
             .as_ref()
             .ok_or(Error::MissingLeverage)?
-            .build()
+            .build(&self.venue_max_leverage)
     }
 
     fn check(&self, promotion: &Promotion) -> Result<(), Error> {
@@ -156,7 +190,7 @@ impl Bounds {
 }
 
 impl LeverageBounds {
-    fn build(&self) -> Result<LiveLeverage, Error> {
+    fn build(&self, venue_max_leverage: &BTreeMap<String, u32>) -> Result<LiveLeverage, Error> {
         let parse = |text: &str| {
             Dec::parse(text).map_err(|_| Error::Invalid("leverage limits must be decimals"))
         };
@@ -173,6 +207,7 @@ impl LeverageBounds {
         }
         Ok(LiveLeverage {
             limits,
+            venue_max_leverage: venue_max_leverage.clone(),
             liquidation_drift_tolerance: tolerance,
         })
     }
