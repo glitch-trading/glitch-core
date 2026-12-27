@@ -13,7 +13,7 @@ max_position_notional_usd = "1000"
 max_daily_loss_usd = "100"
 
 [venue_max_leverage]
-BTC = 40
+BTC = "40"
 "#;
 
 const LEVERAGE: &str = r#"
