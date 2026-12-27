@@ -279,7 +279,8 @@ impl FillWatch {
         if venue_cutoff.saturating_sub(self.since_ms) > self.max_jump_ms {
             return jump_halt(journal, "venue time jumped past the allowed skew");
         }
-        if self.since_ms.saturating_sub(venue_cutoff) > self.max_jump_ms {
+        // keep: Measure from venue time, not the grace cutoff, so a correct start with grace above the bound runs.
+        if self.since_ms.saturating_sub(now.0) > self.max_jump_ms {
             return jump_halt(
                 journal,
                 "fill watermark is ahead of venue time past the allowed skew",

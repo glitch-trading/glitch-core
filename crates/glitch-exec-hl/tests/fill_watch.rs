@@ -703,13 +703,31 @@ fn a_microsecond_start_halts_at_the_first_check() {
 
 #[test]
 fn a_venue_ms_start_within_the_bound_of_venue_time_keeps_running() {
-    let dir = tempdir().unwrap();
-    let mut journal = journal(&dir);
     let start = LATER_MS + MAX_JUMP_MS;
+    let (dir, past_dir) = (tempdir().unwrap(), tempdir().unwrap());
+    let mut past = journal(&past_dir);
+    let mut journal = journal(&dir);
     let mut watch = FillWatch::open(&journal, start, GRACE_MS, MAX_JUMP_MS).unwrap();
     watch
-        .check_snapshot(&mut journal, &[], at(LATER_MS + GRACE_MS))
+        .check_snapshot(&mut journal, &[], at(LATER_MS))
         .unwrap();
+    assert_eq!(journal.halt_reason().unwrap(), None);
+    assert_eq!(watch.since_ms(), start);
+    let mut watch = FillWatch::open(&past, start + 1, GRACE_MS, MAX_JUMP_MS).unwrap();
+    assert_jump_halted(
+        watch.check_snapshot(&mut past, &[], at(LATER_MS)),
+        &past,
+        "fill watermark is ahead of venue time past the allowed skew",
+    );
+}
+
+#[test]
+fn a_start_at_venue_time_runs_when_the_grace_exceeds_the_jump_bound() {
+    let dir = tempdir().unwrap();
+    let mut journal = journal(&dir);
+    let start = 1_766_000_000_000;
+    let mut watch = FillWatch::open(&journal, start, 5_000, 1_000).unwrap();
+    watch.check_snapshot(&mut journal, &[], at(start)).unwrap();
     assert_eq!(journal.halt_reason().unwrap(), None);
     assert_eq!(watch.since_ms(), start);
 }
@@ -771,7 +789,10 @@ fn an_outage_past_the_bound_recovers_only_by_reopening_with_a_larger_bound() {
         .unwrap();
     let mut watch = FillWatch::open(&journal, START_MS, GRACE_MS, wider).unwrap();
     for replayed in downtime.clone() {
-        watch.record(&mut journal, replayed).unwrap();
+        assert_eq!(
+            watch.record(&mut journal, replayed).unwrap(),
+            Recorded::Pending
+        );
     }
     watch
         .check_snapshot(&mut journal, &downtime, at(outage_end))
