@@ -262,19 +262,23 @@ fn unresolved_index_is_backfilled_for_a_journal_without_it() -> Result<(), Error
     Ok(())
 }
 
-#[test]
-fn changed_unresolved_trigger_is_replaced_and_index_rebuilt_on_open() -> Result<(), Error> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("orders.db");
-    let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
-    journal_with_pending_order(&path, &binding)?;
-    Connection::open(&path)?.execute_batch(
-        "DROP TRIGGER unresolved_intent_event;
-         CREATE TRIGGER unresolved_intent_event AFTER INSERT ON events BEGIN SELECT 1; END;
-         DELETE FROM unresolved_orders WHERE kind = 'intent';",
-    )?;
+fn unresolved_schema(path: &Path) -> Result<Option<String>, Error> {
+    Ok(Connection::open(path)?.query_row(UNRESOLVED_SCHEMA, [], |r| r.get(0))?)
+}
 
-    let mut journal = Journal::open(&path, &binding)?;
+fn fresh_unresolved_schema() -> Result<Option<String>, Error> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fresh.db");
+    drop(Journal::open(
+        &path,
+        &Binding::new(Market::Hyperliquid, "testnet", "account")?,
+    )?);
+    unresolved_schema(&path)
+}
+
+fn assert_upgraded_index_tracks_orders(path: &Path, binding: &Binding) -> Result<(), Error> {
+    let mut journal = Journal::open(path, binding)?;
+    assert_eq!(unresolved_schema(path)?, fresh_unresolved_schema()?);
     assert_eq!(journal.unresolved()?, ["pending-1"]);
     journal.mark("pending-1", Outcome::Rejected)?;
     assert!(journal.unresolved()?.is_empty());
@@ -282,8 +286,93 @@ fn changed_unresolved_trigger_is_replaced_and_index_rebuilt_on_open() -> Result<
     let _permit = journal.record_intent(&next)?;
     assert_eq!(journal.unresolved()?, ["next-1"]);
     drop(journal);
-    let reopened = Journal::open(&path, &binding)?;
+    let reopened = Journal::open(path, binding)?;
     assert_eq!(reopened.unresolved()?, ["next-1"]);
+    Ok(())
+}
+
+fn replace_unresolved_index(path: &Path, schema: &str, rows: &str) -> Result<(), Error> {
+    Connection::open(path)?.execute_batch(&format!(
+        "DROP TRIGGER unresolved_intent_event;
+         DROP TRIGGER unresolved_position_attempt;
+         DROP TRIGGER unresolved_position_event;
+         DROP TABLE unresolved_orders;
+         {schema}
+         INSERT INTO unresolved_orders (kind, client_id) VALUES {rows};"
+    ))?;
+    Ok(())
+}
+
+#[test]
+fn changed_unresolved_trigger_is_replaced_on_open() -> Result<(), Error> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("orders.db");
+    let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
+    journal_with_pending_order(&path, &binding)?;
+    Connection::open(&path)?.execute_batch(
+        "DROP TRIGGER unresolved_intent_event;
+         CREATE TRIGGER unresolved_intent_event AFTER INSERT ON events BEGIN SELECT 1; END;",
+    )?;
+    assert_upgraded_index_tracks_orders(&path, &binding)
+}
+
+#[test]
+fn changed_unresolved_table_is_replaced_on_open() -> Result<(), Error> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("orders.db");
+    let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
+    journal_with_pending_order(&path, &binding)?;
+    let older_table = "CREATE TABLE unresolved_orders (
+        kind TEXT NOT NULL, client_id TEXT NOT NULL, note TEXT,
+        PRIMARY KEY (kind, client_id)) STRICT;";
+    replace_unresolved_index(&path, older_table, "('intent', 'pending-1')")?;
+    assert_ne!(unresolved_schema(&path)?, fresh_unresolved_schema()?);
+    assert_upgraded_index_tracks_orders(&path, &binding)
+}
+
+const BEFORE_TRIGGER_REPLACEMENT: &str =
+    include_str!("testdata/unresolved_before_trigger_replacement.sql");
+
+#[test]
+fn journal_from_before_trigger_replacement_upgrades_on_open() -> Result<(), Error> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("orders.db");
+    let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
+    journal_with_pending_order(&path, &binding)?;
+    replace_unresolved_index(&path, BEFORE_TRIGGER_REPLACEMENT, "('intent', 'pending-1')")?;
+    assert_upgraded_index_tracks_orders(&path, &binding)
+}
+
+#[test]
+fn wrong_index_found_during_upgrade_is_refused() -> Result<(), Error> {
+    let changed_trigger = "CREATE TABLE unresolved_orders (
+            kind TEXT NOT NULL CHECK (kind IN ('intent', 'position')),
+            client_id TEXT NOT NULL,
+            PRIMARY KEY (kind, client_id)
+        ) STRICT;
+        CREATE TRIGGER unresolved_intent_event AFTER INSERT ON events BEGIN SELECT 1; END;";
+    let changed_table = "CREATE TABLE unresolved_orders (
+        kind TEXT NOT NULL, client_id TEXT NOT NULL, note TEXT,
+        PRIMARY KEY (kind, client_id)) STRICT;";
+    for schema in [BEFORE_TRIGGER_REPLACEMENT, changed_trigger, changed_table] {
+        for rows in ["('intent', 'resolved-1')", "('position', 'pending-1')"] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("orders.db");
+            let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
+            journal_with_pending_order(&path, &binding)?;
+            replace_unresolved_index(&path, schema, rows)?;
+            let before = unresolved_schema(&path)?;
+            assert!(
+                matches!(Journal::open(&path, &binding), Err(Error::Format)),
+                "{rows} under {schema} was accepted"
+            );
+            assert_eq!(
+                unresolved_schema(&path)?,
+                before,
+                "refused open changed the schema"
+            );
+        }
+    }
     Ok(())
 }
 

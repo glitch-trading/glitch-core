@@ -1,12 +1,8 @@
-CREATE TABLE IF NOT EXISTS unresolved_orders (
+CREATE TABLE unresolved_orders (
     kind TEXT NOT NULL CHECK (kind IN ('intent', 'position')),
     client_id TEXT NOT NULL,
     PRIMARY KEY (kind, client_id)
 ) STRICT;
-
-DROP TRIGGER IF EXISTS unresolved_intent_event;
-DROP TRIGGER IF EXISTS unresolved_position_attempt;
-DROP TRIGGER IF EXISTS unresolved_position_event;
 
 CREATE TRIGGER unresolved_intent_event AFTER INSERT ON events BEGIN
     DELETE FROM unresolved_orders WHERE kind = 'intent' AND client_id = NEW.client_id;
