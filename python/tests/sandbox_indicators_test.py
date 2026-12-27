@@ -96,7 +96,12 @@ def test_sandbox_rejections_match_the_rust_binding() -> None:
         lambda m: m.RollingZScore(1),
         lambda m: m.RollingZScore(1_000_001),
         lambda m: m.RollingZScore(10**18),
+        lambda m: m.RollingZScore(2**64),
         lambda m: m.SessionVwap(0),
+        lambda m: m.SessionVwap(2**63),
+        lambda m: m.Ema(1, seed="first").update(2**63, Decimal(1)),
+        lambda m: m.Ema(1, seed="first").update(-(2**63) - 1, Decimal(1)),
+        lambda m: m.Atr(1).update(2**64, *[Decimal(1)] * 3),
         lambda m: m.Ema(1, seed="first").update(1, 1.5),
         lambda m: m.Ema(1, seed="first").update(1, Decimal("NaN")),
         lambda m: m.Ema(1, seed="first").update(1.0, Decimal(1)),
@@ -116,7 +121,7 @@ def test_sandbox_rejections_match_the_rust_binding() -> None:
         ),
     ]
     for index, case in enumerate(cases):
-        with pytest.raises(ValueError) as native:
+        with pytest.raises(rust.IndicatorError) as native:
             case(rust)
         with pytest.raises(sandbox.IndicatorError) as ported:
             case(sandbox)
@@ -247,7 +252,7 @@ HOSTILE: list[Callable[[Any], Any]] = [
 
 @pytest.mark.parametrize("index", range(len(HOSTILE)))
 def test_overflow_is_an_indicator_error_like_rust(index: int) -> None:
-    with pytest.raises(ValueError) as native:
+    with pytest.raises(rust.IndicatorError) as native:
         HOSTILE[index](rust)
     with pytest.raises(sandbox.IndicatorError) as ported:
         HOSTILE[index](sandbox)
