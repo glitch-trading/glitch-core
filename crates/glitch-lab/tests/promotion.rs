@@ -55,9 +55,9 @@ max_position_notional_usd = "1000"
 max_daily_loss_usd = "100"
 
 [venue_max_leverage]
-BTC = 40
-ETH = 25
-SOL = 2
+BTC = "40"
+ETH = "25"
+SOL = "2"
 "#;
 
 fn bounds() -> Bounds {
@@ -591,13 +591,64 @@ fn promotion_above_venue_or_operator_bounds_is_rejected() {
 #[test]
 fn limits_file_rejects_unknown_fields_and_invalid_bounds() {
     for text in [
-        LIMITS.replace("SOL = 2", "SOL = 0"),
+        LIMITS.replace("SOL = \"2\"", "SOL = 2"),
+        LIMITS.replace("SOL = \"2\"", "SOL = 2.5"),
+        LIMITS.replace("SOL = \"2\"", "SOL = \"two\""),
         LIMITS.replace("max_leverage = \"10\"", "max_leverage = \"-1\""),
         LIMITS.replace("[venue_max_leverage]", "extra = 1\n[venue_max_leverage]"),
         LIMITS.replace("max_daily_loss_usd = \"100\"\n", ""),
     ] {
         assert!(Bounds::parse(&text).is_err(), "{text}");
     }
+}
+
+#[test]
+fn limits_file_rejects_a_zero_venue_maximum() {
+    let text = LIMITS.replace("SOL = \"2\"", "SOL = \"0\"");
+    assert!(matches!(
+        Bounds::parse(&text),
+        Err(Error::Invalid(
+            "venue maximum leverage must be a positive decimal"
+        ))
+    ));
+}
+
+#[test]
+fn limits_file_rejects_a_negative_venue_maximum() {
+    let text = LIMITS.replace("SOL = \"2\"", "SOL = \"-12.5\"");
+    assert!(matches!(
+        Bounds::parse(&text),
+        Err(Error::Invalid(
+            "venue maximum leverage must be a positive decimal"
+        ))
+    ));
+}
+
+#[test]
+fn fractional_venue_maximum_round_trips_and_bounds_a_promotion() {
+    let text = LIMITS
+        .replace("ETH = \"25\"", "ETH = \"12.5\"")
+        .replace("max_leverage = \"10\"", "max_leverage = \"20\"");
+    let bounds = Bounds::parse(&text).unwrap();
+    assert_eq!(bounds.venue_max_leverage["ETH"], "12.5");
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open_rw(&dir.path().join("registry.sqlite3")).unwrap();
+    gated(&registry, STUDY, "PASS");
+
+    let mut above = request(SOURCE);
+    above.limits.max_leverage = "12.51".into();
+    let error = promotion::promote(&mut registry, 10, above, &bounds).unwrap_err();
+    assert!(matches!(
+        &error,
+        Error::AboveBound { limit: "max_leverage", value, bound, maximum }
+            if value == "12.51" && bound == "ETH venue" && maximum == "12.5"
+    ));
+    assert!(registry.records(Table::Artifacts).unwrap().is_empty());
+
+    let mut at_bound = request(SOURCE);
+    at_bound.limits.max_leverage = "12.5".into();
+    let promotion = promotion::promote(&mut registry, 10, at_bound, &bounds).unwrap();
+    assert_eq!(promotion.limits.max_leverage, "12.5");
 }
 
 #[test]

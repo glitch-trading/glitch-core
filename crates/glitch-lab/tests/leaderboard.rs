@@ -222,7 +222,7 @@ fn request(study: &StudyDeclaration, approved_by: &str) -> Request {
 
 fn bounds() -> Bounds {
     Bounds::parse(
-        "[operator]\nmax_leverage = \"10\"\nmax_position_notional_usd = \"1000\"\nmax_daily_loss_usd = \"100\"\n\n[venue_max_leverage]\nBTC = 40\n",
+        "[operator]\nmax_leverage = \"10\"\nmax_position_notional_usd = \"1000\"\nmax_daily_loss_usd = \"100\"\n\n[venue_max_leverage]\nBTC = \"40\"\n",
     )
     .unwrap()
 }

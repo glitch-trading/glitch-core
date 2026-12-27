@@ -465,6 +465,11 @@ fn user_leverage_rejects_another_account_coin_or_unknown_field() {
     extra["spare"] = json!(1);
     let mut one_sided = active("ETH", json!({"type":"cross","value":20}));
     one_sided["maxTradeSzs"] = json!(["10"]);
+    let with = |field: &str, value: Value| {
+        let mut row = active("ETH", json!({"type":"cross","value":20}));
+        row[field] = value;
+        row
+    };
     let cases = [
         (
             other_user,
@@ -479,6 +484,19 @@ fn user_leverage_rejects_another_account_coin_or_unknown_field() {
             "Malformed account fields; required: availableToTrade coin leverage markPx maxTradeSzs user; optional: ",
         ),
         (one_sided, "maxTradeSzs must hold a buy and a sell amount"),
+        (with("markPx", json!("abc")), "markPx must be finite"),
+        (
+            with("markPx", json!("0")),
+            "markPx must be finite, bounded and positive where required",
+        ),
+        (
+            with("availableToTrade", json!(["500", "-1"])),
+            "availableToTrade must be nonnegative",
+        ),
+        (
+            with("maxTradeSzs", json!(["-0.1", "10"])),
+            "maxTradeSzs must be nonnegative",
+        ),
         (
             active("ETH", json!({"type":"cross","value":0})),
             "Malformed leverage",
@@ -507,6 +525,55 @@ fn user_leverage_rejects_a_disagreeing_position_row() {
         read_leverage(&mut transport, Venue::Default, "ETH"),
         Err("Position leverage disagrees with user leverage".to_owned())
     );
+}
+
+#[test]
+fn user_leverage_rejects_a_disagreeing_prefixed_position_row() {
+    let mut position = isolated_long(20);
+    position["assetPositions"][0]["position"]["coin"] = json!("xyz:TSLA");
+    let mut transport = replay_leverage(
+        position.clone(),
+        active(
+            "xyz:TSLA",
+            json!({"type":"isolated","value":10,"rawUsd":"-95"}),
+        ),
+        position,
+        "xyz:TSLA",
+        "xyz",
+    );
+    assert_eq!(
+        read_leverage(&mut transport, Venue::Xyz, "xyz:TSLA"),
+        Err("Position leverage disagrees with user leverage".to_owned())
+    );
+}
+
+#[test]
+fn user_leverage_rejects_exchange_time_skewed_from_either_local_sample() {
+    // keep: Each case passes one clock check and fails the other, so each guard is pinned alone.
+    let cases = [
+        (
+            [clock(-2_000_001, 0), clock(998_999, 2_999_000)],
+            "Initial exchange timestamp stale or reversed",
+        ),
+        (
+            [clock(0, 0), clock(2_000_001, 2_000_001)],
+            "Exchange clock differs by more than 2 seconds",
+        ),
+    ];
+    for (samples, message) in cases {
+        let flat = state("100", "0");
+        let mut transport = replay_leverage(
+            flat.clone(),
+            active("ETH", json!({"type":"cross","value":20})),
+            flat,
+            "ETH",
+            "",
+        );
+        let mut clocks = VecDeque::from(samples);
+        let result = AccountReader::new(&mut transport, || clocks.pop_front().unwrap())
+            .user_leverage(&binding(), Venue::Default, "ETH");
+        assert_eq!(result.unwrap_err().to_string(), message);
+    }
 }
 
 #[test]

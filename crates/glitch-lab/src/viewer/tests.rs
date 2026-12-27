@@ -775,7 +775,7 @@ fn funnel_derives_live_eligibility_from_the_promotion_record() {
     let mut registry = Registry::open_rw(&db).unwrap();
     let bounds = crate::promotion::Bounds::parse(
         "[operator]\nmax_leverage = \"2\"\nmax_position_notional_usd = \"500\"\n\
-         max_daily_loss_usd = \"50\"\n[venue_max_leverage]\nBTC = 40\n",
+         max_daily_loss_usd = \"50\"\n[venue_max_leverage]\nBTC = \"40\"\n",
     )
     .unwrap();
     let record =
