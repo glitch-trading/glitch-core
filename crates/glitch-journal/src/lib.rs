@@ -242,6 +242,12 @@ pub enum Error {
     Binding,
     #[error("unrecognized journal format")]
     Format,
+    #[error(
+        "unresolved-order index disagrees with order history under the rules it was saved with; \
+         do not trade from this journal: reconcile open orders with the venue and restore the \
+         journal from a backup"
+    )]
+    UnresolvedIndex,
     #[error("client ID is already recorded")]
     Duplicate,
     #[error("client ID is absent from the journal")]
@@ -393,7 +399,7 @@ impl Journal {
         tx.execute_batch(include_str!("compound.sql"))?;
         tx.execute_batch(include_str!("fill_watermark.sql"))?;
         tx.execute_batch(include_str!("intent_log.sql"))?;
-        open_unresolved_index(&tx)?;
+        open_unresolved_index(&tx, UNRESOLVED_RULES)?;
         if binding.tracks_cumulative_fills() && version < 2 {
             tx.execute_batch(
                 "ALTER TABLE events ADD COLUMN cumulative_fill TEXT;
@@ -856,7 +862,18 @@ fn refuse_bound_log(db: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
-const SCAN_UNRESOLVED: &str = "SELECT 'intent', client_id FROM intents AS intent WHERE (
+struct UnresolvedRules {
+    scan: &'static str,
+    schema: &'static str,
+}
+
+// keep: append-only; a saved version N index is checked against entry N - 1 before a rebuild.
+const UNRESOLVED_RULES: &[UnresolvedRules] = &[UnresolvedRules {
+    scan: SCAN_UNRESOLVED_V1,
+    schema: include_str!("unresolved.sql"),
+}];
+
+const SCAN_UNRESOLVED_V1: &str = "SELECT 'intent', client_id FROM intents AS intent WHERE (
         SELECT state FROM events WHERE client_id = intent.client_id ORDER BY seq DESC LIMIT 1
     ) IN ('pending', 'accepted', 'unknown', 'open')
     UNION SELECT 'position', client FROM position_attempts AS a
@@ -871,7 +888,18 @@ const UNRESOLVED_SCHEMA: &str = "SELECT group_concat(name || char(0) || sql, cha
         'unresolved_intent_event', 'unresolved_position_attempt', 'unresolved_position_event')
     ORDER BY name)";
 
-fn open_unresolved_index(db: &Connection) -> Result<(), Error> {
+fn open_unresolved_index(db: &Connection, rules: &[UnresolvedRules]) -> Result<(), Error> {
+    let current = rules.last().ok_or(Error::Format)?;
+    let current_version = i64::try_from(rules.len()).map_err(|_| Error::Format)?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS unresolved_rules (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             version INTEGER NOT NULL CHECK (version > 0)
+         ) STRICT;",
+    )?;
+    let version: Option<i64> = db
+        .query_row("SELECT version FROM unresolved_rules", [], |r| r.get(0))
+        .optional()?;
     let saved: Option<String> = db.query_row(UNRESOLVED_SCHEMA, [], |r| r.get(0))?;
     let indexed: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'unresolved_orders')",
@@ -879,18 +907,23 @@ fn open_unresolved_index(db: &Connection) -> Result<(), Error> {
         |r| r.get(0),
     )?;
     if indexed {
+        let scan = usize::try_from(version.unwrap_or(1) - 1)
+            .ok()
+            .and_then(|index| rules.get(index))
+            .ok_or(Error::Format)?
+            .scan;
         let differs: bool = db.query_row(
             &format!(
-                "SELECT EXISTS(SELECT * FROM ({SCAN_UNRESOLVED})
+                "SELECT EXISTS(SELECT * FROM ({scan})
                                EXCEPT SELECT kind, client_id FROM unresolved_orders)
                      OR EXISTS(SELECT kind, client_id FROM unresolved_orders
-                               EXCEPT SELECT * FROM ({SCAN_UNRESOLVED}))"
+                               EXCEPT SELECT * FROM ({scan}))"
             ),
             [],
             |r| r.get(0),
         )?;
         if differs {
-            return Err(Error::Format);
+            return Err(Error::UnresolvedIndex);
         }
     }
     db.execute_batch(
@@ -900,14 +933,18 @@ fn open_unresolved_index(db: &Connection) -> Result<(), Error> {
          DROP TRIGGER IF EXISTS unresolved_position_event;
          DROP TABLE IF EXISTS unresolved_orders;",
     )?;
-    db.execute_batch(include_str!("unresolved.sql"))?;
-    let current: Option<String> = db.query_row(UNRESOLVED_SCHEMA, [], |r| r.get(0))?;
-    if saved == current {
+    db.execute_batch(current.schema)?;
+    let rebuilt: Option<String> = db.query_row(UNRESOLVED_SCHEMA, [], |r| r.get(0))?;
+    if saved == rebuilt && version == Some(current_version) {
         db.execute_batch("ROLLBACK TO unresolved_schema;")?;
     } else {
         db.execute(
-            &format!("INSERT INTO unresolved_orders {SCAN_UNRESOLVED}"),
+            &format!("INSERT INTO unresolved_orders {}", current.scan),
             [],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO unresolved_rules VALUES (1, ?1)",
+            [current_version],
         )?;
     }
     db.execute_batch("RELEASE unresolved_schema;")?;

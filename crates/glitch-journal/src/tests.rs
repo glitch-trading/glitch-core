@@ -363,7 +363,7 @@ fn wrong_index_found_during_upgrade_is_refused() -> Result<(), Error> {
             replace_unresolved_index(&path, schema, rows)?;
             let before = unresolved_schema(&path)?;
             assert!(
-                matches!(Journal::open(&path, &binding), Err(Error::Format)),
+                matches!(Journal::open(&path, &binding), Err(Error::UnresolvedIndex)),
                 "{rows} under {schema} was accepted"
             );
             assert_eq!(
@@ -390,9 +390,109 @@ fn unresolved_index_that_disagrees_with_history_is_refused() -> Result<(), Error
         journal_with_pending_order(&path, &binding)?;
         Connection::open(&path)?.execute_batch(edit)?;
         assert!(
-            matches!(Journal::open(&path, &binding), Err(Error::Format)),
+            matches!(Journal::open(&path, &binding), Err(Error::UnresolvedIndex)),
             "{edit} was accepted"
         );
     }
     Ok(())
+}
+
+fn rules_without_pending_intents() -> Result<[UnresolvedRules; 2], Error> {
+    let pending = "IN ('pending', 'accepted', 'unknown', 'open')";
+    let changed = "IN ('accepted', 'unknown', 'open')";
+    let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    let v1 = UNRESOLVED_RULES.first().ok_or(Error::Format)?;
+    assert!(v1.scan.contains(pending) && v1.schema.contains(pending));
+    Ok([
+        UnresolvedRules {
+            scan: v1.scan,
+            schema: v1.schema,
+        },
+        UnresolvedRules {
+            scan: leak(v1.scan.replace(pending, changed)),
+            schema: leak(v1.schema.replace(pending, changed)),
+        },
+    ])
+}
+
+fn open_with_rules(path: &Path, rules: &[UnresolvedRules]) -> Result<(), Error> {
+    let mut db = Connection::open(path)?;
+    let tx = db.transaction()?;
+    open_unresolved_index(&tx, rules)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn index_rows(path: &Path) -> Result<(Option<i64>, Vec<String>), Error> {
+    let db = Connection::open(path)?;
+    let version = db
+        .query_row("SELECT version FROM unresolved_rules", [], |r| r.get(0))
+        .optional()?;
+    let mut query = db.prepare("SELECT client_id FROM unresolved_orders ORDER BY client_id")?;
+    let rows = query
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok((version, rows))
+}
+
+#[test]
+fn changed_unresolved_rules_open_an_index_valid_under_the_previous_rules() -> Result<(), Error> {
+    let rules = rules_without_pending_intents()?;
+    for legacy in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("orders.db");
+        let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
+        journal_with_pending_order(&path, &binding)?;
+        assert_eq!(index_rows(&path)?, (Some(1), vec!["pending-1".into()]));
+        if legacy {
+            Connection::open(&path)?.execute_batch("DROP TABLE unresolved_rules")?;
+        }
+        open_with_rules(&path, &rules)?;
+        assert_eq!(index_rows(&path)?, (Some(2), vec![]));
+        open_with_rules(&path, &rules)?;
+        assert_eq!(index_rows(&path)?, (Some(2), vec![]));
+    }
+    Ok(())
+}
+
+#[test]
+fn index_that_disagrees_with_its_saved_rules_is_refused_after_a_rules_change() -> Result<(), Error>
+{
+    let rules = rules_without_pending_intents()?;
+    for edit in [
+        "DELETE FROM unresolved_orders WHERE client_id = 'pending-1'",
+        "INSERT INTO unresolved_orders VALUES ('intent', 'resolved-1')",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("orders.db");
+        let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
+        journal_with_pending_order(&path, &binding)?;
+        Connection::open(&path)?.execute_batch(edit)?;
+        let before = (unresolved_schema(&path)?, index_rows(&path)?);
+        assert!(
+            matches!(open_with_rules(&path, &rules), Err(Error::UnresolvedIndex)),
+            "{edit} was accepted"
+        );
+        assert_eq!((unresolved_schema(&path)?, index_rows(&path)?), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn index_saved_by_newer_rules_is_refused() -> Result<(), Error> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("orders.db");
+    let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
+    journal_with_pending_order(&path, &binding)?;
+    open_with_rules(&path, &rules_without_pending_intents()?)?;
+    assert!(matches!(Journal::open(&path, &binding), Err(Error::Format)));
+    assert_eq!(index_rows(&path)?, (Some(2), vec![]));
+    Ok(())
+}
+
+#[test]
+fn unresolved_index_refusal_is_distinct_and_names_the_next_step() {
+    let message = Error::UnresolvedIndex.to_string();
+    assert_ne!(message, Error::Format.to_string());
+    assert!(message.contains("reconcile open orders with the venue"));
 }
