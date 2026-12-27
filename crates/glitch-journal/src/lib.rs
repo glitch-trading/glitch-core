@@ -866,31 +866,51 @@ const SCAN_UNRESOLVED: &str = "SELECT 'intent', client_id FROM intents AS intent
        OR EXISTS(SELECT 1 FROM position_events WHERE client=a.client
                  GROUP BY client HAVING count(*)<>max(sequence))";
 
+const UNRESOLVED_SCHEMA: &str = "SELECT group_concat(name || char(0) || sql, char(0)) FROM (
+    SELECT name, sql FROM sqlite_schema WHERE name IN ('unresolved_orders',
+        'unresolved_intent_event', 'unresolved_position_attempt', 'unresolved_position_event')
+    ORDER BY name)";
+
 fn open_unresolved_index(db: &Connection) -> Result<(), Error> {
-    let exists: bool = db.query_row(
+    let saved: Option<String> = db.query_row(UNRESOLVED_SCHEMA, [], |r| r.get(0))?;
+    let indexed: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'unresolved_orders')",
         [],
         |r| r.get(0),
     )?;
+    if indexed {
+        let differs: bool = db.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT * FROM ({SCAN_UNRESOLVED})
+                               EXCEPT SELECT kind, client_id FROM unresolved_orders)
+                     OR EXISTS(SELECT kind, client_id FROM unresolved_orders
+                               EXCEPT SELECT * FROM ({SCAN_UNRESOLVED}))"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        if differs {
+            return Err(Error::Format);
+        }
+    }
+    db.execute_batch(
+        "SAVEPOINT unresolved_schema;
+         DROP TRIGGER IF EXISTS unresolved_intent_event;
+         DROP TRIGGER IF EXISTS unresolved_position_attempt;
+         DROP TRIGGER IF EXISTS unresolved_position_event;
+         DROP TABLE IF EXISTS unresolved_orders;",
+    )?;
     db.execute_batch(include_str!("unresolved.sql"))?;
-    if !exists {
+    let current: Option<String> = db.query_row(UNRESOLVED_SCHEMA, [], |r| r.get(0))?;
+    if saved == current {
+        db.execute_batch("ROLLBACK TO unresolved_schema;")?;
+    } else {
         db.execute(
             &format!("INSERT INTO unresolved_orders {SCAN_UNRESOLVED}"),
             [],
         )?;
-        return Ok(());
     }
-    let differs: bool = db.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT * FROM ({SCAN_UNRESOLVED}) EXCEPT SELECT * FROM unresolved_orders)
-                 OR EXISTS(SELECT * FROM unresolved_orders EXCEPT SELECT * FROM ({SCAN_UNRESOLVED}))"
-        ),
-        [],
-        |r| r.get(0),
-    )?;
-    if differs {
-        return Err(Error::Format);
-    }
+    db.execute_batch("RELEASE unresolved_schema;")?;
     Ok(())
 }
 
