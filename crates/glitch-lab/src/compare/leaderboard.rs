@@ -3,11 +3,13 @@ pub mod command;
 use std::{cmp::Ordering, collections::BTreeMap, path::Path};
 
 use glitch_num::{Dec, NumError};
+use glitch_store::Registry;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
     evidence::{EvidenceError, TrialLedger, TrialOutcome},
+    promotion::{self, Promotion},
     study::{Cell, StudyDeclaration},
     tearsheet::{html_text, markdown_text},
 };
@@ -20,6 +22,10 @@ pub enum LeaderboardError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Decimal(#[from] NumError),
+    #[error(transparent)]
+    Registry(#[from] glitch_store::Error),
+    #[error(transparent)]
+    Promotion(#[from] promotion::Error),
     #[error("score file must name the exact declaration and a nonempty single-line metric")]
     InvalidIdentity,
     #[error("scores must name distinct declared cells with a passed or rejected outcome")]
@@ -98,6 +104,7 @@ pub struct Leaderboard<'a> {
     selection_adjusted: String,
     evidence: &'static str,
     live_eligible: bool,
+    promotion: Option<Promotion>,
     rows: Vec<Row<'a>>,
 }
 
@@ -126,6 +133,7 @@ impl<'a> Leaderboard<'a> {
             return Err(LeaderboardError::InvalidIdentity);
         }
         let outcomes = TrialLedger::read_only(registry, study)?.recorded_outcomes()?;
+        let promotion = promotion::for_declaration(&Registry::open_ro(registry)?, study.sha256())?;
         let mut scores = BTreeMap::new();
         for entry in input.scores {
             if study.cells().binary_search(&entry.cell).is_err()
@@ -208,7 +216,8 @@ impl<'a> Leaderboard<'a> {
             summary,
             selection_adjusted: format!("unadjusted (N={total})"),
             evidence: "EXPLORATORY (score provenance and staleness unverified)",
-            live_eligible: false,
+            live_eligible: promotion.is_some(),
+            promotion,
             rows,
         })
     }
@@ -291,10 +300,26 @@ impl<'a> Leaderboard<'a> {
                 output.push_str(&format!("{banner}\n\n"));
             }
         }
+        let eligibility = self.promotion.as_ref().map_or_else(
+            || "Live eligible: false".to_owned(),
+            |record| {
+                escape(&format!(
+                    "Live eligible: true · strategy SHA-256 {} · instruments {} · max leverage {} · \
+                     max position notional {} USD · max daily loss {} USD · approved by {} at {} (UTC Unix ms)",
+                    record.strategy_sha256,
+                    record.instruments.join(", "),
+                    record.limits.max_leverage,
+                    record.limits.max_position_notional_usd,
+                    record.limits.max_daily_loss_usd,
+                    record.approved_by,
+                    record.approved_at_ms,
+                ))
+            },
+        );
         let headers = ["Rank", "Cell", &metric, "Interval", "Outcome"];
         if html {
             output.push_str(&format!(
-                "<p>{adjusted} · {evidence} · Live eligible: false</p><table><thead><tr>"
+                "<p>{adjusted} · {evidence} · {eligibility}</p><table><thead><tr>"
             ));
             for header in headers {
                 output.push_str(&format!("<th scope=\"col\">{header}</th>"));
@@ -302,7 +327,7 @@ impl<'a> Leaderboard<'a> {
             output.push_str("</tr></thead><tbody>\n");
         } else {
             output.push_str(&format!(
-                "{adjusted} · {evidence} · Live eligible: false\n\n| {} |\n| --- | --- | --- | --- | --- |\n",
+                "{adjusted} · {evidence} · {eligibility}\n\n| {} |\n| --- | --- | --- | --- | --- |\n",
                 headers.join(" | ")
             ));
         }
