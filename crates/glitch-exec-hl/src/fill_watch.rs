@@ -100,6 +100,7 @@ pub enum FillWatchError {
     MalformedClock,
     Journal(glitch_journal::Error),
     Mismatch,
+    ClockJump,
     InvalidWindow,
 }
 
@@ -116,7 +117,12 @@ impl fmt::Display for FillWatchError {
             Self::MalformedClock => "venue account state has no valid time",
             Self::Journal(_) => "journal refused the fill check; inspect journal state",
             Self::Mismatch => "account stream and venue fills disagree; account halted",
-            Self::InvalidWindow => "fill watch start, grace and jump bound must be non-negative",
+            Self::ClockJump => {
+                "venue time and fill watermark differ past the jump bound; account halted"
+            }
+            Self::InvalidWindow => {
+                "fill watch start and grace must be non-negative and the jump bound positive"
+            }
         })
     }
 }
@@ -206,7 +212,7 @@ impl FillWatch {
         grace_ms: i64,
         max_jump_ms: i64,
     ) -> Result<Self, FillWatchError> {
-        if start_ms < 0 || grace_ms < 0 || max_jump_ms < 0 {
+        if start_ms < 0 || grace_ms < 0 || max_jump_ms <= 0 {
             return Err(FillWatchError::InvalidWindow);
         }
         Ok(Self {
@@ -255,11 +261,18 @@ impl FillWatch {
     ) -> Result<(), FillWatchError> {
         require_running(journal)?;
         // keep: Callers page `snapshot` to cover since_ms..now.
-        let cutoff = now.0.saturating_sub(self.grace_ms).max(self.since_ms);
-        // keep: A mis-scaled venue time would persist a far-future watermark and skip every later fill.
-        if cutoff.saturating_sub(self.since_ms) > self.max_jump_ms {
-            return halt(journal, "venue time jumped past the allowed skew");
+        let venue_cutoff = now.0.saturating_sub(self.grace_ms);
+        // keep: A mis-scaled venue time or start would persist a far-future watermark and skip every later fill.
+        if venue_cutoff.saturating_sub(self.since_ms) > self.max_jump_ms {
+            return jump_halt(journal, "venue time jumped past the allowed skew");
         }
+        if self.since_ms.saturating_sub(venue_cutoff) > self.max_jump_ms {
+            return jump_halt(
+                journal,
+                "fill watermark is ahead of venue time past the allowed skew",
+            );
+        }
+        let cutoff = venue_cutoff.max(self.since_ms);
         let mut venue = BTreeMap::new();
         for fill in snapshot.iter().filter(|fill| fill.time_ms >= self.since_ms) {
             let key = (fill.trade_id, fill.order_id);
@@ -313,4 +326,9 @@ fn require_running(journal: &Journal) -> Result<(), FillWatchError> {
 fn halt(journal: &mut Journal, reason: &str) -> Result<(), FillWatchError> {
     journal.halt(reason)?;
     Err(FillWatchError::Mismatch)
+}
+
+fn jump_halt(journal: &mut Journal, reason: &str) -> Result<(), FillWatchError> {
+    journal.halt(reason)?;
+    Err(FillWatchError::ClockJump)
 }
