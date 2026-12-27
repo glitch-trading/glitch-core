@@ -397,13 +397,13 @@ fn unresolved_index_that_disagrees_with_history_is_refused() -> Result<(), Error
     Ok(())
 }
 
-fn rules_without_pending_intents() -> [UnresolvedRules; 2] {
+fn rules_without_pending_intents() -> Result<[UnresolvedRules; 2], Error> {
     let pending = "IN ('pending', 'accepted', 'unknown', 'open')";
     let changed = "IN ('accepted', 'unknown', 'open')";
     let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-    let v1 = &UNRESOLVED_RULES[0];
+    let v1 = UNRESOLVED_RULES.first().ok_or(Error::Format)?;
     assert!(v1.scan.contains(pending) && v1.schema.contains(pending));
-    [
+    Ok([
         UnresolvedRules {
             scan: v1.scan,
             schema: v1.schema,
@@ -412,7 +412,7 @@ fn rules_without_pending_intents() -> [UnresolvedRules; 2] {
             scan: leak(v1.scan.replace(pending, changed)),
             schema: leak(v1.schema.replace(pending, changed)),
         },
-    ]
+    ])
 }
 
 fn open_with_rules(path: &Path, rules: &[UnresolvedRules]) -> Result<(), Error> {
@@ -437,7 +437,7 @@ fn index_rows(path: &Path) -> Result<(Option<i64>, Vec<String>), Error> {
 
 #[test]
 fn changed_unresolved_rules_open_an_index_valid_under_the_previous_rules() -> Result<(), Error> {
-    let rules = rules_without_pending_intents();
+    let rules = rules_without_pending_intents()?;
     for legacy in [false, true] {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("orders.db");
@@ -458,7 +458,7 @@ fn changed_unresolved_rules_open_an_index_valid_under_the_previous_rules() -> Re
 #[test]
 fn index_that_disagrees_with_its_saved_rules_is_refused_after_a_rules_change() -> Result<(), Error>
 {
-    let rules = rules_without_pending_intents();
+    let rules = rules_without_pending_intents()?;
     for edit in [
         "DELETE FROM unresolved_orders WHERE client_id = 'pending-1'",
         "INSERT INTO unresolved_orders VALUES ('intent', 'resolved-1')",
@@ -484,7 +484,7 @@ fn index_saved_by_newer_rules_is_refused() -> Result<(), Error> {
     let path = dir.path().join("orders.db");
     let binding = Binding::new(Market::Hyperliquid, "testnet", "account")?;
     journal_with_pending_order(&path, &binding)?;
-    open_with_rules(&path, &rules_without_pending_intents())?;
+    open_with_rules(&path, &rules_without_pending_intents()?)?;
     assert!(matches!(Journal::open(&path, &binding), Err(Error::Format)));
     assert_eq!(index_rows(&path)?, (Some(2), vec![]));
     Ok(())
